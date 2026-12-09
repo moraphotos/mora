@@ -7,12 +7,15 @@ pub mod indexer;
 pub mod library;
 pub mod link;
 pub mod media;
+pub mod openapi;
+pub mod prewarm;
 pub mod s3;
 pub mod tools;
 pub mod vault_backup;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
@@ -71,6 +74,15 @@ pub struct AppState {
     pub local_base: String,
     pub link: Arc<link::Link>,
     pub backup: Arc<vault_backup::Backup>,
+    pub prewarm: Arc<prewarm::PrewarmManager>,
+    /// In-flight interactive requests (thumb, stream, darkroom pipeline); background work yields.
+    pub interactive: Arc<AtomicUsize>,
+}
+
+impl AppState {
+    pub fn interactive_guard(&self) -> prewarm::InteractiveGuard {
+        prewarm::InteractiveGuard::new(&self.interactive)
+    }
 }
 
 pub struct ApiError(pub MoraError);
@@ -138,6 +150,7 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         secrets: crypto::Secrets::new(&cfg.data_dir),
         read_only: cfg.read_only_demo,
     };
+    let interactive = Arc::new(AtomicUsize::new(0));
     let state = AppState {
         db,
         cache_dir: cfg.cache_dir.clone(),
@@ -151,9 +164,12 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         local_base: cfg.local_base.clone(),
         link: Arc::new(link::Link::default()),
         backup: Arc::new(vault_backup::Backup::default()),
+        prewarm: Arc::new(prewarm::PrewarmManager::new(interactive.clone())),
+        interactive,
     };
     if !cfg.read_only_demo && tokio::runtime::Handle::try_current().is_ok() {
         link::autostart(&state);
+        state.indexer.autostart(&state.gpu);
     }
     let big_body = DefaultBodyLimit::max(200 * 1024 * 1024);
 
@@ -166,6 +182,15 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         .route("/auth/invite", post(auth::create_invite))
         .route("/auth/invite/{token}", get(auth::get_invite))
         .route("/auth/accept-invite", post(auth::accept_invite))
+        .route(
+            "/auth/tokens",
+            get(auth::list_tokens).post(auth::create_token),
+        )
+        .route("/auth/tokens/{id}", delete(auth::revoke_token))
+        .route("/stats", get(openapi::stats))
+        .route("/capabilities", get(openapi::capabilities))
+        .route("/openapi.json", get(openapi::spec))
+        .route("/docs", get(openapi::docs))
         .route("/system/info", get(system_info))
         .route("/users", get(list_users).post(create_user))
         .route("/vaults", get(list_vaults).post(create_vault))
@@ -277,6 +302,12 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         .route("/vision/pause", post(pause_vision))
         .route("/vision/resume", post(resume_vision))
         .route("/vision/prioritize", post(library::vision_prioritize))
+        .route("/prewarm/thumbs", post(prewarm_thumbs))
+        .route("/prewarm/videos", post(prewarm_videos))
+        .route("/prewarm/status", get(prewarm_status))
+        .route("/prewarm/pause", post(prewarm_pause))
+        .route("/prewarm/resume", post(prewarm_resume))
+        .route("/prewarm/cancel", post(prewarm_cancel))
         .route("/agent/curate", post(run_ai_curation))
         .route(
             "/compute/nodes",
@@ -881,6 +912,7 @@ async fn serve_thumbnail(
     Path(asset_id): Path<String>,
     Query(q): Query<ThumbQuery>,
 ) -> std::result::Result<Response, ApiError> {
+    let _interactive = state.interactive_guard();
     let asset = state.db.get_asset(&asset_id)?;
     let size = q.size.clamp(128, 2400);
     let outcome = media::get_or_render_thumbnail(&state.gpu, &asset, size, q.force).await?;
@@ -1351,10 +1383,12 @@ async fn resolve_public_share(
 // GPU Vision Batch Indexing & Smart AI Curation (Feeds Review Inbox)
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct VisionIndexQuery {
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    concurrency: Option<usize>,
 }
 
 async fn get_vision_status(State(state): State<AppState>) -> ApiResult<VisionIndexState> {
@@ -1362,24 +1396,69 @@ async fn get_vision_status(State(state): State<AppState>) -> ApiResult<VisionInd
 }
 
 /// Index one physical layer per stack (stack covers), resumable via pause/resume.
+/// Query (`?force=&concurrency=`) or JSON body `{ force?, concurrency? }`.
 async fn start_vision_index(
     State(state): State<AppState>,
     Query(q): Query<VisionIndexQuery>,
+    body: Option<Json<VisionIndexQuery>>,
 ) -> ApiResult<VisionIndexState> {
+    let b = body.map(|b| b.0).unwrap_or_default();
+    if let Some(n) = b.concurrency.or(q.concurrency) {
+        state.indexer.set_concurrency(n);
+    }
     state.indexer.resume();
-    state.indexer.start(&state.gpu, q.force);
+    state.indexer.persist(&state.db, true);
+    state.indexer.start(&state.gpu, q.force || b.force);
     Ok(Json(state.indexer.status()))
 }
 
 async fn pause_vision(State(state): State<AppState>) -> ApiResult<VisionIndexState> {
     state.indexer.pause();
+    state.indexer.persist(&state.db, false);
     Ok(Json(state.indexer.status()))
 }
 
 async fn resume_vision(State(state): State<AppState>) -> ApiResult<VisionIndexState> {
     state.indexer.resume();
+    state.indexer.persist(&state.db, true);
     state.indexer.start(&state.gpu, false);
     Ok(Json(state.indexer.status()))
+}
+
+// ---------------------------------------------------------------------------
+// Background cache prewarming (thumbnails + video proxies)
+// ---------------------------------------------------------------------------
+
+async fn prewarm_thumbs(
+    State(state): State<AppState>,
+    body: Option<Json<prewarm::ThumbsRequest>>,
+) -> ApiResult<prewarm::PrewarmPipelineState> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(state.prewarm.start_thumbs(&state.gpu, req)?))
+}
+
+async fn prewarm_videos(
+    State(state): State<AppState>,
+    body: Option<Json<prewarm::VideosRequest>>,
+) -> ApiResult<prewarm::PrewarmPipelineState> {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    Ok(Json(state.prewarm.start_videos(&state.gpu, req)?))
+}
+
+async fn prewarm_status(State(state): State<AppState>) -> ApiResult<prewarm::PrewarmStatus> {
+    Ok(Json(state.prewarm.status()))
+}
+
+async fn prewarm_pause(State(state): State<AppState>) -> ApiResult<prewarm::PrewarmStatus> {
+    Ok(Json(state.prewarm.pause()))
+}
+
+async fn prewarm_resume(State(state): State<AppState>) -> ApiResult<prewarm::PrewarmStatus> {
+    Ok(Json(state.prewarm.resume()))
+}
+
+async fn prewarm_cancel(State(state): State<AppState>) -> ApiResult<prewarm::PrewarmStatus> {
+    Ok(Json(state.prewarm.cancel()))
 }
 
 /// Smart AI Curation pass: inspects vision-indexed quality/tags/scenes and submits
@@ -1820,8 +1899,21 @@ async fn delete_webhook(State(state): State<AppState>, Path(id): Path<String>) -
     Ok(Json(json!({ "deleted": id })))
 }
 
-async fn list_audit(State(state): State<AppState>) -> ApiResult<Vec<AuditEntry>> {
-    Ok(Json(state.db.list_audit_log(60)?))
+#[derive(Deserialize)]
+struct AuditQuery {
+    #[serde(default = "default_audit_limit")]
+    limit: i64,
+}
+
+fn default_audit_limit() -> i64 {
+    60
+}
+
+async fn list_audit(
+    State(state): State<AppState>,
+    Query(q): Query<AuditQuery>,
+) -> ApiResult<Vec<AuditEntry>> {
+    Ok(Json(state.db.list_audit_log(q.limit)?))
 }
 
 /// Seed household users, Family Shared Archive, folder albums, and sample AI review proposal.

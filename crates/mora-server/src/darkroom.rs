@@ -34,6 +34,7 @@ pub async fn pipeline(
     State(state): State<AppState>,
     Json(req): Json<PipelineRequest>,
 ) -> Result<Response, ApiError> {
+    let _interactive = state.interactive_guard();
     Ok(render_outcome_to_response(
         media::render_pipeline(&state.gpu, &req).await?,
     ))

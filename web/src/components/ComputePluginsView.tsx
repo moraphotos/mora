@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Cpu, FolderSearch, HardDrive, Link2, Plug, Trash2, Upload, UserPlus, Zap } from "lucide-react";
+import { Check, Copy, Cpu, Film, FolderSearch, HardDrive, Image, Link2, Plug, Sparkles, Trash2, Upload, UserPlus, Zap } from "lucide-react";
 import { ComputeNodeStatus, PluginRecord, UiControl, Vault, VisionIndexState } from "../types";
 import { api, formatBytes } from "../api";
 import { DarkroomCatalog } from "../darkroom";
-import { AiConfigCard, MoraLinkCard, OfficialPlugins, VaultBackupCard } from "./PluginCards";
+import { AiConfigCard, ApiTokensCard, MoraLinkCard, OfficialPlugins, VaultBackupCard } from "./PluginCards";
+import { kickPipelines } from "./IndexingPill";
 
 interface Props {
   computeNodes: ComputeNodeStatus[];
@@ -14,7 +15,7 @@ interface Props {
   canInvite: boolean;
   onRefresh: () => Promise<void>;
   onLutsChanged: () => void;
-  onStartVisionIndex: (force: boolean) => Promise<void>;
+  onStartVisionIndex: (force: boolean, concurrency?: number) => Promise<void>;
   onToast: (msg: string) => void;
 }
 
@@ -107,6 +108,13 @@ export function ComputePluginsView({
     run(`lut-${id}`, async () => {
       await api(`/luts/${id}`, { method: "DELETE" });
       onLutsChanged();
+    });
+
+  const prewarm = (kind: "thumbs" | "videos") =>
+    run(`prewarm-${kind}`, async () => {
+      await api(`/prewarm/${kind}`, { body: kind === "thumbs" ? { size: 480, concurrency: 12 } : { concurrency: 2 } });
+      kickPipelines();
+      onToast(kind === "thumbs" ? "Prewarming 480px thumbnails in the background" : "Prewarming video proxies in the background");
     });
 
   useEffect(() => setCopied(false), [invite]);
@@ -218,6 +226,32 @@ export function ComputePluginsView({
             Connect
           </button>
         </form>
+        <div className="mora-mutate mt-4 border-t border-black/6 pt-3">
+          <div className="text-[11px] text-neutral-500">Library maintenance · runs in the background, progress in the top bar</div>
+          <div className="mt-2 flex flex-wrap gap-2 text-xs">
+            <button
+              disabled={visionState?.running || busy === "vision4"}
+              onClick={() => run("vision4", () => onStartVisionIndex(false, 4))}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-medium hover:bg-neutral-50 disabled:opacity-50"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#8266FA]" /> GPU 视觉索引 (4x 并发)
+            </button>
+            <button
+              disabled={busy === "prewarm-thumbs"}
+              onClick={() => prewarm("thumbs")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-medium hover:bg-neutral-50 disabled:opacity-50"
+            >
+              <Image className="h-3.5 w-3.5 text-[#4E60EC]" /> 预热缩略图
+            </button>
+            <button
+              disabled={busy === "prewarm-videos"}
+              onClick={() => prewarm("videos")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-medium hover:bg-neutral-50 disabled:opacity-50"
+            >
+              <Film className="h-3.5 w-3.5 text-[#FFA563]" /> 预热视频代理
+            </button>
+          </div>
+        </div>
       </section>
 
       {/* Plugins */}
@@ -247,6 +281,7 @@ export function ComputePluginsView({
         <MoraLinkCard onToast={onToast} />
       </div>
       <VaultBackupCard onToast={onToast} />
+      <ApiTokensCard onToast={onToast} />
       <OfficialPlugins />
 
       <div className="grid gap-5 lg:grid-cols-2">

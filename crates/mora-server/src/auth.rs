@@ -3,12 +3,12 @@
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use axum::Json;
-use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::extract::{Extension, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use mora_core::{MoraDb, MoraError, User, VaultKind, VaultRole};
+use mora_core::{ApiTokenInfo, MoraDb, MoraError, User, VaultKind, VaultRole};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -52,7 +52,83 @@ fn session_user(db: &MoraDb, headers: &HeaderMap) -> Option<User> {
     session_token(headers).and_then(|t| db.session_user(&t).ok().flatten())
 }
 
-/// The acting household member, derived from the session cookie.
+/// Plaintext PAT from `Authorization: Bearer <token>` or `X-API-Key: <token>`.
+fn api_token(headers: &HeaderMap) -> Option<String> {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            v.strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+        });
+    bearer
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+}
+
+/// A request authenticated by a Personal Access Token (set by [`require_session`]).
+#[derive(Clone)]
+pub struct TokenAuth {
+    pub user: User,
+    pub info: ApiTokenInfo,
+}
+
+fn has(scopes: &[String], s: &str) -> bool {
+    scopes.iter().any(|x| x == s)
+}
+
+/// Scope rules: `admin` grants everything; any scope may read; `read` also allows
+/// read-only POSTs (search, estimates, previews); `darkroom` / `ai` own their areas;
+/// `write` covers the remaining library mutations. Household administration
+/// (tokens, users, invites, cloud, backup, nodes, plugins, webhooks) is `admin` only.
+pub fn scope_allows(scopes: &[String], method: &Method, path: &str) -> bool {
+    if has(scopes, "admin") {
+        return true;
+    }
+    let p = path.trim_start_matches("/api/v1");
+    let seg = |prefix: &str| p == prefix || p.starts_with(&format!("{prefix}/"));
+    let reading = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        || (*method == Method::POST
+            && (p == "/search"
+                || p == "/ai/curate/estimate"
+                || p == "/darkroom/pipeline"
+                || (p.starts_with("/assets/") && p.ends_with("/darkroom/preview"))));
+    let admin_only = seg("/auth/tokens")
+        || seg("/auth/invite")
+        || seg("/users")
+        || seg("/cloud")
+        || seg("/vault-backup")
+        || seg("/compute")
+        || seg("/plugins")
+        || seg("/webhooks");
+    if admin_only && !reading {
+        return false;
+    }
+    if reading {
+        return !scopes.is_empty();
+    }
+    let darkroom = seg("/darkroom")
+        || seg("/luts")
+        || (p.starts_with("/assets/") && (p.ends_with("/darkroom/preview") || p.ends_with("/recipes")))
+        || (p.starts_with("/stacks/") && p.ends_with("/virtual-copy"));
+    let ai = seg("/ai") || seg("/vision") || seg("/reviews") || seg("/agent");
+    if darkroom && has(scopes, "darkroom") || ai && has(scopes, "ai") {
+        return true;
+    }
+    has(scopes, "write") && !(seg("/darkroom") || seg("/luts") || ai)
+}
+
+fn forbidden_scope(info: &ApiTokenInfo, method: &Method, path: &str) -> ApiError {
+    MoraError::Forbidden(format!(
+        "API token `{}` (scopes: {}) may not {method} {path}",
+        info.prefix,
+        info.scopes.join(", ")
+    ))
+    .into()
+}
+
+/// The acting household member, derived from the session cookie or an API token.
 /// With auth disabled (`--dev-no-auth` / `--demo-seed`) it falls back to the owner,
 /// and a client-supplied `actor_user_id` is honoured (demo user switcher).
 #[derive(Clone)]
@@ -75,6 +151,32 @@ impl FromRequestParts<AppState> for Actor {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let token = match parts.extensions.get::<TokenAuth>() {
+            Some(t) => Some(t.clone()),
+            None => match api_token(&parts.headers).filter(|_| !state.read_only_demo) {
+                Some(plain) => {
+                    let Some((user, info)) = state.db.authenticate_api_token(&plain)? else {
+                        return Err(
+                            MoraError::Unauthorized("invalid, expired or revoked API token".into())
+                                .into(),
+                        );
+                    };
+                    let path = parts.uri.path();
+                    if !scope_allows(&info.scopes, &parts.method, path) {
+                        return Err(forbidden_scope(&info, &parts.method, path));
+                    }
+                    Some(TokenAuth { user, info })
+                }
+                None => None,
+            },
+        };
+        if let Some(t) = token {
+            return Ok(Actor {
+                user_id: t.user.id,
+                from_session: true,
+                auth_disabled: state.auth_disabled,
+            });
+        }
         if let Some(user) = session_user(&state.db, &parts.headers) {
             return Ok(Actor {
                 user_id: user.id,
@@ -95,10 +197,13 @@ impl FromRequestParts<AppState> for Actor {
     }
 }
 
-fn is_public(method: &Method, path: &str) -> bool {
+pub(crate) fn is_public(method: &Method, path: &str) -> bool {
     let p = path.trim_start_matches("/api/v1");
     p == "/health"
-        || p.starts_with("/auth/")
+        || p == "/capabilities"
+        || p == "/openapi.json"
+        || p == "/docs"
+        || (p.starts_with("/auth/") && !p.starts_with("/auth/tokens"))
         || p.starts_with("/public/")
         // GPU / plugin workers (LAN, no browser session)
         || p == "/plugins/register"
@@ -143,10 +248,39 @@ fn share_allows(db: &MoraDb, path: &str, query: &str) -> bool {
     }
 }
 
-/// Gate every `/api/v1` route behind a session unless auth is disabled.
-pub async fn require_session(State(state): State<AppState>, req: Request, next: Next) -> Response {
+/// Gate every `/api/v1` route behind a session or API token unless auth is disabled.
+/// API tokens are always checked (and scope-enforced) when presented.
+pub async fn require_session(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path().to_string();
-    if state.auth_disabled || !path.starts_with("/api/") || is_public(req.method(), &path) {
+    if !path.starts_with("/api/") {
+        return next.run(req).await;
+    }
+    let public = is_public(req.method(), &path);
+    if let Some(plain) = api_token(req.headers()).filter(|_| !state.read_only_demo) {
+        match state.db.authenticate_api_token(&plain) {
+            Ok(Some((user, info))) => {
+                if !scope_allows(&info.scopes, req.method(), &path) {
+                    return forbidden_scope(&info, req.method(), &path).into_response();
+                }
+                req.extensions_mut().insert(TokenAuth { user, info });
+                return next.run(req).await;
+            }
+            Ok(None) if !public => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({ "error": "unauthorized: invalid, expired or revoked API token" })),
+                )
+                    .into_response();
+            }
+            Ok(None) => {}
+            Err(e) => return ApiError(e).into_response(),
+        }
+    }
+    if state.auth_disabled || public {
         return next.run(req).await;
     }
     if session_user(&state.db, req.headers()).is_some()
@@ -211,8 +345,15 @@ fn check_password(pw: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
-    let session = session_user(&state.db, &headers);
+pub async fn status(
+    State(state): State<AppState>,
+    token: Option<Extension<TokenAuth>>,
+    headers: HeaderMap,
+) -> ApiResult<Value> {
+    let via_token = token.as_ref().map(|t| t.info.clone());
+    let session = token
+        .map(|t| t.0.user)
+        .or_else(|| session_user(&state.db, &headers));
     let user = match (&session, state.auth_disabled) {
         (Some(u), _) => Some(u.clone()),
         (None, true) => state.db.first_owner_user()?,
@@ -222,6 +363,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
         "setup_needed": !state.db.any_password_set()?,
         "authenticated": session.is_some(),
         "user": user,
+        "token": via_token,
         "auth_disabled": state.auth_disabled,
         "read_only_demo": state.read_only_demo,
     })))
@@ -433,6 +575,48 @@ pub async fn accept_invite(
     start_session(&state, &user, &headers)
 }
 
+// ---------------------------------------------------------------------------
+// Personal Access Tokens
+// ---------------------------------------------------------------------------
+
+pub async fn list_tokens(State(state): State<AppState>, _actor: Actor) -> ApiResult<Value> {
+    Ok(Json(json!({ "tokens": state.db.list_api_tokens()? })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateTokenBody {
+    name: String,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+    #[serde(default)]
+    expires_days: Option<i64>,
+}
+
+pub async fn create_token(
+    State(state): State<AppState>,
+    actor: Actor,
+    Json(body): Json<CreateTokenBody>,
+) -> ApiResult<Value> {
+    let (token, info) = state.db.create_api_token(
+        &actor.user_id,
+        &body.name,
+        &body.scopes.unwrap_or_default(),
+        body.expires_days,
+    )?;
+    Ok(Json(json!({ "token": token, "info": info })))
+}
+
+pub async fn revoke_token(
+    State(state): State<AppState>,
+    actor: Actor,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    if !state.db.revoke_api_token(&id, &actor.user_id)? {
+        return Err(MoraError::NotFound(format!("active API token {id}")).into());
+    }
+    Ok(Json(json!({ "revoked": true, "id": id })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +642,35 @@ mod tests {
         ] {
             assert!(!demo_blocks(&m, p), "{m} {p} must pass");
         }
+    }
+
+    #[test]
+    fn token_scopes() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let read = s(&["read"]);
+        assert!(scope_allows(&read, &Method::GET, "/api/v1/vaults"));
+        assert!(scope_allows(&read, &Method::POST, "/api/v1/ai/curate/estimate"));
+        assert!(scope_allows(&read, &Method::POST, "/api/v1/darkroom/pipeline"));
+        assert!(scope_allows(&read, &Method::POST, "/api/v1/assets/a1/darkroom/preview"));
+        assert!(!scope_allows(&read, &Method::POST, "/api/v1/albums"));
+        assert!(!scope_allows(&read, &Method::PATCH, "/api/v1/assets/a1"));
+        let write = s(&["write"]);
+        assert!(scope_allows(&write, &Method::POST, "/api/v1/albums"));
+        assert!(scope_allows(&write, &Method::PATCH, "/api/v1/assets/a1"));
+        assert!(!scope_allows(&write, &Method::POST, "/api/v1/auth/tokens"));
+        assert!(!scope_allows(&write, &Method::POST, "/api/v1/ai/curate"));
+        assert!(!scope_allows(&write, &Method::POST, "/api/v1/luts"));
+        let darkroom = s(&["darkroom"]);
+        assert!(scope_allows(&darkroom, &Method::POST, "/api/v1/darkroom/bake-lut"));
+        assert!(scope_allows(&darkroom, &Method::DELETE, "/api/v1/luts/x"));
+        assert!(!scope_allows(&darkroom, &Method::POST, "/api/v1/albums"));
+        let ai = s(&["ai"]);
+        assert!(scope_allows(&ai, &Method::POST, "/api/v1/vision/index"));
+        assert!(scope_allows(&ai, &Method::POST, "/api/v1/reviews/p1/resolve"));
+        assert!(!scope_allows(&ai, &Method::DELETE, "/api/v1/albums/x"));
+        let admin = s(&["admin"]);
+        assert!(scope_allows(&admin, &Method::POST, "/api/v1/auth/tokens"));
+        assert!(scope_allows(&admin, &Method::PUT, "/api/v1/vault-backup/config"));
     }
 
     #[test]

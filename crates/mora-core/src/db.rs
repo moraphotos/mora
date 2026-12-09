@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::error::{MoraError, Result};
 use crate::models::{
-    AiConfigRecord, Album, Asset, AssetDetection, AssetPatch, AuditEntry, BackupFile,
+    API_TOKEN_SCOPES, ApiTokenInfo, LibraryCounts, AiConfigRecord, Album, Asset, AssetDetection, AssetPatch, AuditEntry, BackupFile,
     ClaimJobsRequest, ComputeNode, CurationRun, EntityCluster, FORBIDDEN_PLUGIN_SCOPES, Invite,
     Job, JobStatus, MergeSuggestion, NewJob, NewReviewProposal, PLUGIN_PROTOCOL_VERSION,
     PluginManifest, PluginRecord, ProposalStatus, Recipe, RecipeNode, ReviewProposal, ScannedFile,
@@ -326,6 +326,19 @@ CREATE TABLE IF NOT EXISTS vault_backup_packs (
     plain_bytes INTEGER NOT NULL,
     cipher_bytes INTEGER NOT NULL,
     uploaded_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    prefix TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    last_used_at TEXT,
+    revoked_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS audit_log (
@@ -4593,9 +4606,230 @@ impl MoraDb {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v0.6: Personal Access Tokens, library stats
+// ---------------------------------------------------------------------------
+
+const API_TOKEN_COLS: &str =
+    "id, user_id, name, prefix, scopes_json, created_at, expires_at, last_used_at, revoked_at";
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(s.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl MoraDb {
+    fn row_to_api_token(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApiTokenInfo> {
+        Ok(ApiTokenInfo {
+            id: r.get(0)?,
+            user_id: r.get(1)?,
+            name: r.get(2)?,
+            prefix: r.get(3)?,
+            scopes: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default(),
+            created_at: r.get(5)?,
+            expires_at: r.get(6)?,
+            last_used_at: r.get(7)?,
+            revoked_at: r.get(8)?,
+        })
+    }
+
+    /// Mint `mora_pat_<40 hex>`; only its SHA-256 is stored. Returns `(plaintext, info)`.
+    pub fn create_api_token(
+        &self,
+        user_id: &str,
+        name: &str,
+        scopes: &[String],
+        expires_days: Option<i64>,
+    ) -> Result<(String, ApiTokenInfo)> {
+        use rand::RngCore;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(MoraError::BadRequest("token name is required".into()));
+        }
+        let mut scopes: Vec<String> = scopes.iter().map(|s| s.trim().to_lowercase()).collect();
+        scopes.retain(|s| !s.is_empty());
+        scopes.dedup();
+        if let Some(bad) = scopes.iter().find(|s| !API_TOKEN_SCOPES.contains(&s.as_str())) {
+            return Err(MoraError::BadRequest(format!(
+                "unknown scope `{bad}` (allowed: {})",
+                API_TOKEN_SCOPES.join(", ")
+            )));
+        }
+        if scopes.is_empty() {
+            scopes.push("admin".into());
+        }
+        if expires_days.is_some_and(|d| d <= 0) {
+            return Err(MoraError::BadRequest("expires_days must be positive".into()));
+        }
+        let mut bytes = [0u8; 20];
+        rand::thread_rng().fill_bytes(&mut bytes);
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = format!("mora_pat_{hex}");
+        let now = Utc::now();
+        let info = ApiTokenInfo {
+            id: Self::new_id("tok"),
+            user_id: user_id.to_string(),
+            name: name.to_string(),
+            prefix: token[..14].to_string(),
+            scopes,
+            created_at: now.to_rfc3339(),
+            expires_at: expires_days.map(|d| (now + Duration::days(d)).to_rfc3339()),
+            last_used_at: None,
+            revoked_at: None,
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO api_tokens (id, user_id, name, token_hash, prefix, scopes_json, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                info.id,
+                info.user_id,
+                info.name,
+                sha256_hex(&token),
+                info.prefix,
+                serde_json::to_string(&info.scopes)?,
+                info.created_at,
+                info.expires_at
+            ],
+        )?;
+        Self::write_audit(
+            &conn,
+            user_id,
+            "api_token.created",
+            "api_token",
+            &info.id,
+            json!({ "name": info.name, "prefix": info.prefix, "scopes": info.scopes, "expires_at": info.expires_at }),
+        )?;
+        Ok((token, info))
+    }
+
+    /// Valid (unrevoked, unexpired) token -> its owner; stamps `last_used_at`.
+    pub fn authenticate_api_token(&self, plaintext: &str) -> Result<Option<(User, ApiTokenInfo)>> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let info = conn
+            .query_row(
+                &format!(
+                    "SELECT {API_TOKEN_COLS} FROM api_tokens
+                     WHERE token_hash = ?1 AND revoked_at IS NULL
+                       AND (expires_at IS NULL OR expires_at > ?2)"
+                ),
+                params![sha256_hex(plaintext.trim()), now],
+                Self::row_to_api_token,
+            )
+            .optional()?;
+        let Some(mut info) = info else {
+            return Ok(None);
+        };
+        let user = conn
+            .query_row(
+                "SELECT id, email, display_name, role_label, created_at FROM users WHERE id = ?1",
+                params![info.user_id],
+                Self::row_to_user,
+            )
+            .optional()?;
+        let Some(user) = user else {
+            return Ok(None);
+        };
+        // Best-effort: a read-only snapshot cannot record usage.
+        let _ = conn.execute(
+            "UPDATE api_tokens SET last_used_at = ?1 WHERE id = ?2",
+            params![now, info.id],
+        );
+        info.last_used_at = Some(now);
+        Ok(Some((user, info)))
+    }
+
+    pub fn list_api_tokens(&self) -> Result<Vec<ApiTokenInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {API_TOKEN_COLS} FROM api_tokens ORDER BY created_at DESC"
+        ))?;
+        let rows = stmt
+            .query_map([], Self::row_to_api_token)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Revoke immediately; `false` when the id is unknown or already revoked.
+    pub fn revoke_api_token(&self, id: &str, actor_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![Utc::now().to_rfc3339(), id],
+        )?;
+        if n > 0 {
+            Self::write_audit(&conn, actor_id, "api_token.revoked", "api_token", id, json!({}))?;
+        }
+        Ok(n > 0)
+    }
+
+    pub fn library_counts(&self) -> Result<LibraryCounts> {
+        let conn = self.conn.lock().unwrap();
+        let count = |sql: &str| -> rusqlite::Result<i64> { conn.query_row(sql, [], |r| r.get(0)) };
+        let live = "FROM assets WHERE trashed_at IS NULL";
+        let vision_targets = count(
+            "SELECT COUNT(DISTINCT stack_id) FROM assets
+             WHERE trashed_at IS NULL AND stack_role != 'recipe' AND media_type = 'image'",
+        )?;
+        Ok(LibraryCounts {
+            files: count(&format!("SELECT COUNT(*) {live} AND stack_role != 'recipe'"))?,
+            stacks: count(&format!("SELECT COUNT(DISTINCT stack_id) {live}"))?,
+            albums: count("SELECT COUNT(*) FROM albums")?,
+            trashed: count("SELECT COUNT(*) FROM assets WHERE trashed_at IS NOT NULL")?,
+            videos: count(&format!("SELECT COUNT(*) {live} AND media_type = 'video'"))?,
+            raws: count(&format!("SELECT COUNT(*) {live} AND stack_role = 'negative'"))?,
+            edits: count(&format!("SELECT COUNT(*) {live} AND stack_role = 'edit'"))?,
+            virtual_copies: count(&format!("SELECT COUNT(*) {live} AND stack_role = 'recipe'"))?,
+            vision_targets,
+            vision_indexed: count(
+                "SELECT COUNT(DISTINCT stack_id) FROM assets
+                 WHERE trashed_at IS NULL AND stack_role != 'recipe' AND media_type = 'image'
+                   AND vision_indexed_at IS NOT NULL",
+            )?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_token_lifecycle() {
+        let db = MoraDb::open_in_memory().unwrap();
+        let owner = db.create_user_with_role("o@example.com", "Owner", "owner").unwrap();
+        let (token, info) = db
+            .create_api_token(&owner.id, "nas", &["read".into()], Some(30))
+            .unwrap();
+        assert!(token.starts_with("mora_pat_") && token.len() == 49);
+        assert!(token[9..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_eq!(info.prefix, &token[..14]);
+        assert_eq!(info.scopes, vec!["read".to_string()]);
+        let (user, auth) = db.authenticate_api_token(&token).unwrap().unwrap();
+        assert_eq!(user.id, owner.id);
+        assert!(auth.last_used_at.is_some());
+        assert!(db.authenticate_api_token("mora_pat_nope").unwrap().is_none());
+        let (_, admin) = db.create_api_token(&owner.id, "default", &[], None).unwrap();
+        assert_eq!(admin.scopes, vec!["admin".to_string()]);
+        assert!(db.create_api_token(&owner.id, "x", &["root".into()], None).is_err());
+        assert_eq!(db.list_api_tokens().unwrap().len(), 2);
+        assert!(db.revoke_api_token(&info.id, &owner.id).unwrap());
+        assert!(!db.revoke_api_token(&info.id, &owner.id).unwrap());
+        assert!(db.authenticate_api_token(&token).unwrap().is_none());
+        let actions: Vec<String> = db.list_audit_log(10).unwrap().into_iter().map(|a| a.action).collect();
+        assert!(actions.contains(&"api_token.created".to_string()));
+        assert!(actions.contains(&"api_token.revoked".to_string()));
+        // Only the hash is stored.
+        let conn = db.conn.lock().unwrap();
+        let stored: String = conn
+            .query_row("SELECT token_hash FROM api_tokens WHERE id = ?1", params![info.id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, sha256_hex(&token));
+    }
 
     #[test]
     fn shared_vault_co_admin_can_trash_and_restore_partners_photo() {

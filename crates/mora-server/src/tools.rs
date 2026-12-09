@@ -240,6 +240,8 @@ pub struct SearchParams {
     pub trip_folder: Option<String>,
     /// `portrait` | `landscape`
     pub orientation: Option<String>,
+    /// Person / pet: entity id or (case-insensitive) name.
+    pub entity: Option<String>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
 }
@@ -285,9 +287,31 @@ pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> 
         some(&q.orientation),
     );
     let q_lower = query_str.to_lowercase();
+    let entity_stacks: Option<HashSet<String>> = match some(&q.entity) {
+        Some(e) => {
+            let ids: Vec<String> = db
+                .list_entities(None)?
+                .into_iter()
+                .filter(|c| c.id == e || c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&e)))
+                .map(|c| c.id)
+                .collect();
+            let mut stacks = HashSet::new();
+            for id in ids {
+                stacks.extend(db.list_entity_assets(&id)?.into_iter().map(|a| a.stack_id));
+            }
+            Some(stacks)
+        }
+        None => None,
+    };
 
     let mut hits: Vec<SearchHit> = Vec::new();
     for asset in all_assets {
+        if entity_stacks
+            .as_ref()
+            .is_some_and(|s| !s.contains(&asset.stack_id))
+        {
+            continue;
+        }
         if let Some(cam) = &camera {
             let model = asset.camera_model.as_deref().unwrap_or("").to_lowercase();
             let make = asset.camera_make.as_deref().unwrap_or("").to_lowercase();

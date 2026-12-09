@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { Check, Copy, Eye, Globe, KeyRound, Printer, ShieldCheck } from "lucide-react";
+import { BookOpen, Check, Copy, Eye, FileJson, Globe, KeyRound, Printer, ShieldCheck, Terminal } from "lucide-react";
 import { api, formatBytes } from "../api";
 import { qrPath } from "../qr";
+import { ApiTokenInfo } from "../types";
 
 const CARD = "rounded-2xl border border-black/8 bg-white p-5";
 const INPUT = "w-full rounded-lg border border-black/10 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-[#4E60EC]";
@@ -555,6 +556,200 @@ export function MoraLinkCard({ onToast }: { onToast: Toast }) {
         </div>
       </form>
       <p className="mt-2.5 text-[10.5px] text-neutral-400">TLS terminates at the relay server, so whoever runs the relay can see traffic in transit — self-host it for full control.</p>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ API tokens & CLI */
+
+const SCOPE_PRESETS = [
+  { id: "admin", label: "Admin (Full)", scopes: ["admin"] },
+  { id: "read", label: "Read-only", scopes: ["read"] },
+  { id: "darkroom_ai", label: "Darkroom + AI", scopes: ["read", "darkroom", "ai"] },
+] as const;
+
+const EXPIRY = [
+  { label: "Never", days: null },
+  { label: "30d", days: 30 },
+  { label: "90d", days: 90 },
+  { label: "365d", days: 365 },
+] as const;
+
+function CopyButton({ text, label = "Copy" }: { text: string; label?: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={() => navigator.clipboard?.writeText(text).then(() => setDone(true))}
+      className={`inline-flex shrink-0 items-center gap-1 ${BTN_LIGHT}`}
+    >
+      {done ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />} {done ? "Copied" : label}
+    </button>
+  );
+}
+
+const when = (iso?: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
+
+export function ApiTokensCard({ onToast }: { onToast: Toast }) {
+  const [tokens, setTokens] = useState<ApiTokenInfo[]>([]);
+  const [form, setForm] = useState({ name: "", preset: SCOPE_PRESETS[0].id as string, expiry: 0 });
+  const [created, setCreated] = useState<{ token: string; info: ApiTokenInfo } | null>(null);
+  const { busy, run } = useBusy(onToast);
+
+  const load = useCallback(
+    () =>
+      api<{ tokens: ApiTokenInfo[] }>("/auth/tokens")
+        .then((r) => setTokens(r.tokens))
+        .catch(() => {}),
+    []
+  );
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const snippet = created ? `export MORA_URL=${window.location.origin} MORA_TOKEN=${created.token} && mora stats` : "";
+  const now = Date.now();
+
+  return (
+    <section className={`mora-mutate ${CARD}`}>
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold">
+          <Terminal className="h-4 w-4 text-[#4E60EC]" /> API Tokens & CLI
+        </h2>
+        <div className="ml-auto flex gap-1.5">
+          <a href="/api/v1/docs" target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 ${BTN_LIGHT}`}>
+            <BookOpen className="h-3 w-3" /> Interactive API Docs
+          </a>
+          <a href="/api/v1/openapi.json" target="_blank" rel="noreferrer" className={`inline-flex items-center gap-1 ${BTN_LIGHT}`}>
+            <FileJson className="h-3 w-3" /> openapi.json
+          </a>
+        </div>
+      </div>
+      <p className="mt-1 text-[11px] text-neutral-500">Personal access tokens for the <span className="font-mono">mora</span> CLI, scripts and agents. Sent as a Bearer token.</p>
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          const preset = SCOPE_PRESETS.find((p) => p.id === form.preset) ?? SCOPE_PRESETS[0];
+          run("create", async () => {
+            const r = await api<{ token: string; info: ApiTokenInfo }>("/auth/tokens", {
+              body: { name: form.name.trim(), scopes: [...preset.scopes], expires_days: EXPIRY[form.expiry].days },
+            });
+            setCreated(r);
+            setForm((f) => ({ ...f, name: "" }));
+            await load();
+          });
+        }}
+        className="mt-3 grid gap-2.5 sm:grid-cols-[1fr_auto_auto_auto] sm:items-end"
+      >
+        <Field label="Name">
+          <input value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="laptop-cli" className={INPUT} />
+        </Field>
+        <Field label="Scopes">
+          <select value={form.preset} onChange={(e) => setForm((f) => ({ ...f, preset: e.target.value }))} className={INPUT}>
+            {SCOPE_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Expires">
+          <select value={form.expiry} onChange={(e) => setForm((f) => ({ ...f, expiry: Number(e.target.value) }))} className={INPUT}>
+            {EXPIRY.map((x, i) => (
+              <option key={x.label} value={i}>
+                {x.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <button disabled={busy === "create" || !form.name.trim()} className={`inline-flex items-center justify-center gap-1 ${BTN_DARK}`}>
+          <KeyRound className="h-3 w-3" /> Create token
+        </button>
+      </form>
+
+      {created && (
+        <div className="mt-3 space-y-2 rounded-xl bg-emerald-50 p-3 text-[11px] text-emerald-900">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium">“{created.info.name}” created — copy it now, it won’t be shown again.</span>
+            <button type="button" onClick={() => setCreated(null)} className="text-emerald-700 hover:underline">
+              Done
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 break-all rounded-lg bg-white px-2.5 py-1.5 font-mono text-[11px] ring-1 ring-emerald-200">{created.token}</code>
+            <CopyButton text={created.token} />
+          </div>
+          <div className="flex items-center gap-2">
+            <code className="min-w-0 flex-1 break-all rounded-lg bg-[#171826] px-2.5 py-1.5 font-mono text-[10.5px] text-white/90">{snippet}</code>
+            <CopyButton text={snippet} label="Copy CLI" />
+          </div>
+        </div>
+      )}
+
+      <div className="mt-3 overflow-x-auto">
+        {tokens.length === 0 ? (
+          <div className="text-xs text-neutral-400">No tokens yet.</div>
+        ) : (
+          <table className="w-full text-left text-[11px]">
+            <thead className="text-neutral-400">
+              <tr>
+                <th className="py-1 pr-3 font-normal">Name</th>
+                <th className="py-1 pr-3 font-normal">Token</th>
+                <th className="py-1 pr-3 font-normal">Scopes</th>
+                <th className="py-1 pr-3 font-normal">Last used</th>
+                <th className="py-1 pr-3 font-normal">Expires</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-black/6">
+              {tokens.map((t) => {
+                const expired = !!t.expires_at && new Date(t.expires_at).getTime() < now;
+                const dead = !!t.revoked_at || expired;
+                return (
+                  <tr key={t.id} className={dead ? "text-neutral-400" : ""}>
+                    <td className="py-1.5 pr-3 font-medium">{t.name}</td>
+                    <td className="py-1.5 pr-3 font-mono">{t.prefix}…</td>
+                    <td className="py-1.5 pr-3">
+                      <div className="flex flex-wrap gap-1">
+                        {t.scopes.map((sc) => (
+                          <span key={sc} className="rounded bg-[#4E60EC]/10 px-1.5 py-0.5 font-mono text-[10px] text-[#3B4AD4]">
+                            {sc}
+                          </span>
+                        ))}
+                      </div>
+                    </td>
+                    <td className="py-1.5 pr-3 tabular-nums">{when(t.last_used_at)}</td>
+                    <td className="py-1.5 pr-3 tabular-nums">{t.expires_at ? when(t.expires_at) : "Never"}</td>
+                    <td className="py-1.5 text-right">
+                      {t.revoked_at ? (
+                        "revoked"
+                      ) : expired ? (
+                        "expired"
+                      ) : (
+                        <button
+                          disabled={busy === `revoke-${t.id}`}
+                          onClick={() =>
+                            run(`revoke-${t.id}`, async () => {
+                              await api(`/auth/tokens/${t.id}`, { method: "DELETE" });
+                              onToast(`Revoked “${t.name}”`);
+                              await load();
+                            })
+                          }
+                          className="rounded-lg px-2 py-1 font-medium text-red-600 hover:bg-red-50 disabled:opacity-50"
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
     </section>
   );
 }

@@ -333,6 +333,41 @@ export interface VisionIndexState {
   current_asset_id?: string | null;
   priority_queue?: number;
   recent_failures?: { asset_id: string; error: string; at: string }[];
+  concurrency?: number;
+  rate_per_sec?: number;
+  eta_secs?: number | null;
+}
+
+/** One background prewarm pipeline (`GET /prewarm/status`). */
+export interface PrewarmPipelineState {
+  running: boolean;
+  paused: boolean;
+  total: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  concurrency: number;
+  rate_per_sec: number;
+  eta_secs: number | null;
+  last_error: string | null;
+}
+
+export interface PrewarmStatus {
+  thumbs: PrewarmPipelineState;
+  videos: PrewarmPipelineState;
+}
+
+/** Personal access token metadata (`/auth/tokens`); the secret is only returned once, on create. */
+export interface ApiTokenInfo {
+  id: string;
+  user_id: string;
+  name: string;
+  prefix: string;
+  scopes: string[];
+  created_at: string;
+  expires_at?: string | null;
+  last_used_at?: string | null;
+  revoked_at?: string | null;
 }
 
 export interface ReviewProposal {

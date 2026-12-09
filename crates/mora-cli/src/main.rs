@@ -1,3 +1,6 @@
+mod client;
+mod remote;
+
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -19,6 +22,8 @@ use tracing_subscriber::EnvFilter;
     about = "Mora Photos — family-first photo library & GPU plugin host"
 )]
 struct Cli {
+    #[command(flatten)]
+    global: client::GlobalArgs,
     #[command(subcommand)]
     command: Commands,
 }
@@ -109,10 +114,10 @@ enum Commands {
         out: PathBuf,
     },
 
-    /// Inspect registered plugins in the local database
+    /// Plugins: list / get / enable / disable / config (`list --db` reads SQLite directly)
     Plugin {
         #[command(subcommand)]
-        action: PluginAction,
+        action: remote::PluginAction,
     },
 
     /// Run Mora's built-in stdio MCP server for external coding agents
@@ -126,16 +131,112 @@ enum Commands {
         #[arg(long, env = "MORA_GPU_TOKEN")]
         gpu_token: Option<String>,
     },
-}
 
-#[derive(Subcommand)]
-enum PluginAction {
-    /// List registered plugins and their capabilities
-    List {
-        #[arg(long, default_value = "./data/mora.db")]
-        db: PathBuf,
+    /// Sign in, mint a Personal Access Token and save it to ~/.config/mora/config.toml
+    Login {
+        /// Email or display name
+        #[arg(long)]
+        user: String,
+        /// Prompted (hidden) when omitted
+        #[arg(long, env = "MORA_PASSWORD", hide_env_values = true)]
+        password: Option<String>,
+        /// Token name (default: mora-cli@<hostname>)
+        #[arg(long, default_value = "")]
+        token_name: String,
+    },
+    /// Personal Access Tokens: create (remote or `--db`), list, revoke
+    Token {
+        #[command(subcommand)]
+        action: remote::TokenAction,
+    },
+    /// Server liveness
+    Health,
+    /// Library, Vision, cache, compute and pipeline statistics
+    Stats,
+    /// Capability manifest (version, mode, auth methods, CLI groups)
+    Capabilities,
+    /// Print the OpenAPI 3.1 document
+    Openapi,
+    /// Vaults: list, create, scan, dry-run, timeline, trips
+    Vault {
+        #[command(subcommand)]
+        action: remote::VaultAction,
+    },
+    /// Assets & stacks: get, stack, pin, trash, restore, purge, update, upload, download, thumb, copy, apply-recipe
+    Asset {
+        #[command(subcommand)]
+        action: remote::AssetAction,
+    },
+    /// Albums: list, create, get, add, remove, delete, roll, share
+    Album {
+        #[command(subcommand)]
+        action: remote::AlbumAction,
+    },
+    /// Hybrid semantic + lexical + EXIF search
+    Search(remote::SearchArgs),
+    /// GPU Vision indexing and People & Pets
+    Vision {
+        #[command(subcommand)]
+        action: remote::VisionAction,
+    },
+    /// Background thumbnail / video-proxy prewarming
+    Prewarm {
+        #[command(subcommand)]
+        action: remote::PrewarmAction,
+    },
+    /// Optical darkroom: stocks, papers, LUTs, renders, exports, contact sheets
+    Darkroom {
+        #[command(subcommand)]
+        action: remote::DarkroomAction,
+    },
+    /// AI: BYOK config, VLM curator, assistant, tools, Review Inbox
+    Ai {
+        #[command(subcommand)]
+        action: remote::AiAction,
+    },
+    /// Public share links
+    Share {
+        #[command(subcommand)]
+        action: remote::ShareAction,
+    },
+    /// Encrypted Mora Vault backup
+    Backup {
+        #[command(subcommand)]
+        action: remote::BackupAction,
+    },
+    /// Mora Link remote-access relay
+    Link {
+        #[command(subcommand)]
+        action: remote::LinkAction,
+    },
+    /// GPU compute nodes
+    Nodes {
+        #[command(subcommand)]
+        action: remote::NodesAction,
+    },
+    /// Audit log
+    Audit {
+        #[arg(long, default_value_t = 60)]
+        limit: u32,
+    },
+    /// Authenticated raw API call: `mora api GET /vaults`, `mora api POST /albums --data '{…}'`
+    Api {
+        /// GET, POST, PUT, PATCH, DELETE
+        method: String,
+        /// Path under /api/v1 (e.g. /vaults) or a full /api/… path
+        path: String,
+        /// JSON body (or @file.json)
+        #[arg(long, short)]
+        data: Option<String>,
+        /// Query parameter K=V (repeatable)
+        #[arg(long, short)]
+        query: Vec<String>,
+        /// Save the response body to a file
+        #[arg(long, short)]
+        output: Option<PathBuf>,
     },
 }
+
 
 /// Make sure the archive root is attached to a vault, returning `(vault_id, actor)` to rescan.
 fn attach_scan_dir(
@@ -173,7 +274,14 @@ fn attach_scan_dir(
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() {
+    if let Err(e) = run().await {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_writer(io::stderr)
         .with_env_filter(
@@ -182,6 +290,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
+    let g = cli.global;
+    let remote = || client::Client::new(&g);
     match cli.command {
         Commands::Serve {
             bind,
@@ -356,26 +466,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        Commands::Plugin {
-            action: PluginAction::List { db },
-        } => {
-            let store = MoraDb::open(&db)?;
-            let plugins = store.list_plugins()?;
-            if plugins.is_empty() {
-                println!("No plugins registered yet. Start a plugin worker to register.");
-            } else {
-                for p in plugins {
-                    println!(
-                        "{} v{} [{}] — capabilities: {} (last seen: {})",
-                        p.manifest.id,
-                        p.manifest.version,
-                        p.manifest.license,
-                        p.manifest.capabilities.join(", "),
-                        p.last_seen_at.to_rfc3339()
-                    );
-                }
-            }
+        Commands::Plugin { action } => remote::plugin(&g, action).await?,
+        Commands::Login {
+            user,
+            password,
+            token_name,
+        } => remote::login(&g, user, password, token_name).await?,
+        Commands::Token { action } => remote::token(&remote()?, action).await?,
+        Commands::Health => {
+            let c = remote()?;
+            c.print(&c.get("/health").await?, &[]);
         }
+        Commands::Stats => {
+            let c = remote()?;
+            c.print(&c.get("/stats").await?, &[]);
+        }
+        Commands::Capabilities => {
+            let c = remote()?;
+            c.print(&c.get("/capabilities").await?, &[]);
+        }
+        Commands::Openapi => {
+            let c = remote()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&c.get("/openapi.json").await?)?
+            );
+        }
+        Commands::Vault { action } => remote::vault(&remote()?, action).await?,
+        Commands::Asset { action } => remote::asset(&remote()?, action).await?,
+        Commands::Album { action } => remote::album(&remote()?, action).await?,
+        Commands::Search(args) => remote::search(&remote()?, args).await?,
+        Commands::Vision { action } => remote::vision(&remote()?, action).await?,
+        Commands::Prewarm { action } => remote::prewarm(&remote()?, action).await?,
+        Commands::Darkroom { action } => remote::darkroom(&remote()?, action).await?,
+        Commands::Ai { action } => remote::ai(&remote()?, action).await?,
+        Commands::Share { action } => remote::share(&remote()?, action).await?,
+        Commands::Backup { action } => remote::backup(&remote()?, action).await?,
+        Commands::Link { action } => remote::link(&remote()?, action).await?,
+        Commands::Nodes { action } => remote::nodes(&remote()?, action).await?,
+        Commands::Audit { limit } => {
+            let c = remote()?;
+            c.print(
+                &c.get_q("/audit", &[("limit".into(), limit.to_string())])
+                    .await?,
+                &["created_at", "actor_id", "action", "target_type", "target_id"],
+            );
+        }
+        Commands::Api {
+            method,
+            path,
+            data,
+            query,
+            output,
+        } => remote::api(&remote()?, method, path, data, query, output).await?,
 
         Commands::Mcp {
             db,

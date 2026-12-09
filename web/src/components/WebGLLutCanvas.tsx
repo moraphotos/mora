@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
 /**
  * 60fps WebGL film preview: photo → exposure (linear light) → trilinear 3D LUT → contrast / warmth.
@@ -81,6 +81,10 @@ interface Props {
   className?: string;
   onImageSize?: (w: number, h: number) => void;
   onLutReady?: (url: string | null) => void;
+  /** The photo at `imageUrl` is decoded and on screen. */
+  onLoad?: () => void;
+  /** The photo at `imageUrl` could not be loaded or decoded. */
+  onError?: () => void;
 }
 
 interface GlState {
@@ -119,9 +123,15 @@ export function WebGLLutCanvas({
   className,
   onImageSize,
   onLutReady,
+  onLoad,
+  onError,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const glRef = useRef<GlState | null>(null);
+  /** No WebGL (context refused or shaders failed): show the plain photo instead of a black canvas. */
+  const [noGl, setNoGl] = useState(false);
+  const cb = useRef({ onImageSize, onLoad, onError });
+  cb.current = { onImageSize, onLoad, onError };
   const frame = useRef(0);
   const uniforms = useRef({ exposureEv, contrast, warmth, lutOn: false });
   uniforms.current.exposureEv = exposureEv;
@@ -154,24 +164,35 @@ export function WebGLLutCanvas({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const gl = canvas.getContext("webgl", { premultipliedAlpha: false, antialias: false });
-    if (!gl) return;
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VERT));
-    gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FRAG));
-    gl.linkProgram(prog);
-    gl.useProgram(prog);
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, "aPos");
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    const uni: GlState["uni"] = {};
-    for (const n of ["uImg", "uLut", "uN", "uLutOn", "uGain", "uContrast", "uWarmth"]) uni[n] = gl.getUniformLocation(prog, n);
-    gl.uniform1i(uni.uImg, 0);
-    gl.uniform1i(uni.uLut, 1);
-    glRef.current = { gl, uni, img: makeTexture(gl), lut: makeTexture(gl), lutN: 33, hasImg: false };
+    if (!gl) {
+      setNoGl(true);
+      return;
+    }
+    try {
+      const prog = gl.createProgram()!;
+      gl.attachShader(prog, compile(gl, gl.VERTEX_SHADER, VERT));
+      gl.attachShader(prog, compile(gl, gl.FRAGMENT_SHADER, FRAG));
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) ?? "link");
+      gl.useProgram(prog);
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const loc = gl.getAttribLocation(prog, "aPos");
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      const uni: GlState["uni"] = {};
+      for (const n of ["uImg", "uLut", "uN", "uLutOn", "uGain", "uContrast", "uWarmth"]) uni[n] = gl.getUniformLocation(prog, n);
+      gl.uniform1i(uni.uImg, 0);
+      gl.uniform1i(uni.uLut, 1);
+      glRef.current = { gl, uni, img: makeTexture(gl), lut: makeTexture(gl), lutN: 33, hasImg: false };
+    } catch (e) {
+      console.warn("WebGL preview unavailable, falling back to <img>:", e);
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      setNoGl(true);
+      return;
+    }
     return () => {
       cancelAnimationFrame(frame.current);
       gl.getExtension("WEBGL_lose_context")?.loseContext();
@@ -179,8 +200,16 @@ export function WebGLLutCanvas({
     };
   }, []);
 
-  // Photo
+  // Photo: wipe the previous one first so ←/→ never shows a stale frame while the next decodes.
   useEffect(() => {
+    if (noGl) return;
+    const s0 = glRef.current;
+    if (s0) {
+      cancelAnimationFrame(frame.current);
+      s0.hasImg = false;
+      s0.gl.clearColor(0, 0, 0, 0);
+      s0.gl.clear(s0.gl.COLOR_BUFFER_BIT);
+    }
     let alive = true;
     const img = new Image();
     img.decoding = "async";
@@ -195,15 +224,20 @@ export function WebGLLutCanvas({
       gl.bindTexture(gl.TEXTURE_2D, s.img);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, img);
       s.hasImg = true;
-      onImageSize?.(img.naturalWidth, img.naturalHeight);
+      cb.current.onImageSize?.(img.naturalWidth, img.naturalHeight);
       draw();
+      cb.current.onLoad?.();
+    };
+    img.onerror = () => {
+      if (alive) cb.current.onError?.();
     };
     img.src = imageUrl;
     return () => {
       alive = false;
+      img.onload = img.onerror = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageUrl]);
+  }, [imageUrl, noGl]);
 
   // LUT strip (cached across stocks; hover → instant swap)
   useEffect(() => {
@@ -242,5 +276,20 @@ export function WebGLLutCanvas({
   // Slider drags: just a redraw, no React re-layout
   useEffect(draw, [exposureEv, contrast, warmth]);
 
+  if (noGl) {
+    return (
+      <img
+        src={imageUrl}
+        alt=""
+        draggable={false}
+        className={`${className ?? ""} object-contain`}
+        onLoad={(e) => {
+          cb.current.onImageSize?.(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight);
+          cb.current.onLoad?.();
+        }}
+        onError={() => cb.current.onError?.()}
+      />
+    );
+  }
   return <canvas ref={canvasRef} className={className} />;
 }

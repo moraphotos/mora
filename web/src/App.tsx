@@ -752,8 +752,10 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                   canInvite={auth.authenticated || auth.auth_disabled}
                   onRefresh={refreshAll}
                   onLutsChanged={refreshCatalog}
-                  onStartVisionIndex={async (force) => {
-                    const vs = await api<VisionIndexState>(`/vision/index?force=${force}`, { method: "POST" });
+                  onStartVisionIndex={async (force, concurrency) => {
+                    const vs = await api<VisionIndexState>(`/vision/index?force=${force}${concurrency ? `&concurrency=${concurrency}` : ""}`, {
+                      method: "POST",
+                    });
                     setVision(vs);
                     notify(vs.total ? `GPU indexing ${vs.total.toLocaleString()} photos` : "Everything is already indexed");
                   }}

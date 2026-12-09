@@ -858,11 +858,21 @@ fn read_cached(img_path: &Path, meta_path: &Path, content_type: &str) -> Option<
     })
 }
 
+/// Write `bytes` via a unique temp file + rename so concurrent readers never see a partial file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Meta first, then the image: a visible image always has its metadata.
 fn write_cached(img_path: &Path, meta_path: &Path, outcome: &RenderOutcome) {
     if let Some(parent) = img_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(img_path, &outcome.bytes);
     let meta = CacheMeta {
         compute_node: outcome.compute_node.clone(),
         compute_device: outcome.compute_device.clone(),
@@ -870,8 +880,9 @@ fn write_cached(img_path: &Path, meta_path: &Path, outcome: &RenderOutcome) {
         content_type: Some(outcome.content_type.clone()),
     };
     if let Ok(json_str) = serde_json::to_string(&meta) {
-        let _ = std::fs::write(meta_path, json_str);
+        let _ = write_atomic(meta_path, json_str.as_bytes());
     }
+    let _ = write_atomic(img_path, &outcome.bytes);
 }
 
 /// Remove every cached derivative of the given assets (thumbs, darkroom renders).

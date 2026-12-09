@@ -635,3 +635,36 @@ pub struct BackupFile {
     /// `[{ "pack_id": hex, "offset": u64, "length": u64 }]`, in file order.
     pub segments: Value,
 }
+
+/// Personal Access Token scopes. `admin` grants everything.
+pub const API_TOKEN_SCOPES: &[&str] = &["read", "write", "darkroom", "ai", "admin"];
+
+/// Public metadata of a Personal Access Token (the plaintext is shown only once).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiTokenInfo {
+    pub id: String,
+    pub user_id: String,
+    pub name: String,
+    pub prefix: String,
+    pub scopes: Vec<String>,
+    pub created_at: String,
+    pub expires_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+/// Library composition for `GET /api/v1/stats`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LibraryCounts {
+    pub files: i64,
+    pub stacks: i64,
+    pub albums: i64,
+    pub trashed: i64,
+    pub videos: i64,
+    pub raws: i64,
+    pub edits: i64,
+    pub virtual_copies: i64,
+    /// Image stacks eligible for Vision indexing.
+    pub vision_targets: i64,
+    pub vision_indexed: i64,
+}

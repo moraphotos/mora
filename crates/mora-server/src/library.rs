@@ -110,6 +110,7 @@ pub async fn stream_asset(
     Path(asset_id): Path<String>,
     req: Request,
 ) -> Result<Response, ApiError> {
+    let _interactive = state.interactive_guard();
     let asset = state.db.physical_asset(&state.db.get_asset(&asset_id)?)?;
     let query = req.uri().query().unwrap_or("");
     let want_original = query.split('&').any(|kv| kv == "original=1" || kv == "original=true");

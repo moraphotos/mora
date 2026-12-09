@@ -231,7 +231,12 @@ export function LightboxDarkroom({
   const [patch, setPatch] = useState<{ url: string; x: number; y: number; loading: boolean } | null>(null);
   const [sheet, setSheet] = useState<{ url: string; title: string; blob: Blob } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [ratio, setRatio] = useState(1.5);
+  /** Natural aspect ratio of every image decoded so far, by URL. */
+  const [sizes, setSizes] = useState<Record<string, number>>({});
+  /** Preview URLs that failed to load; the source chain skips them. */
+  const [failed, setFailed] = useState<Record<string, true>>({});
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const [slowLoad, setSlowLoad] = useState(false);
   const [box, setBox] = useState({ w: 0, h: 0 });
   const stageRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -299,19 +304,56 @@ export function LightboxDarkroom({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer?.id, stack?.stack_id]);
 
-  /* ---------------- fit the compare box into the stage */
+  /* ---------------- preview source: best available URL, falling back on load errors */
+  const darkroomOn = sidebar === "darkroom" && !isVideo;
+  const placeholderUrl = layer ? media.thumb(layer.id, 480) : null;
+  const sourceUrl = useMemo(() => {
+    if (!layer) return null;
+    const chain = [
+      ...(darkroomOn ? [media.thumb(develop.sourceId, 1440)] : []),
+      media.thumb(layer.id, 1440),
+      media.thumb(layer.id, 480),
+      media.original(layer.id),
+    ];
+    return chain.find((u) => !failed[u]) ?? null;
+  }, [layer, darkroomOn, develop.sourceId, failed]);
+  const hiResLoaded = !!sourceUrl && loadedUrl === sourceUrl;
+  const onSourceSize = (w: number, h: number) =>
+    sourceUrl && setSizes((m) => (m[sourceUrl] === w / h ? m : { ...m, [sourceUrl]: w / h }));
+  const onSourceLoaded = () => setLoadedUrl(sourceUrl);
+  const onSourceError = () => sourceUrl && setFailed((f) => ({ ...f, [sourceUrl]: true }));
+
+  // Hi-res decode → cached placeholder → catalog dimensions → 3:2.
+  const ratio =
+    (sourceUrl && sizes[sourceUrl]) ||
+    (placeholderUrl && sizes[placeholderUrl]) ||
+    (layer?.width && layer?.height ? layer.width / layer.height : 1.5);
+
+  useEffect(() => {
+    setSlowLoad(false);
+    if (hiResLoaded || !sourceUrl) return;
+    const t = setTimeout(() => setSlowLoad(true), 300);
+    return () => clearTimeout(t);
+  }, [sourceUrl, hiResLoaded]);
+
+  /* ---------------- fit the compare box into the stage (the stage only mounts once the asset is in) */
+  const stageMounted = !!asset && !!layer;
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
+    const fit = () => {
+      if (el.clientWidth <= 0 || el.clientHeight <= 0) return;
       const W = el.clientWidth - 32;
       const H = el.clientHeight - 32;
-      const w = Math.min(W, H * ratio);
-      setBox({ w, h: w / ratio });
-    });
+      const w = Math.max(120, Math.floor(Math.min(W, H * ratio)));
+      const h = Math.max(120, Math.floor(w / ratio));
+      setBox((b) => (b.w === w && b.h === h ? b : { w, h }));
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [ratio]);
+  }, [ratio, stageMounted, isVideo]);
 
   /* ---------------- GPU pipeline (release-to-physics), stale requests aborted */
   const stagesKey = useCallback((s: Stage[]) => `${develop.id}:${JSON.stringify(activeStages(s))}`, [develop.id]);
@@ -645,8 +687,6 @@ export function LightboxDarkroom({
     );
   }
 
-  const darkroomOn = sidebar === "darkroom" && !isVideo;
-  const sourceUrl = media.thumb(develop.sourceId, 1440);
   const showFilm = darkroomOn && !peekOriginal;
   const exif = [formatCamera(layer), layer.exif?.lens, layer.exif?.focal_length, layer.exif?.aperture, layer.exif?.shutter, layer.exif?.iso ? `ISO ${layer.exif.iso}` : null]
     .filter(Boolean)
@@ -796,17 +836,51 @@ export function LightboxDarkroom({
               style={{ width: box.w, height: box.h }}
               onClick={loupeAt}
             >
+              {/* Instant placeholder: the 480px thumb is already warm from the timeline. */}
+              {placeholderUrl && (
+                <img
+                  src={placeholderUrl}
+                  alt=""
+                  draggable={false}
+                  onLoad={(e) => {
+                    const r = e.currentTarget.naturalWidth / e.currentTarget.naturalHeight;
+                    setSizes((m) => (m[placeholderUrl] === r ? m : { ...m, [placeholderUrl]: r }));
+                  }}
+                  className="absolute inset-0 h-full w-full object-contain transition-opacity duration-300"
+                  style={{ opacity: hiResLoaded ? 0 : 1 }}
+                />
+              )}
+              {slowLoad && sourceUrl && (
+                <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur">
+                  正在加载高清预览…
+                </div>
+              )}
+              {!sourceUrl && (
+                <div className="absolute inset-x-0 bottom-3 z-10 flex justify-center">
+                  <a
+                    href={media.original(layer.id)}
+                    download
+                    className="rounded-full bg-black/70 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur hover:bg-black/85"
+                  >
+                    无法加载高清预览 · 下载原图
+                  </a>
+                </div>
+              )}
               {darkroomOn ? (
                 <>
-                  <WebGLLutCanvas
-                    imageUrl={sourceUrl}
-                    lutUrl={showFilm ? lutUrl : null}
-                    exposureEv={showFilm ? liveEv : 0}
-                    contrast={showFilm ? liveContrast : 0}
-                    warmth={showFilm ? liveWarmth : 0}
-                    onImageSize={(w, h) => setRatio(w / h)}
-                    className="absolute inset-0 h-full w-full"
-                  />
+                  {sourceUrl && (
+                    <WebGLLutCanvas
+                      imageUrl={sourceUrl}
+                      lutUrl={showFilm ? lutUrl : null}
+                      exposureEv={showFilm ? liveEv : 0}
+                      contrast={showFilm ? liveContrast : 0}
+                      warmth={showFilm ? liveWarmth : 0}
+                      onImageSize={onSourceSize}
+                      onLoad={onSourceLoaded}
+                      onError={onSourceError}
+                      className="absolute inset-0 h-full w-full"
+                    />
+                  )}
                   {render && showFilm && (
                     <img
                       key={render.url}
@@ -834,7 +908,7 @@ export function LightboxDarkroom({
                       style={{ clipPath: `inset(0 ${100 - p2}% 0 0)` }}
                     />
                   )}
-                  {effectiveView !== "single" && (
+                  {effectiveView !== "single" && sourceUrl && (
                     <img
                       src={sourceUrl}
                       alt="Original"
@@ -859,7 +933,19 @@ export function LightboxDarkroom({
                 </>
               ) : (
                 <>
-                  <img src={media.thumb(layer.id, 1440)} alt="" className="h-full w-full object-contain" onLoad={(e) => setRatio(e.currentTarget.naturalWidth / e.currentTarget.naturalHeight)} />
+                  {sourceUrl && (
+                    <img
+                      key={sourceUrl}
+                      src={sourceUrl}
+                      alt=""
+                      className="absolute inset-0 h-full w-full object-contain"
+                      onLoad={(e) => {
+                        onSourceSize(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight);
+                        onSourceLoaded();
+                      }}
+                      onError={onSourceError}
+                    />
+                  )}
                   <FaceBoxes assetId={layer.id} readOnly={readOnly} onChanged={() => setDetectionsKey((k) => k + 1)} onToast={onToast} />
                 </>
               )}
