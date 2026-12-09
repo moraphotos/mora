@@ -1,18 +1,19 @@
 {
   "id": "org.moraphotos.gpu-node",
-  "name": "Mora GPU Compute Node (CUDA + SpektraFilm)",
-  "version": "0.2.0",
+  "name": "Mora GPU Compute Node (CUDA + Vision AI + SpektraFilm)",
+  "version": "0.3.0",
   "protocol_version": "1.0",
   "license": "GPL-3.0",
   "author": "Mora Photos (Optical Darkroom powered by andreavolpato/spektrafilm)",
   "homepage": "https://github.com/moraphotos/mora/tree/main/plugins/gpu-service",
-  "capabilities": ["media.thumbnail", "darkroom.pipeline"],
+  "capabilities": ["media.thumbnail", "vision.analyzer", "darkroom.pipeline"],
   "execution_modes": ["direct_rpc", "pull_queue"],
   "endpoint_url": "http://192.168.31.25:8120",
   "scopes": [
     "assets:read_proxy",
     "assets:read_original",
-    "derivatives:write"
+    "derivatives:write",
+    "embeddings:write"
   ],
   "ui_schema": {
     "slot": "darkroom.inspector",

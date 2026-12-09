@@ -83,6 +83,7 @@ pub struct User {
     pub id: String,
     pub email: String,
     pub display_name: String,
+    pub role_label: String,
     pub created_at: DateTime<Utc>,
 }
 
@@ -113,16 +114,111 @@ pub struct Asset {
     pub rel_path: String,
     pub sha256: Option<String>,
     pub mime_type: String,
+    pub media_type: String,
     pub width: Option<i64>,
     pub height: Option<i64>,
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub exif: Value,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub is_favorite: bool,
+    pub is_archived: bool,
+    pub rating: i64,
+    pub caption: String,
+    pub ocr_text: String,
+    pub dominant_color: Option<String>,
+    pub quality_score: Option<f64>,
+    pub is_blurry: bool,
+    pub vision_indexed_at: Option<DateTime<Utc>>,
+    pub tags: Vec<String>,
+    pub has_recipe: bool,
     pub taken_at: Option<DateTime<Utc>>,
     pub trashed_at: Option<DateTime<Utc>>,
     pub trashed_by_user_id: Option<String>,
     pub trash_reason: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AssetPatch {
+    pub is_favorite: Option<bool>,
+    pub is_archived: Option<bool>,
+    pub rating: Option<i64>,
+    pub caption: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Album {
+    pub id: String,
+    pub vault_id: Option<String>,
+    pub title: String,
+    pub description: String,
+    pub cover_asset_id: Option<String>,
+    pub asset_count: i64,
+    pub created_by_user_id: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SharedLink {
+    pub id: String,
+    pub token: String,
+    pub title: String,
+    pub album_id: Option<String>,
+    pub asset_id: Option<String>,
+    pub allow_download: bool,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub created_by_user_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityCluster {
+    pub id: String,
+    pub kind: String,
+    pub species: String,
+    pub name: Option<String>,
+    pub cover_detection_id: Option<String>,
+    pub cover_asset_id: Option<String>,
+    pub hidden: bool,
+    pub asset_count: i64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetDetection {
+    pub id: String,
+    pub asset_id: String,
+    pub entity_id: Option<String>,
+    pub entity_name: Option<String>,
+    pub kind: String,
+    pub label: String,
+    pub bbox: [f64; 4],
+    pub confidence: f64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub asset: Asset,
+    pub score: f64,
+    pub match_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchFacets {
+    pub cameras: Vec<String>,
+    pub tags: Vec<(String, i64)>,
+    pub years: Vec<String>,
+    pub geotagged_count: i64,
+    pub indexed_count: i64,
+    pub favorites_count: i64,
+    pub recipes_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,18 +262,13 @@ pub struct PluginManifest {
     pub author: String,
     #[serde(default)]
     pub homepage: Option<String>,
-    /// Supported extension points (e.g. "darkroom.pipeline", "vision.analyzer", "agent.workflow")
     pub capabilities: Vec<String>,
-    /// Supported execution modes ("pull_queue", "direct_rpc")
     #[serde(default = "default_execution_modes")]
     pub execution_modes: Vec<String>,
-    /// Optional Fast-Lane HTTP RPC endpoint (e.g. for interactive darkroom previews)
     #[serde(default)]
     pub endpoint_url: Option<String>,
-    /// Declared permission scopes (cannot include `assets:hard_delete`)
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// Declarative UI parameter schema rendered dynamically by Mora Web UI
     #[serde(default)]
     pub ui_schema: Value,
 }
@@ -343,12 +434,40 @@ pub struct NewReviewProposal {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookEndpoint {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    pub events: Vec<String>,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub id: String,
+    pub actor_id: String,
+    pub action: String,
+    pub target_type: String,
+    pub target_id: String,
+    pub metadata: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStats {
     pub version: String,
     pub plugin_protocol_version: String,
     pub vaults: i64,
     pub active_assets: i64,
     pub trashed_assets: i64,
+    pub archived_assets: i64,
+    pub favorites_assets: i64,
+    pub indexed_assets: i64,
+    pub geotagged_assets: i64,
+    pub albums: i64,
+    pub entities: i64,
+    pub shared_links: i64,
     pub plugins: i64,
     pub compute_nodes: i64,
     pub queued_jobs: i64,
