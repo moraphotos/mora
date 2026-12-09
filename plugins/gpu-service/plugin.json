@@ -1,0 +1,109 @@
+{
+  "id": "org.moraphotos.gpu-node",
+  "name": "Mora GPU Compute Node (CUDA + SpektraFilm)",
+  "version": "0.2.0",
+  "protocol_version": "1.0",
+  "license": "GPL-3.0",
+  "author": "Mora Photos (Optical Darkroom powered by andreavolpato/spektrafilm)",
+  "homepage": "https://github.com/moraphotos/mora/tree/main/plugins/gpu-service",
+  "capabilities": ["media.thumbnail", "darkroom.pipeline"],
+  "execution_modes": ["direct_rpc", "pull_queue"],
+  "endpoint_url": "http://192.168.31.25:8120",
+  "scopes": [
+    "assets:read_proxy",
+    "assets:read_original",
+    "derivatives:write"
+  ],
+  "ui_schema": {
+    "slot": "darkroom.inspector",
+    "title": "SpektraFilm Optical Darkroom",
+    "controls": [
+      {
+        "key": "film_stock",
+        "type": "select",
+        "label": "Film Negative / Slide Stock",
+        "default": "kodak_portra_400",
+        "options": [
+          { "value": "kodak_portra_400", "label": "Kodak Portra 400" },
+          { "value": "kodak_portra_160", "label": "Kodak Portra 160" },
+          { "value": "kodak_portra_800", "label": "Kodak Portra 800" },
+          { "value": "kodak_gold_200", "label": "Kodak Gold 200" },
+          { "value": "kodak_ektar_100", "label": "Kodak Ektar 100" },
+          { "value": "kodak_vision3_500t", "label": "Kodak Vision3 500T (Cinema)" },
+          { "value": "kodak_vision3_250d", "label": "Kodak Vision3 250D (Cinema)" },
+          { "value": "kodak_kodachrome_64", "label": "Kodak Kodachrome 64" },
+          { "value": "fujifilm_pro_400h", "label": "Fujifilm Pro 400H" },
+          { "value": "fujifilm_velvia_100", "label": "Fujifilm Velvia 100" },
+          { "value": "fujifilm_xtra_400", "label": "Fujifilm Superia X-TRA 400" }
+        ]
+      },
+      {
+        "key": "print_paper",
+        "type": "select",
+        "label": "Optical Print Paper",
+        "default": "kodak_endura_premier",
+        "options": [
+          { "value": "kodak_endura_premier", "label": "Kodak Endura Premier" },
+          { "value": "kodak_portra_endura", "label": "Kodak Portra Endura" },
+          { "value": "fujifilm_crystal_archive_typeii", "label": "Fujifilm Crystal Archive Type II" },
+          { "value": "kodak_2383", "label": "Kodak 2383 Print Film" },
+          { "value": "direct_scan", "label": "Direct Negative Scan" }
+        ]
+      },
+      {
+        "key": "exposure_ev",
+        "type": "slider",
+        "label": "Camera Exposure (EV)",
+        "min": -2.5,
+        "max": 2.5,
+        "step": 0.1,
+        "default": 0.0
+      },
+      {
+        "key": "halation_amount",
+        "type": "slider",
+        "label": "Halation Scatter",
+        "min": 0.0,
+        "max": 2.5,
+        "step": 0.1,
+        "default": 1.0
+      },
+      {
+        "key": "grain_amount",
+        "type": "slider",
+        "label": "Silver Halide Grain",
+        "min": 0.0,
+        "max": 2.0,
+        "step": 0.1,
+        "default": 1.0
+      },
+      {
+        "key": "diffusion_strength",
+        "type": "slider",
+        "label": "Black Pro-Mist Diffusion",
+        "min": 0.0,
+        "max": 2.0,
+        "step": 0.125,
+        "default": 0.0
+      },
+      {
+        "key": "enlarger_y",
+        "type": "slider",
+        "label": "Enlarger Yellow Filter",
+        "min": -35.0,
+        "max": 35.0,
+        "step": 1.0,
+        "default": 0.0
+      },
+      {
+        "key": "enlarger_m",
+        "type": "slider",
+        "label": "Enlarger Magenta Filter",
+        "min": -35.0,
+        "max": 35.0,
+        "step": 1.0,
+        "default": 0.0
+      }
+    ]
+  }
+}

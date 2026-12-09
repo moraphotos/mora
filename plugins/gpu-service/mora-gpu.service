@@ -1,0 +1,16 @@
+[Unit]
+Description=Mora Photos GPU Compute Node (CUDA Thumbnails + SpektraFilm Darkroom)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/mora-gpu
+Environment=MORA_GPU_NODE_NAME=lucaspc
+Environment=MORA_GPU_PUBLIC_URL=http://192.168.31.25:8120
+ExecStart=/srv/mora-gpu/.venv/bin/python /srv/mora-gpu/server.py --host 0.0.0.0 --port 8120 --public-url http://192.168.31.25:8120
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

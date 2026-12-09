@@ -33,7 +33,8 @@ mora/
 ├── web/                  # React + TypeScript + Vite + Tailwind Web/PWA client
 ├── plugins/
 │   ├── sdk-python/       # Official Python SDK (`mora-plugin-sdk`) for building plugins in ~30 lines
-│   ├── spektrafilm/      # Official GPL-3.0 optical spectral film darkroom plugin (decoupled out-of-process)
+│   ├── gpu-service/      # Official LAN/Cloud GPU Compute Node (CUDA thumbnails + real SpektraFilm darkroom)
+│   ├── spektrafilm/      # Official GPL-3.0 optical spectral film Pull-Queue worker skeleton
 │   └── vlm-curator/      # Official VLM & Agentic batch photo curation plugin
 ├── docs/
 │   ├── ARCHITECTURE.md   # System design, Vault RBAC, Storage, Agentic & Commercialization boundaries

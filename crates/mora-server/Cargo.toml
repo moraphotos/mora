@@ -9,9 +9,14 @@ homepage.workspace = true
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+image.workspace = true
+kamadak-exif.workspace = true
 mora-core = { path = "../mora-core" }
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+walkdir.workspace = true

@@ -1,6 +1,7 @@
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use mora_core::MoraDb;
@@ -8,7 +9,7 @@ use serde_json::{Value, json};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(name = "mora", version, about = "Mora Photos — family-first photo library & plugin host")]
+#[command(name = "mora", version, about = "Mora Photos — family-first photo library & GPU plugin host")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -26,11 +27,23 @@ enum Commands {
         #[arg(long, default_value = "./data/mora.db")]
         db: PathBuf,
 
+        /// Directory for cached thumbnails and darkroom derivatives
+        #[arg(long, default_value = "./data/cache")]
+        cache_dir: PathBuf,
+
         /// Optional directory containing built web UI (`web/dist`)
         #[arg(long)]
         web_dist: Option<PathBuf>,
 
-        /// Seed sample family vault & review proposal on an empty database
+        /// Optional LAN/Cloud GPU compute endpoint(s), e.g. http://192.168.31.25:8120
+        #[arg(long = "gpu-endpoint")]
+        gpu_endpoints: Vec<String>,
+
+        /// Optional local directory to attach & scan into the seeded Family Shared Archive
+        #[arg(long)]
+        scan_dir: Option<PathBuf>,
+
+        /// Seed household users, Family Shared Archive & sample review proposal on an empty DB
         #[arg(long)]
         demo_seed: bool,
     },
@@ -70,14 +83,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Serve {
             bind,
             db,
+            cache_dir,
             web_dist,
+            gpu_endpoints,
+            scan_dir,
             demo_seed,
         } => {
             let store = MoraDb::open(&db)?;
             if demo_seed {
-                mora_server::seed_demo_data(&store)?;
+                mora_server::seed_demo_data(&store, scan_dir.as_ref())?;
             }
-            let app = mora_server::build_router(store, web_dist);
+
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(10))
+                .build()?;
+
+            for (idx, endpoint) in gpu_endpoints.iter().enumerate() {
+                let label = format!("gpu-node-{}", idx + 1);
+                let node = store.upsert_compute_node(&label, endpoint, (idx as i64 + 1) * 10)?;
+                mora_server::sync_compute_node_manifest(&store, &http, &node.endpoint_url).await;
+                tracing::info!("Registered GPU compute endpoint: {}", node.endpoint_url);
+            }
+
+            // Also sync manifests of any previously saved compute nodes
+            for node in store.list_compute_nodes()? {
+                if node.enabled {
+                    mora_server::sync_compute_node_manifest(&store, &http, &node.endpoint_url)
+                        .await;
+                }
+            }
+
+            let app = mora_server::build_router(store, cache_dir, web_dist);
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!("Mora Core listening on http://{bind} (db={})", db.display());
             axum::serve(listener, app).await?;
@@ -112,7 +149,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Minimal stdio JSON-RPC 2.0 MCP server so external coding agents can query Mora safely.
 fn run_mcp_stdio(db: MoraDb) -> io::Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -146,7 +182,7 @@ fn run_mcp_stdio(db: MoraDb) -> io::Result<()> {
                     "tools": [
                         {
                             "name": "mora_system_info",
-                            "description": "Read Mora library stats, registered plugins, and queue depth",
+                            "description": "Read Mora library stats, GPU compute nodes, plugins, and queue depth",
                             "inputSchema": { "type": "object", "properties": {} }
                         },
                         {

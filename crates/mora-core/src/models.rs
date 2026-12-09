@@ -115,10 +115,23 @@ pub struct Asset {
     pub mime_type: String,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub exif: Value,
     pub taken_at: Option<DateTime<Utc>>,
     pub trashed_at: Option<DateTime<Utc>>,
     pub trashed_by_user_id: Option<String>,
     pub trash_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeNode {
+    pub id: String,
+    pub name: String,
+    pub endpoint_url: String,
+    pub priority: i64,
+    pub enabled: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -337,6 +350,7 @@ pub struct SystemStats {
     pub active_assets: i64,
     pub trashed_assets: i64,
     pub plugins: i64,
+    pub compute_nodes: i64,
     pub queued_jobs: i64,
     pub pending_reviews: i64,
 }

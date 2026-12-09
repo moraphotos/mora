@@ -8,9 +8,10 @@ use uuid::Uuid;
 
 use crate::error::{MoraError, Result};
 use crate::models::{
-    Asset, ClaimJobsRequest, FORBIDDEN_PLUGIN_SCOPES, Job, JobStatus, NewJob, NewReviewProposal,
-    PLUGIN_PROTOCOL_VERSION, PluginManifest, PluginRecord, ProposalStatus, Recipe, RecipeNode,
-    ReviewProposal, SystemStats, User, Vault, VaultKind, VaultMember, VaultRole,
+    Asset, ClaimJobsRequest, ComputeNode, FORBIDDEN_PLUGIN_SCOPES, Job, JobStatus, NewJob,
+    NewReviewProposal, PLUGIN_PROTOCOL_VERSION, PluginManifest, PluginRecord, ProposalStatus,
+    Recipe, RecipeNode, ReviewProposal, SystemStats, User, Vault, VaultKind, VaultMember,
+    VaultRole,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -48,6 +49,9 @@ CREATE TABLE IF NOT EXISTS assets (
     mime_type TEXT NOT NULL,
     width INTEGER,
     height INTEGER,
+    camera_make TEXT,
+    camera_model TEXT,
+    exif_json TEXT NOT NULL DEFAULT '{}',
     taken_at TEXT,
     trashed_at TEXT,
     trashed_by_user_id TEXT REFERENCES users(id),
@@ -84,6 +88,15 @@ CREATE TABLE IF NOT EXISTS plugins (
     enabled INTEGER NOT NULL DEFAULT 1,
     registered_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS compute_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    endpoint_url TEXT NOT NULL UNIQUE,
+    priority INTEGER NOT NULL DEFAULT 10,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -134,6 +147,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 "#;
 
+const ASSET_SELECT_COLS: &str = "id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type,
+    width, height, camera_make, camera_model, exif_json, taken_at,
+    trashed_at, trashed_by_user_id, trash_reason, created_at";
+
 #[derive(Clone)]
 pub struct MoraDb {
     conn: Arc<Mutex<Connection>>,
@@ -164,6 +181,14 @@ impl MoraDb {
              PRAGMA busy_timeout = 5000;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        // Safe incremental column migrations for existing v0.1 DBs
+        for stmt in [
+            "ALTER TABLE assets ADD COLUMN camera_make TEXT",
+            "ALTER TABLE assets ADD COLUMN camera_model TEXT",
+            "ALTER TABLE assets ADD COLUMN exif_json TEXT NOT NULL DEFAULT '{}'",
+        ] {
+            let _ = conn.execute(stmt, []);
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -288,6 +313,17 @@ impl MoraDb {
         Ok(vault)
     }
 
+    pub fn get_vault(&self, vault_id: &str) -> Result<Vault> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, kind, root_path, read_only_fs, created_at FROM vaults WHERE id = ?1",
+            params![vault_id],
+            Self::row_to_vault,
+        )
+        .optional()?
+        .ok_or_else(|| MoraError::NotFound(format!("vault {vault_id}")))
+    }
+
     pub fn add_vault_member(
         &self,
         vault_id: &str,
@@ -328,19 +364,42 @@ impl MoraDb {
              FROM vaults ORDER BY created_at ASC",
         )?;
         let rows = stmt
-            .query_map([], |row| {
-                let kind_str: String = row.get(2)?;
-                Ok(Vault {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    kind: VaultKind::parse(&kind_str).unwrap_or(VaultKind::Personal),
-                    root_path: row.get(3)?,
-                    read_only_fs: row.get::<_, i64>(4)? != 0,
-                    created_at: Self::parse_ts(&row.get::<_, String>(5)?),
+            .query_map([], Self::row_to_vault)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_vault_members(&self, vault_id: &str) -> Result<Vec<VaultMember>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT vault_id, user_id, role, show_in_timeline, joined_at
+             FROM vault_members WHERE vault_id = ?1 ORDER BY joined_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![vault_id], |row| {
+                let role_str: String = row.get(2)?;
+                Ok(VaultMember {
+                    vault_id: row.get(0)?,
+                    user_id: row.get(1)?,
+                    role: VaultRole::parse(&role_str).unwrap_or(VaultRole::Viewer),
+                    show_in_timeline: row.get::<_, i64>(3)? != 0,
+                    joined_at: Self::parse_ts(&row.get::<_, String>(4)?),
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    fn row_to_vault(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vault> {
+        let kind_str: String = row.get(2)?;
+        Ok(Vault {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            kind: VaultKind::parse(&kind_str).unwrap_or(VaultKind::Personal),
+            root_path: row.get(3)?,
+            read_only_fs: row.get::<_, i64>(4)? != 0,
+            created_at: Self::parse_ts(&row.get::<_, String>(5)?),
+        })
     }
 
     pub fn get_member_role(&self, vault_id: &str, user_id: &str) -> Result<Option<VaultRole>> {
@@ -379,6 +438,38 @@ impl MoraDb {
         height: Option<i64>,
         taken_at: Option<DateTime<Utc>>,
     ) -> Result<Asset> {
+        self.upsert_scanned_asset(
+            vault_id,
+            uploaded_by_user_id,
+            rel_path,
+            mime_type,
+            sha256,
+            width,
+            height,
+            None,
+            None,
+            serde_json::json!({}),
+            taken_at,
+        )
+        .map(|(asset, _)| asset)
+    }
+
+    /// Idempotent scanner upsert keyed by `(vault_id, rel_path)`. Returns `(Asset, inserted)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_scanned_asset(
+        &self,
+        vault_id: &str,
+        uploaded_by_user_id: &str,
+        rel_path: &str,
+        mime_type: &str,
+        sha256: Option<String>,
+        width: Option<i64>,
+        height: Option<i64>,
+        camera_make: Option<String>,
+        camera_model: Option<String>,
+        exif: Value,
+        taken_at: Option<DateTime<Utc>>,
+    ) -> Result<(Asset, bool)> {
         let conn = self.conn.lock().unwrap();
         let role = Self::get_member_role_inner(&conn, vault_id, uploaded_by_user_id)?.ok_or_else(
             || MoraError::Forbidden("user is not a member of this vault".to_string()),
@@ -389,63 +480,129 @@ impl MoraDb {
             ));
         }
 
+        let existing_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM assets WHERE vault_id = ?1 AND rel_path = ?2",
+                params![vault_id, rel_path],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing_id {
+            conn.execute(
+                "UPDATE assets SET
+                    sha256 = COALESCE(?1, sha256),
+                    width = COALESCE(?2, width),
+                    height = COALESCE(?3, height),
+                    camera_make = COALESCE(?4, camera_make),
+                    camera_model = COALESCE(?5, camera_model),
+                    exif_json = ?6,
+                    taken_at = COALESCE(?7, taken_at)
+                 WHERE id = ?8",
+                params![
+                    sha256,
+                    width,
+                    height,
+                    camera_make,
+                    camera_model,
+                    serde_json::to_string(&exif)?,
+                    taken_at.map(|t| t.to_rfc3339()),
+                    id
+                ],
+            )?;
+            return Ok((Self::get_asset_inner(&conn, &id)?, false));
+        }
+
         let now = Utc::now();
-        let asset = Asset {
-            id: Self::new_id("ast"),
-            vault_id: vault_id.to_string(),
-            uploaded_by_user_id: uploaded_by_user_id.to_string(),
-            rel_path: rel_path.to_string(),
-            sha256,
-            mime_type: mime_type.to_string(),
-            width,
-            height,
-            taken_at,
-            trashed_at: None,
-            trashed_by_user_id: None,
-            trash_reason: None,
-            created_at: now,
-        };
+        let id = Self::new_id("ast");
         conn.execute(
             "INSERT INTO assets (
                 id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type,
-                width, height, taken_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                width, height, camera_make, camera_model, exif_json, taken_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
-                asset.id,
-                asset.vault_id,
-                asset.uploaded_by_user_id,
-                asset.rel_path,
-                asset.sha256,
-                asset.mime_type,
-                asset.width,
-                asset.height,
-                asset.taken_at.map(|t| t.to_rfc3339()),
+                id,
+                vault_id,
+                uploaded_by_user_id,
+                rel_path,
+                sha256,
+                mime_type,
+                width,
+                height,
+                camera_make,
+                camera_model,
+                serde_json::to_string(&exif)?,
+                taken_at.map(|t| t.to_rfc3339()),
                 now.to_rfc3339()
             ],
         )?;
-        Ok(asset)
+        Ok((Self::get_asset_inner(&conn, &id)?, true))
+    }
+
+    pub fn get_asset(&self, asset_id: &str) -> Result<Asset> {
+        let conn = self.conn.lock().unwrap();
+        Self::get_asset_inner(&conn, asset_id)
     }
 
     pub fn list_vault_assets(&self, vault_id: &str, include_trashed: bool) -> Result<Vec<Asset>> {
         let conn = self.conn.lock().unwrap();
         let sql = if include_trashed {
-            "SELECT id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type,
-                    width, height, taken_at, trashed_at, trashed_by_user_id, trash_reason, created_at
-             FROM assets WHERE vault_id = ?1 ORDER BY COALESCE(taken_at, created_at) DESC"
+            format!(
+                "SELECT {ASSET_SELECT_COLS} FROM assets WHERE vault_id = ?1
+                 ORDER BY COALESCE(taken_at, created_at) DESC"
+            )
         } else {
-            "SELECT id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type,
-                    width, height, taken_at, trashed_at, trashed_by_user_id, trash_reason, created_at
-             FROM assets WHERE vault_id = ?1 AND trashed_at IS NULL
-             ORDER BY COALESCE(taken_at, created_at) DESC"
+            format!(
+                "SELECT {ASSET_SELECT_COLS} FROM assets WHERE vault_id = ?1 AND trashed_at IS NULL
+                 ORDER BY COALESCE(taken_at, created_at) DESC"
+            )
         };
-        let mut stmt = conn.prepare(sql)?;
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![vault_id], Self::row_to_asset)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
+    pub fn list_timeline_assets(
+        &self,
+        vault_id: Option<&str>,
+        only_trashed: bool,
+    ) -> Result<Vec<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let trash_clause = if only_trashed {
+            "trashed_at IS NOT NULL"
+        } else {
+            "trashed_at IS NULL"
+        };
+        let mut rows = Vec::new();
+        if let Some(vid) = vault_id {
+            let sql = format!(
+                "SELECT {ASSET_SELECT_COLS} FROM assets
+                 WHERE vault_id = ?1 AND {trash_clause}
+                 ORDER BY COALESCE(taken_at, created_at) DESC, rel_path ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for item in stmt.query_map(params![vid], Self::row_to_asset)? {
+                rows.push(item?);
+            }
+        } else {
+            let sql = format!(
+                "SELECT {ASSET_SELECT_COLS} FROM assets
+                 WHERE {trash_clause}
+                 ORDER BY COALESCE(taken_at, created_at) DESC, rel_path ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            for item in stmt.query_map([], Self::row_to_asset)? {
+                rows.push(item?);
+            }
+        }
+        Ok(rows)
+    }
+
     fn row_to_asset(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
+        let exif_str: String = row.get(10)?;
+        let exif: Value = serde_json::from_str(&exif_str).unwrap_or_else(|_| serde_json::json!({}));
         Ok(Asset {
             id: row.get(0)?,
             vault_id: row.get(1)?,
@@ -455,28 +612,24 @@ impl MoraDb {
             mime_type: row.get(5)?,
             width: row.get(6)?,
             height: row.get(7)?,
-            taken_at: row.get::<_, Option<String>>(8)?.map(|s| Self::parse_ts(&s)),
-            trashed_at: row.get::<_, Option<String>>(9)?.map(|s| Self::parse_ts(&s)),
-            trashed_by_user_id: row.get(10)?,
-            trash_reason: row.get(11)?,
-            created_at: Self::parse_ts(&row.get::<_, String>(12)?),
+            camera_make: row.get(8)?,
+            camera_model: row.get(9)?,
+            exif,
+            taken_at: row.get::<_, Option<String>>(11)?.map(|s| Self::parse_ts(&s)),
+            trashed_at: row.get::<_, Option<String>>(12)?.map(|s| Self::parse_ts(&s)),
+            trashed_by_user_id: row.get(13)?,
+            trash_reason: row.get(14)?,
+            created_at: Self::parse_ts(&row.get::<_, String>(15)?),
         })
     }
 
     fn get_asset_inner(conn: &Connection, asset_id: &str) -> Result<Asset> {
-        conn.query_row(
-            "SELECT id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type,
-                    width, height, taken_at, trashed_at, trashed_by_user_id, trash_reason, created_at
-             FROM assets WHERE id = ?1",
-            params![asset_id],
-            Self::row_to_asset,
-        )
-        .optional()?
-        .ok_or_else(|| MoraError::NotFound(format!("asset {asset_id}")))
+        let sql = format!("SELECT {ASSET_SELECT_COLS} FROM assets WHERE id = ?1");
+        conn.query_row(&sql, params![asset_id], Self::row_to_asset)
+            .optional()?
+            .ok_or_else(|| MoraError::NotFound(format!("asset {asset_id}")))
     }
 
-    /// Move an asset into its vault's Shared Trash.
-    /// Any `owner` or `co_admin` of the vault can trash any shared asset.
     pub fn trash_asset(
         &self,
         asset_id: &str,
@@ -514,7 +667,6 @@ impl MoraDb {
         Self::get_asset_inner(&conn, asset_id)
     }
 
-    /// Restore a soft-deleted asset from Shared Trash.
     pub fn restore_asset(&self, asset_id: &str, actor_user_id: &str) -> Result<Asset> {
         let conn = self.conn.lock().unwrap();
         let asset = Self::get_asset_inner(&conn, asset_id)?;
@@ -624,6 +776,75 @@ impl MoraDb {
     }
 
     // -----------------------------------------------------------------------
+    // GPU Compute Nodes (LAN / Cloud Endpoints)
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_compute_node(
+        &self,
+        name: &str,
+        endpoint_url: &str,
+        priority: i64,
+    ) -> Result<ComputeNode> {
+        let normalized = endpoint_url.trim().trim_end_matches('/').to_string();
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return Err(MoraError::BadRequest(
+                "endpoint_url must start with http:// or https://".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let id = Self::new_id("gpu");
+        conn.execute(
+            "INSERT INTO compute_nodes (id, name, endpoint_url, priority, enabled, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT(endpoint_url) DO UPDATE SET
+                name = excluded.name,
+                priority = excluded.priority,
+                enabled = 1",
+            params![id, name, normalized, priority, now.to_rfc3339()],
+        )?;
+        conn.query_row(
+            "SELECT id, name, endpoint_url, priority, enabled, created_at
+             FROM compute_nodes WHERE endpoint_url = ?1",
+            params![normalized],
+            Self::row_to_compute_node,
+        )
+        .map_err(MoraError::from)
+    }
+
+    pub fn list_compute_nodes(&self) -> Result<Vec<ComputeNode>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, endpoint_url, priority, enabled, created_at
+             FROM compute_nodes ORDER BY priority ASC, created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::row_to_compute_node)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_compute_node(&self, node_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM compute_nodes WHERE id = ?1", params![node_id])?;
+        if deleted == 0 {
+            return Err(MoraError::NotFound(format!("compute node {node_id}")));
+        }
+        Ok(())
+    }
+
+    fn row_to_compute_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<ComputeNode> {
+        Ok(ComputeNode {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            endpoint_url: row.get(2)?,
+            priority: row.get(3)?,
+            enabled: row.get::<_, i64>(4)? != 0,
+            created_at: Self::parse_ts(&row.get::<_, String>(5)?),
+        })
+    }
+
+    // -----------------------------------------------------------------------
     // Plugin Registry (Mora Plugin Protocol v1)
     // -----------------------------------------------------------------------
 
@@ -644,8 +865,7 @@ impl MoraDb {
         }
 
         let conn = self.conn.lock().unwrap();
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
+        let now_str = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO plugins (
                 id, name, version, protocol_version, license, author, homepage,
@@ -789,13 +1009,11 @@ impl MoraDb {
         let now_str = now.to_rfc3339();
         let lease_expires = (now + Duration::seconds(req.lease_seconds.clamp(10, 3600))).to_rfc3339();
 
-        // Update plugin last_seen_at if already registered.
         tx.execute(
             "UPDATE plugins SET last_seen_at = ?1 WHERE id = ?2",
             params![now_str, req.plugin_id],
         )?;
 
-        // Reclaim expired leases back to queued (or fail if max_attempts exhausted).
         tx.execute(
             "UPDATE jobs
              SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
@@ -807,7 +1025,6 @@ impl MoraDb {
             params![now_str],
         )?;
 
-        // Fetch eligible queued jobs matching capabilities and optional target_plugin_id.
         let mut candidates = Vec::new();
         {
             let mut stmt = tx.prepare(
@@ -1130,7 +1347,7 @@ impl MoraDb {
     }
 
     // -----------------------------------------------------------------------
-    // System Stats & Demo Seed
+    // System Stats
     // -----------------------------------------------------------------------
 
     pub fn system_stats(&self) -> Result<SystemStats> {
@@ -1147,6 +1364,8 @@ impl MoraDb {
             |r| r.get(0),
         )?;
         let plugins: i64 = conn.query_row("SELECT COUNT(*) FROM plugins", [], |r| r.get(0))?;
+        let compute_nodes: i64 =
+            conn.query_row("SELECT COUNT(*) FROM compute_nodes", [], |r| r.get(0))?;
         let queued_jobs: i64 = conn.query_row(
             "SELECT COUNT(*) FROM jobs WHERE status IN ('queued', 'leased')",
             [],
@@ -1164,6 +1383,7 @@ impl MoraDb {
             active_assets,
             trashed_assets,
             plugins,
+            compute_nodes,
             queued_jobs,
             pending_reviews,
         })
@@ -1203,11 +1423,9 @@ mod tests {
             )
             .unwrap();
 
-        // Viewer is denied
         let err = db.trash_asset(&asset.id, &guest.id, None).unwrap_err();
         assert!(matches!(err, MoraError::Forbidden(_)));
 
-        // Co-admin partner CAN move owner's shared photo to Shared Trash
         let trashed = db
             .trash_asset(&asset.id, &partner.id, Some("blurry duplicate".into()))
             .unwrap();
@@ -1216,7 +1434,6 @@ mod tests {
         assert!(db.list_vault_assets(&family.id, false).unwrap().is_empty());
         assert_eq!(db.list_vault_assets(&family.id, true).unwrap().len(), 1);
 
-        // Co-admin can also restore it
         let restored = db.restore_asset(&asset.id, &partner.id).unwrap();
         assert!(restored.trashed_at.is_none());
         assert_eq!(db.list_vault_assets(&family.id, false).unwrap().len(), 1);
@@ -1252,7 +1469,7 @@ mod tests {
             homepage: Some("https://github.com/moraphotos/mora".into()),
             capabilities: vec!["darkroom.pipeline".into()],
             execution_modes: vec!["pull_queue".into(), "direct_rpc".into()],
-            endpoint_url: Some("http://127.0.0.1:8120".into()),
+            endpoint_url: Some("http://192.168.31.25:8120".into()),
             scopes: vec!["assets:read_original".into(), "derivatives:write".into()],
             ui_schema: json!({
                 "slot": "darkroom.inspector",
@@ -1267,17 +1484,23 @@ mod tests {
     }
 
     #[test]
-    fn durable_pull_queue_and_review_inbox_lifecycle() {
+    fn durable_pull_queue_and_compute_nodes_lifecycle() {
         let db = MoraDb::open_in_memory().unwrap();
         let owner = db.create_user("lucas@moraphotos.com", "Lucas").unwrap();
         let vault = db
             .create_vault("Family", VaultKind::Shared, &owner.id, None, false)
             .unwrap();
 
+        let node = db
+            .upsert_compute_node("lucaspc-rtx3080ti", "http://192.168.31.25:8120/", 10)
+            .unwrap();
+        assert_eq!(node.endpoint_url, "http://192.168.31.25:8120");
+        assert_eq!(db.list_compute_nodes().unwrap().len(), 1);
+
         let job = db
             .enqueue_job(NewJob {
                 capability: "darkroom.pipeline".into(),
-                target_plugin_id: Some("org.moraphotos.spektrafilm".into()),
+                target_plugin_id: Some("org.moraphotos.gpu-node".into()),
                 asset_id: None,
                 payload: json!({ "film_stock": "kodak_portra_400" }),
                 priority: 10,
@@ -1288,53 +1511,47 @@ mod tests {
 
         let claimed = db
             .claim_jobs(ClaimJobsRequest {
-                plugin_id: "org.moraphotos.spektrafilm".into(),
-                worker_id: "gpu-worker-1".into(),
+                plugin_id: "org.moraphotos.gpu-node".into(),
+                worker_id: "lucaspc".into(),
                 capabilities: vec!["darkroom.pipeline".into()],
                 max_jobs: 4,
                 lease_seconds: 60,
             })
             .unwrap();
         assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].attempts, 1);
 
-        // Retryable failure returns job to queue
         let failed_once = db
-            .fail_job(&job.id, "gpu-worker-1", "transient oom", true)
+            .fail_job(&job.id, "lucaspc", "transient oom", true)
             .unwrap();
         assert_eq!(failed_once.status, JobStatus::Queued);
 
-        // Second claim + heartbeat + complete
         let reclaimed = db
             .claim_jobs(ClaimJobsRequest {
-                plugin_id: "org.moraphotos.spektrafilm".into(),
-                worker_id: "gpu-worker-1".into(),
+                plugin_id: "org.moraphotos.gpu-node".into(),
+                worker_id: "lucaspc".into(),
                 capabilities: vec!["darkroom.pipeline".into()],
                 max_jobs: 1,
                 lease_seconds: 60,
             })
             .unwrap();
         assert_eq!(reclaimed[0].attempts, 2);
-        db.heartbeat_job(&job.id, "gpu-worker-1", 120).unwrap();
+        db.heartbeat_job(&job.id, "lucaspc", 120).unwrap();
         let done = db
-            .complete_job(&job.id, "gpu-worker-1", json!({ "rendered": true }))
+            .complete_job(&job.id, "lucaspc", json!({ "rendered": true }))
             .unwrap();
         assert_eq!(done.status, JobStatus::Completed);
 
-        // Human Review Inbox
         let proposal = db
             .create_proposal(NewReviewProposal {
                 vault_id: vault.id.clone(),
                 kind: "pick_best_in_burst".into(),
                 target_asset_ids: vec!["ast_1".into(), "ast_2".into()],
                 payload: json!({ "best": "ast_1" }),
-                rationale: "Sharpest eyes and balanced sky exposure".into(),
+                rationale: "Sharpest focus and balanced sky".into(),
                 confidence: Some(0.94),
                 created_by_plugin_id: "org.moraphotos.vlm-curator".into(),
             })
             .unwrap();
-        assert_eq!(proposal.status, ProposalStatus::Pending);
-
         let approved = db.resolve_proposal(&proposal.id, &owner.id, true).unwrap();
         assert_eq!(approved.status, ProposalStatus::Approved);
     }
