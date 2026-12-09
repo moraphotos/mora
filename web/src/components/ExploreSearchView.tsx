@@ -1,24 +1,24 @@
 import { useCallback, useEffect, useState } from "react";
 import { Film, Heart, Search, X } from "lucide-react";
 import { Asset, SearchFacets, SearchHit, formatCamera } from "../types";
+import { useI18n } from "../i18n";
 
 interface ExploreSearchViewProps {
   onOpenAsset: (asset: Asset, list: Asset[]) => void;
   initialQuery?: string;
 }
 
-const EXAMPLE_QUERIES = [
-  "雪地里的石头教堂",
-  "红色椅子上的猫",
-  "戴红色贝雷帽的女孩",
-  "航拍雪山",
-  "ocean coast",
-  "AFURI",
-  "Leica Q3",
-  "cat",
-];
+const EXAMPLE_QUERIES = {
+  zh: ["雪地里的石头教堂", "红色椅子上的猫", "戴红色贝雷帽的女孩", "航拍雪山", "海岸线", "AFURI", "Leica Q3"],
+  en: ["stone church in the snow", "cat on a red chair", "girl in a red beret", "aerial snowy mountains", "ocean coast", "AFURI", "Leica Q3"],
+};
+
+const field = "rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink outline-none focus:border-accent/50";
+const toggleOff = "border border-hairline bg-surface text-ink-2 hover:bg-hover";
 
 export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSearchViewProps) {
+  const { tr, locale, lang } = useI18n();
+  const n = (v: number) => v.toLocaleString(locale);
   const [query, setQuery] = useState(initialQuery);
   const [camera, setCamera] = useState("");
   const [tag, setTag] = useState("");
@@ -68,10 +68,12 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Explore &amp; AI Semantic Search</h1>
-        <p className="mt-0.5 text-xs text-neutral-500">
-          Multilingual SigLIP 2 vector search (Chinese / English / Japanese) + OCR text + EXIF
-          facets powered by your RTX 3080 Ti GPU.
+        <h1 className="text-xl font-semibold tracking-tight text-ink">{tr("探索与语义搜索", "Explore & Semantic Search")}</h1>
+        <p className="mt-0.5 text-xs text-ink-3">
+          {tr(
+            "多语言 SigLIP 2 向量搜索（中文、英文、日文），结合 OCR 文字与 EXIF 筛选，全部由你自己的 GPU 计算。",
+            "Multilingual SigLIP 2 vector search (Chinese, English, Japanese) plus OCR text and EXIF facets, all computed on your own GPU.",
+          )}
         </p>
       </div>
 
@@ -81,14 +83,14 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
           e.preventDefault();
           runSearch();
         }}
-        className="flex items-center gap-2 rounded-2xl border border-black/12 bg-white p-2 shadow-xs focus-within:border-[#8266FA]"
+        className="flex items-center gap-2 rounded-2xl border border-hairline-strong bg-surface p-2 shadow-xs transition focus-within:border-accent"
       >
-        <Search className="ml-2.5 h-4 w-4 text-neutral-400" />
+        <Search className="ml-2.5 h-4 w-4 text-ink-3" />
         <input
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder='Describe any photo in Chinese or English (e.g. "雪地里的教堂", "cat on red chair", "AFURI")…'
-          className="flex-1 bg-transparent px-2 py-1.5 text-sm outline-none"
+          placeholder={tr("用一句话描述照片，例如“雪地里的教堂”“红色椅子上的猫”“AFURI”…", "Describe any photo — e.g. “church in the snow”, “cat on a red chair”, “AFURI”…")}
+          className="min-w-0 flex-1 bg-transparent px-2 py-1.5 text-sm text-ink outline-none placeholder:text-ink-3"
         />
         {query && (
           <button
@@ -97,7 +99,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
               setQuery("");
               runSearch("");
             }}
-            className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-700"
+            className="rounded-lg p-1.5 text-ink-3 hover:bg-hover hover:text-ink"
           >
             <X className="h-4 w-4" />
           </button>
@@ -105,24 +107,24 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
         <button
           type="submit"
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-[#4E60EC] px-4 py-2 text-xs font-medium text-white hover:bg-[#3f4fd6]"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-accent px-4 py-2 text-xs font-medium text-white transition hover:opacity-90 disabled:opacity-60"
         >
           <Search className="h-3.5 w-3.5" />
-          {loading ? "Searching…" : "Search"}
+          {loading ? tr("搜索中…", "Searching…") : tr("搜索", "Search")}
         </button>
       </form>
 
       {/* Example Semantic Prompts */}
       <div className="flex flex-wrap items-center gap-1.5 text-xs">
-        <span className="text-neutral-400">Try:</span>
-        {EXAMPLE_QUERIES.map((ex) => (
+        <span className="text-ink-3">{tr("试试：", "Try:")}</span>
+        {EXAMPLE_QUERIES[lang].map((ex) => (
           <button
             key={ex}
             onClick={() => {
               setQuery(ex);
               runSearch(ex);
             }}
-            className="rounded-full border border-black/8 bg-white px-3 py-1 text-[11px] text-neutral-700 hover:border-[#8266FA]/40 hover:bg-[#8266FA]/6"
+            className="rounded-full border border-hairline bg-surface px-3 py-1 text-[11px] text-ink-2 transition hover:border-accent/40 hover:bg-accent-soft hover:text-ink"
           >
             {ex}
           </button>
@@ -131,13 +133,13 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
 
       {/* Facet Filter Bar */}
       {facets && (
-        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-black/8 bg-white p-3.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-hairline bg-surface p-3.5 text-xs text-ink">
           <select
             value={camera}
             onChange={(e) => setCamera(e.target.value)}
-            className="rounded-lg border border-black/10 bg-[#FDFBF8] px-2.5 py-1.5 text-xs"
+            className={field}
           >
-            <option value="">All Cameras ({facets.cameras.length})</option>
+            <option value="">{tr(`全部相机（${facets.cameras.length}）`, `All cameras (${facets.cameras.length})`)}</option>
             {facets.cameras.map((c) => (
               <option key={c} value={c}>
                 {c}
@@ -148,9 +150,9 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
           <select
             value={year}
             onChange={(e) => setYear(e.target.value)}
-            className="rounded-lg border border-black/10 bg-[#FDFBF8] px-2.5 py-1.5 text-xs"
+            className={field}
           >
-            <option value="">All Years</option>
+            <option value="">{tr("全部年份", "All years")}</option>
             {facets.years.map((y) => (
               <option key={y} value={y}>
                 {y}
@@ -162,36 +164,36 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
             onClick={() => setFavoriteOnly((v) => !v)}
             className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium ${
               favoriteOnly
-                ? "bg-[#FF6B63] text-white"
-                : "border border-black/10 bg-[#FDFBF8] text-neutral-700"
+                ? "border border-transparent bg-[#FF6B63] text-white"
+                : toggleOff
             }`}
           >
             <Heart className="h-3.5 w-3.5" />
-            Favorites ({facets.favorites_count})
+            {tr(`收藏（${n(facets.favorites_count)}）`, `Favorites (${n(facets.favorites_count)})`)}
           </button>
 
           <button
             onClick={() => setHasRecipeOnly((v) => !v)}
             className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 font-medium ${
               hasRecipeOnly
-                ? "bg-[#8266FA] text-white"
-                : "border border-black/10 bg-[#FDFBF8] text-neutral-700"
+                ? "border border-transparent bg-[#8266FA] text-white"
+                : toggleOff
             }`}
           >
             <Film className="h-3.5 w-3.5" />
-            Film Recipes ({facets.recipes_count})
+            {tr(`胶片配方（${n(facets.recipes_count)}）`, `Film recipes (${n(facets.recipes_count)})`)}
           </button>
 
           {facets.tags.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1 border-l border-black/8 pl-2">
+            <div className="flex flex-wrap items-center gap-1 border-l border-hairline pl-2">
               {facets.tags.slice(0, 12).map(([t, cnt]) => (
                 <button
                   key={t}
                   onClick={() => setTag((prev) => (prev === t ? "" : t))}
                   className={`rounded-full px-2.5 py-0.5 text-[11px] transition ${
                     tag === t
-                      ? "bg-[#171826] text-white"
-                      : "bg-black/[0.04] text-neutral-600 hover:bg-black/8"
+                      ? "bg-ink text-canvas"
+                      : "bg-hover text-ink-2 hover:bg-surface-2 hover:text-ink"
                   }`}
                 >
                   #{t} <span className="opacity-55">{cnt}</span>
@@ -203,9 +205,18 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
       )}
 
       {/* Results Grid */}
-      <div className="text-xs text-neutral-500">
-        Showing <span className="font-semibold text-[#171826]">{hits.length}</span> matching photos
-        {facets ? ` · ${facets.indexed_count} indexed with SigLIP 2 AI` : ""}
+      <div className="text-xs text-ink-3">
+        {lang === "zh" ? (
+          <>
+            找到 <span className="font-semibold text-ink">{n(hits.length)}</span> 张匹配的照片
+            {facets ? ` · 已用 SigLIP 2 索引 ${n(facets.indexed_count)} 张` : ""}
+          </>
+        ) : (
+          <>
+            Showing <span className="font-semibold text-ink">{n(hits.length)}</span> matching photos
+            {facets ? ` · ${n(facets.indexed_count)} indexed with SigLIP 2` : ""}
+          </>
+        )}
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
@@ -215,11 +226,11 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
             <div
               key={hit.asset.id}
               onClick={() => onOpenAsset(hit.asset, hitAssets)}
-              className="group relative cursor-pointer overflow-hidden rounded-2xl border border-black/8 bg-white transition hover:-translate-y-0.5 hover:shadow-md"
+              className="group relative cursor-pointer overflow-hidden rounded-2xl border border-hairline bg-surface transition hover:-translate-y-0.5 hover:shadow-md"
             >
               <div
                 className="aspect-[4/3] w-full overflow-hidden"
-                style={{ backgroundColor: hit.asset.dominant_color ?? "#E8E5DF" }}
+                style={{ backgroundColor: hit.asset.dominant_color ?? "var(--bg-surface-2)" }}
               >
                 <img
                   src={`/api/v1/assets/${hit.asset.id}/thumb?size=480`}
@@ -242,9 +253,9 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                 </div>
               )}
 
-              <div className="flex items-center justify-between bg-white px-2.5 py-2 text-[11px]">
+              <div className="flex items-center justify-between bg-surface px-2.5 py-2 text-[11px] text-ink">
                 <span className="truncate font-medium">{filename}</span>
-                <span className="ml-1 shrink-0 text-[10px] text-neutral-400">
+                <span className="ml-1 shrink-0 text-[10px] text-ink-3">
                   {formatCamera(hit.asset)}
                 </span>
               </div>

@@ -5,6 +5,7 @@ import { api, formatBytes } from "../api";
 import { DarkroomCatalog } from "../darkroom";
 import { AiConfigCard, ApiTokensCard, MoraLinkCard, OfficialPlugins, VaultBackupCard } from "./PluginCards";
 import { kickPipelines } from "./IndexingPill";
+import { useI18n } from "../i18n";
 
 interface Props {
   computeNodes: ComputeNodeStatus[];
@@ -26,8 +27,17 @@ interface StackStats {
   edit_orphans: number;
 }
 
-const CARD = "rounded-2xl border border-black/8 bg-white p-5";
+type Tab = "compute" | "ai" | "backup" | "access";
+
+const CARD = "rounded-2xl border border-hairline bg-surface p-5 text-ink";
 const H2 = "flex items-center gap-2 text-sm font-semibold";
+const SUB = "mt-1 text-[11px] text-ink-3";
+const INSET = "rounded-xl border border-hairline bg-surface-2";
+const INPUT =
+  "rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs text-ink outline-none transition placeholder:text-ink-3 focus:border-accent/60";
+const BTN_DARK = "rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-canvas transition hover:opacity-90 disabled:opacity-50";
+const BTN_LIGHT =
+  "inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-hover disabled:opacity-50";
 
 export function ComputePluginsView({
   computeNodes,
@@ -41,6 +51,9 @@ export function ComputePluginsView({
   onStartVisionIndex,
   onToast,
 }: Props) {
+  const { tr, locale } = useI18n();
+  const n = (v: number) => v.toLocaleString(locale);
+  const [tab, setTab] = useState<Tab>("compute");
   const [nodeUrl, setNodeUrl] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [dry, setDry] = useState<Record<string, StackStats>>({});
@@ -67,7 +80,7 @@ export function ComputePluginsView({
     run("node", async () => {
       await api("/compute/nodes", { body: { name: new URL(url).hostname, endpoint_url: url, priority: 10 } });
       setNodeUrl("");
-      onToast(`Connected GPU node ${url}`);
+      onToast(tr(`已连接 GPU 节点 ${url}`, `Connected GPU node ${url}`));
       await onRefresh();
     });
   };
@@ -75,7 +88,13 @@ export function ComputePluginsView({
   const rescan = (v: Vault) =>
     run(`scan-${v.id}`, async () => {
       const r = await api<{ scanned: number; added: number; updated: number; elapsed_ms: number }>(`/vaults/${v.id}/scan`, { body: {} });
-      onToast(`${v.name}: ${r.scanned.toLocaleString()} files · ${r.added} new · ${r.updated} updated · ${(r.elapsed_ms / 1000).toFixed(1)}s`);
+      const secs = (r.elapsed_ms / 1000).toFixed(1);
+      onToast(
+        tr(
+          `${v.name}：扫描 ${n(r.scanned)} 个文件 · 新增 ${n(r.added)} · 更新 ${n(r.updated)} · ${secs} 秒`,
+          `${v.name}: ${n(r.scanned)} files · ${n(r.added)} new · ${n(r.updated)} updated · ${secs}s`,
+        ),
+      );
       await onRefresh();
     });
 
@@ -100,7 +119,7 @@ export function ComputePluginsView({
       const fd = new FormData();
       fd.append("file", file, file.name);
       const m = await api<{ name: string }>("/luts", { method: "POST", body: fd });
-      onToast(`Uploaded LUT “${m.name}”`);
+      onToast(tr(`已上传 LUT“${m.name}”`, `Uploaded LUT “${m.name}”`));
       onLutsChanged();
     });
 
@@ -114,66 +133,104 @@ export function ComputePluginsView({
     run(`prewarm-${kind}`, async () => {
       await api(`/prewarm/${kind}`, { body: kind === "thumbs" ? { size: 480, concurrency: 12 } : { concurrency: 2 } });
       kickPipelines();
-      onToast(kind === "thumbs" ? "Prewarming 480px thumbnails in the background" : "Prewarming video proxies in the background");
+      onToast(
+        kind === "thumbs"
+          ? tr("正在后台预热 480px 缩略图", "Prewarming 480px thumbnails in the background")
+          : tr("正在后台预热视频代理", "Prewarming video proxies in the background"),
+      );
     });
 
   useEffect(() => setCopied(false), [invite]);
 
   const pct = visionState?.total ? Math.round(((visionState.completed + visionState.failed) / visionState.total) * 100) : 0;
+  const onlineNodes = computeNodes.filter((x) => x.online).length;
 
-  return (
-    <div className="mx-auto max-w-5xl space-y-5 pb-16">
-      <div className="flex flex-wrap items-end justify-between gap-3">
+  const TABS: { id: Tab; label: string }[] = [
+    { id: "compute", label: tr("算力与索引", "Compute & Indexing") },
+    { id: "ai", label: tr("AI 与插件", "AI & Plugins") },
+    { id: "backup", label: tr("备份与远程", "Backup & Link") },
+    { id: "access", label: tr("API 与家庭成员", "API & Family") },
+  ];
+
+  /* ---------------------------------------------------------------- Compute & Indexing */
+
+  const pipelines = (
+    <section className={`mora-mutate ${CARD}`}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">GPU & Plugins</h1>
-          <p className="mt-0.5 text-xs text-neutral-500">Compute nodes, darkroom plugins, LUTs, family access and vault scans.</p>
+          <h2 className={H2}>
+            <Zap className="h-4 w-4 text-warm" /> {tr("索引流水线", "Indexing Pipelines")}
+          </h2>
+          <p className={SUB}>{tr("在后台运行，进度显示在顶部栏。", "Runs in the background — progress shows in the top bar.")}</p>
         </div>
-        <div className="mora-mutate flex items-center gap-2">
-          <button
-            disabled={visionState?.running}
-            onClick={() => onStartVisionIndex(false)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[#171826] px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
-          >
-            <Zap className="h-3.5 w-3.5 text-[#FFA563]" />
-            {visionState?.running ? `Indexing ${pct}%` : "Index new photos"}
-          </button>
-          <button
-            disabled={visionState?.running}
-            onClick={() => onStartVisionIndex(true)}
-            className="rounded-xl border border-black/10 bg-white px-3 py-2 text-xs font-medium hover:bg-neutral-50 disabled:opacity-50"
-          >
-            Re-index all
-          </button>
-        </div>
+        {visionState?.running && (
+          <span className="rounded-full bg-accent-soft px-2.5 py-1 text-[11px] font-medium tabular-nums text-accent">
+            {tr(`视觉索引中 ${pct}%`, `Vision indexing ${pct}%`)}
+          </span>
+        )}
       </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button disabled={visionState?.running} onClick={() => onStartVisionIndex(false)} className={`inline-flex items-center gap-1.5 ${BTN_DARK}`}>
+          <Zap className="h-3.5 w-3.5 text-warm" />
+          {visionState?.running ? tr(`索引中 ${pct}%`, `Indexing ${pct}%`) : tr("索引新照片", "Index new photos")}
+        </button>
+        <button disabled={visionState?.running} onClick={() => onStartVisionIndex(true)} className={BTN_LIGHT}>
+          {tr("全部重新索引", "Re-index all")}
+        </button>
+        <button
+          disabled={visionState?.running || busy === "vision4"}
+          onClick={() => run("vision4", () => onStartVisionIndex(false, 4))}
+          className={BTN_LIGHT}
+        >
+          <Sparkles className="h-3.5 w-3.5 text-violet-500 dark:text-violet-300" /> {tr("GPU 视觉索引（4 路并发）", "GPU vision index (4× concurrency)")}
+        </button>
+        <button disabled={busy === "prewarm-thumbs"} onClick={() => prewarm("thumbs")} className={BTN_LIGHT}>
+          <Image className="h-3.5 w-3.5 text-accent" /> {tr("预热缩略图", "Prewarm thumbnails")}
+        </button>
+        <button disabled={busy === "prewarm-videos"} onClick={() => prewarm("videos")} className={BTN_LIGHT}>
+          <Film className="h-3.5 w-3.5 text-warm" /> {tr("预热视频代理", "Prewarm video proxies")}
+        </button>
+      </div>
+    </section>
+  );
 
-      {/* GPU nodes */}
-      <section className={CARD}>
+  const gpuNodes = (
+    <section className={CARD}>
+      <div className="flex items-center justify-between gap-2">
         <h2 className={H2}>
-          <Cpu className="h-4 w-4 text-[#4E60EC]" /> GPU Nodes
+          <Cpu className="h-4 w-4 text-accent" /> {tr("GPU 节点", "GPU Nodes")}
         </h2>
+        {computeNodes.length > 0 && (
+          <span className="text-[11px] tabular-nums text-ink-3">
+            {tr(`${onlineNodes} / ${computeNodes.length} 在线`, `${onlineNodes} / ${computeNodes.length} online`)}
+          </span>
+        )}
+      </div>
+      {computeNodes.length === 0 ? (
+        <p className="mt-3 text-xs text-ink-3">{tr("还没有连接 GPU 节点。", "No GPU nodes connected yet.")}</p>
+      ) : (
         <div className="mt-4 grid gap-3 md:grid-cols-2">
-          {computeNodes.map((n) => {
-            const h = n.health;
+          {computeNodes.map((node) => {
+            const h = node.health;
             const gpu = h?.gpu;
             const vram = gpu && gpu.vram_total_mib ? (gpu.vram_used_mib / gpu.vram_total_mib) * 100 : 0;
             const sf = h?.engines?.spektrafilm;
             const working = h?.caches?.working;
             return (
-              <div key={n.id} className="rounded-xl border border-black/6 bg-[#FDFBF8] p-4 text-xs">
+              <div key={node.id} className={`${INSET} p-4 text-xs`}>
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 font-semibold">
-                      <span className={`h-2 w-2 rounded-full ${n.online ? "bg-emerald-500" : "bg-red-400"}`} />
-                      {h?.node_name ?? n.name}
-                      <span className="font-normal text-neutral-400">{n.online ? `${n.latency_ms} ms` : "offline"}</span>
+                      <span className={`h-2 w-2 rounded-full ${node.online ? "bg-emerald-500" : "bg-danger"}`} />
+                      {h?.node_name ?? node.name}
+                      <span className="font-normal text-ink-3">{node.online ? `${node.latency_ms} ms` : tr("离线", "offline")}</span>
                     </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-neutral-400">{n.endpoint_url}</div>
+                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-3">{node.endpoint_url}</div>
                   </div>
                   <button
-                    onClick={() => run(`rm-${n.id}`, async () => (await api(`/compute/nodes/${n.id}`, { method: "DELETE" }), await onRefresh()))}
-                    className="mora-mutate rounded p-1 text-neutral-300 hover:bg-red-50 hover:text-red-500"
-                    title="Remove node"
+                    onClick={() => run(`rm-${node.id}`, async () => (await api(`/compute/nodes/${node.id}`, { method: "DELETE" }), await onRefresh()))}
+                    className="mora-mutate rounded p-1 text-ink-3 transition hover:bg-danger/10 hover:text-danger"
+                    title={tr("移除节点", "Remove node")}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -182,30 +239,37 @@ export function ComputePluginsView({
                   <div className="mt-3">
                     <div className="flex justify-between text-[11px]">
                       <span className="font-medium">{gpu.device_name}</span>
-                      <span className="tabular-nums text-neutral-500">
+                      <span className="tabular-nums text-ink-3">
                         {(gpu.vram_used_mib / 1024).toFixed(1)} / {(gpu.vram_total_mib / 1024).toFixed(1)} GB
                       </span>
                     </div>
-                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-black/8">
-                      <div className="h-full rounded-full bg-gradient-to-r from-[#4E60EC] to-[#8266FA]" style={{ width: `${vram}%` }} />
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-hover">
+                      <div className="h-full rounded-full bg-gradient-to-r from-accent to-violet-500" style={{ width: `${vram}%` }} />
                     </div>
                   </div>
                 )}
                 {h && (
                   <dl className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
-                    <dt className="text-neutral-400">NAS mount</dt>
-                    <dd className={`truncate text-right ${h.nas_mount_root ? "text-emerald-700" : "text-amber-700"}`}>
-                      {h.nas_mount_root ?? "not mounted · uploads"}
+                    <dt className="text-ink-3">{tr("NAS 挂载", "NAS mount")}</dt>
+                    <dd
+                      className={`truncate text-right ${h.nas_mount_root ? "text-emerald-700 dark:text-emerald-300" : "text-amber-700 dark:text-amber-300"}`}
+                    >
+                      {h.nas_mount_root ?? tr("未挂载 · 走上传", "not mounted · uploads")}
                     </dd>
-                    <dt className="text-neutral-400">Cached RAWs</dt>
+                    <dt className="text-ink-3">{tr("已缓存 RAW", "Cached RAWs")}</dt>
                     <dd className="text-right tabular-nums">
                       {working ? `${working.entries ?? "—"}${typeof working.bytes === "number" ? ` · ${formatBytes(working.bytes)}` : ""}` : "—"}
                     </dd>
-                    <dt className="text-neutral-400">Film stocks / papers</dt>
-                    <dd className="text-right">{sf?.available ? `${sf.film_stocks ?? "?"} / ${sf.print_papers ?? "?"}` : "SpektraFilm off"}</dd>
-                    <dt className="text-neutral-400">Engines</dt>
+                    <dt className="text-ink-3">{tr("胶片 / 相纸", "Film stocks / papers")}</dt>
+                    <dd className="text-right">{sf?.available ? `${sf.film_stocks ?? "?"} / ${sf.print_papers ?? "?"}` : tr("SpektraFilm 未启用", "SpektraFilm off")}</dd>
+                    <dt className="text-ink-3">{tr("引擎", "Engines")}</dt>
                     <dd className="text-right">
-                      {[h.engines?.rawpy && "RAW", h.engines?.heif && "HEIF", h.engines?.ffmpeg && "Video", sf?.grain === "cuda" && "CUDA grain"]
+                      {[
+                        h.engines?.rawpy && "RAW",
+                        h.engines?.heif && "HEIF",
+                        h.engines?.ffmpeg && tr("视频", "Video"),
+                        sf?.grain === "cuda" && tr("CUDA 颗粒", "CUDA grain"),
+                      ]
                         .filter(Boolean)
                         .join(" · ") || "—"}
                     </dd>
@@ -215,212 +279,247 @@ export function ComputePluginsView({
             );
           })}
         </div>
-        <form onSubmit={addNode} className="mora-mutate mt-4 flex gap-2">
-          <input
-            value={nodeUrl}
-            onChange={(e) => setNodeUrl(e.target.value)}
-            placeholder="http://192.168.1.20:8120"
-            className="flex-1 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-[#4E60EC]"
-          />
-          <button disabled={busy === "node"} className="rounded-lg bg-[#171826] px-3.5 text-xs font-medium text-white disabled:opacity-50">
-            Connect
-          </button>
-        </form>
-        <div className="mora-mutate mt-4 border-t border-black/6 pt-3">
-          <div className="text-[11px] text-neutral-500">Library maintenance · runs in the background, progress in the top bar</div>
-          <div className="mt-2 flex flex-wrap gap-2 text-xs">
-            <button
-              disabled={visionState?.running || busy === "vision4"}
-              onClick={() => run("vision4", () => onStartVisionIndex(false, 4))}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-medium hover:bg-neutral-50 disabled:opacity-50"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[#8266FA]" /> GPU 视觉索引 (4x 并发)
-            </button>
-            <button
-              disabled={busy === "prewarm-thumbs"}
-              onClick={() => prewarm("thumbs")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-medium hover:bg-neutral-50 disabled:opacity-50"
-            >
-              <Image className="h-3.5 w-3.5 text-[#4E60EC]" /> 预热缩略图
-            </button>
-            <button
-              disabled={busy === "prewarm-videos"}
-              onClick={() => prewarm("videos")}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-black/10 bg-white px-3 py-1.5 font-medium hover:bg-neutral-50 disabled:opacity-50"
-            >
-              <Film className="h-3.5 w-3.5 text-[#FFA563]" /> 预热视频代理
-            </button>
-          </div>
-        </div>
-      </section>
+      )}
+      <form onSubmit={addNode} className="mora-mutate mt-4 flex gap-2">
+        <input value={nodeUrl} onChange={(e) => setNodeUrl(e.target.value)} placeholder="http://192.168.1.20:8120" className={`flex-1 font-mono ${INPUT}`} />
+        <button disabled={busy === "node"} className={BTN_DARK}>
+          {tr("连接", "Connect")}
+        </button>
+      </form>
+    </section>
+  );
 
-      {/* Plugins */}
-      <section className={CARD}>
-        <h2 className={H2}>
-          <Plug className="h-4 w-4 text-[#8266FA]" /> Plugins
-        </h2>
-        <div className="mt-3 divide-y divide-black/6">
-          {plugins.map((p) => (
-            <PluginRow key={p.id} plugin={p} online={!!p.endpoint_url && computeNodes.some((n) => n.online && n.endpoint_url === p.endpoint_url)} onSaved={onRefresh} onToast={onToast} />
-          ))}
-          {catalog.stages
-            .filter((s) => s.kind === "custom")
-            .map((s) => (
-              <div key={s.id} className="flex items-center gap-3 py-2.5 text-xs">
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                <span className="font-medium">{s.name}</span>
-                <span className="rounded bg-[#FFA563]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#9C4A0B]">@mora_filter</span>
-                <span className="truncate text-neutral-400">{s.description}</span>
-              </div>
-            ))}
-        </div>
-      </section>
-
-      <div className="grid gap-5 lg:grid-cols-2">
-        <AiConfigCard onToast={onToast} />
-        <MoraLinkCard onToast={onToast} />
-      </div>
-      <VaultBackupCard onToast={onToast} />
-      <ApiTokensCard onToast={onToast} />
-      <OfficialPlugins />
-
-      <div className="grid gap-5 lg:grid-cols-2">
-        {/* LUTs */}
-        <section className={CARD}>
-          <div className="flex items-center justify-between">
-            <h2 className={H2}>
-              <HardDrive className="h-4 w-4 text-[#FFA563]" /> .cube LUTs
-            </h2>
-            <input
-              ref={lutInput}
-              type="file"
-              accept=".cube"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) uploadLut(f);
-                e.target.value = "";
-              }}
-            />
-            <button
-              disabled={busy === "lut"}
-              onClick={() => lutInput.current?.click()}
-              className="mora-mutate inline-flex items-center gap-1 rounded-lg border border-black/10 px-2.5 py-1 text-xs hover:bg-neutral-50"
-            >
-              <Upload className="h-3 w-3" /> Upload
-            </button>
-          </div>
-          <div className="mt-3 space-y-1 text-xs">
-            {catalog.luts.length === 0 && <div className="text-neutral-400">No custom LUTs yet.</div>}
-            {catalog.luts.map((l) => (
-              <div key={l.id} className="flex items-center justify-between rounded-lg bg-[#FDFBF8] px-3 py-1.5">
-                <span>
-                  {l.name} <span className="text-neutral-400">{l.size ? `${l.size}³` : ""}</span>
-                </span>
-                <button onClick={() => deleteLut(l.id)} className="mora-mutate text-neutral-300 hover:text-red-500">
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Family invite */}
-        <section className={`mora-mutate ${CARD}`}>
-          <h2 className={H2}>
-            <UserPlus className="h-4 w-4 text-emerald-600" /> Invite Family
-          </h2>
-          <p className="mt-1 text-[11px] text-neutral-500">One-time link · joins as co-admin of the shared library.</p>
-          <div className="mt-3 flex gap-2">
-            <input
-              value={inviteHint}
-              onChange={(e) => setInviteHint(e.target.value)}
-              placeholder="Name hint (optional)"
-              className="flex-1 rounded-lg border border-black/10 px-3 py-1.5 text-xs outline-none focus:border-[#4E60EC]"
-            />
-            <button
-              disabled={!canInvite || busy === "invite"}
-              onClick={makeInvite}
-              title={canInvite ? "" : "Sign in as an owner or co-admin to invite"}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-40"
-            >
-              <Link2 className="h-3.5 w-3.5" /> Create link
-            </button>
-          </div>
-          {invite && (
-            <button
-              onClick={() => navigator.clipboard?.writeText(invite.url).then(() => setCopied(true))}
-              className="mt-3 flex w-full items-center justify-between gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-left"
-            >
-              <span className="truncate font-mono text-[11px] text-emerald-900">{invite.url}</span>
-              <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-700">
-                {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                {copied ? "Copied" : "Copy"}
-              </span>
-            </button>
-          )}
-          {invite && <div className="mt-1 text-[10.5px] text-neutral-400">Expires {new Date(invite.expires_at).toLocaleString()}</div>}
-        </section>
-      </div>
-
-      {/* Vaults */}
-      <section className={CARD}>
-        <h2 className={H2}>
-          <FolderSearch className="h-4 w-4 text-[#4E60EC]" /> Vaults
-        </h2>
-        <div className="mt-3 space-y-2">
-          {vaults.map((v) => {
-            const s = dry[v.id];
-            return (
-              <div key={v.id} className="rounded-xl bg-[#FDFBF8] px-4 py-3 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-semibold">
-                      {v.name} {v.read_only_fs && <span className="ml-1 rounded bg-black/5 px-1.5 text-[10px] font-normal text-neutral-500">read-only</span>}
-                    </div>
-                    <div className="truncate font-mono text-[10.5px] text-neutral-400">{v.root_path ?? "Managed library"}</div>
+  const vaultsCard = (
+    <section className={CARD}>
+      <h2 className={H2}>
+        <FolderSearch className="h-4 w-4 text-accent" /> {tr("图库存储", "Vaults")}
+      </h2>
+      <p className={SUB}>{tr("重新扫描磁盘上的文件，或先试运行看看会合成多少组堆叠。", "Rescan files on disk, or dry-run first to preview how they stack.")}</p>
+      <div className="mt-3 space-y-2">
+        {vaults.map((v) => {
+          const s = dry[v.id];
+          return (
+            <div key={v.id} className={`${INSET} px-4 py-3 text-xs`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-semibold">
+                    {v.name}{" "}
+                    {v.read_only_fs && <span className="ml-1 rounded bg-hover px-1.5 text-[10px] font-normal text-ink-3">{tr("只读", "read-only")}</span>}
                   </div>
-                  {v.root_path && (
-                    <div className="mora-mutate flex shrink-0 gap-1.5">
-                      <button
-                        disabled={!!busy}
-                        onClick={() => dryRun(v)}
-                        className="rounded-lg border border-black/10 bg-white px-2.5 py-1 hover:bg-neutral-50 disabled:opacity-50"
-                      >
-                        {busy === `dry-${v.id}` ? "Counting…" : "Dry-run stacks"}
-                      </button>
-                      <button
-                        disabled={!!busy}
-                        onClick={() => rescan(v)}
-                        className="rounded-lg bg-[#171826] px-2.5 py-1 font-medium text-white disabled:opacity-50"
-                      >
-                        {busy === `scan-${v.id}` ? "Scanning…" : "Rescan"}
-                      </button>
-                    </div>
-                  )}
+                  <div className="truncate font-mono text-[10.5px] text-ink-3">{v.root_path ?? tr("托管图库", "Managed library")}</div>
                 </div>
-                {s && (
-                  <div className="mt-2 grid grid-cols-4 gap-2 border-t border-black/5 pt-2 text-center">
-                    {(
-                      [
-                        ["Files", s.total_files],
-                        ["Stacks", s.total_stacks],
-                        ["Multi-layer", s.multi_layer_stacks],
-                        ["Orphan edits", s.edit_orphans],
-                      ] as const
-                    ).map(([k, val]) => (
-                      <div key={k}>
-                        <div className="text-sm font-semibold tabular-nums">{val.toLocaleString()}</div>
-                        <div className="text-[10px] text-neutral-400">{k}</div>
-                      </div>
-                    ))}
+                {v.root_path && (
+                  <div className="mora-mutate flex shrink-0 gap-1.5">
+                    <button disabled={!!busy} onClick={() => dryRun(v)} className={`${BTN_LIGHT} px-2.5 py-1`}>
+                      {busy === `dry-${v.id}` ? tr("统计中…", "Counting…") : tr("试运行堆叠", "Dry-run stacks")}
+                    </button>
+                    <button disabled={!!busy} onClick={() => rescan(v)} className={`${BTN_DARK} px-2.5 py-1`}>
+                      {busy === `scan-${v.id}` ? tr("扫描中…", "Scanning…") : tr("重新扫描", "Rescan")}
+                    </button>
                   </div>
                 )}
               </div>
-            );
-          })}
+              {s && (
+                <div className="mt-2 grid grid-cols-4 gap-2 border-t border-hairline pt-2 text-center">
+                  {(
+                    [
+                      [tr("文件", "Files"), s.total_files],
+                      [tr("堆叠", "Stacks"), s.total_stacks],
+                      [tr("多层堆叠", "Multi-layer"), s.multi_layer_stacks],
+                      [tr("孤立编辑", "Orphan edits"), s.edit_orphans],
+                    ] as const
+                  ).map(([k, val]) => (
+                    <div key={k}>
+                      <div className="text-sm font-semibold tabular-nums">{n(val)}</div>
+                      <div className="text-[10px] text-ink-3">{k}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+
+  /* ---------------------------------------------------------------- AI & Plugins */
+
+  const pluginsCard = (
+    <section className={CARD}>
+      <h2 className={H2}>
+        <Plug className="h-4 w-4 text-violet-500 dark:text-violet-300" /> {tr("已安装插件", "Installed Plugins")}
+      </h2>
+      <div className="mt-3 divide-y divide-hairline">
+        {plugins.length === 0 && catalog.stages.every((s) => s.kind !== "custom") && (
+          <div className="py-2 text-xs text-ink-3">{tr("还没有安装插件。", "No plugins installed yet.")}</div>
+        )}
+        {plugins.map((p) => (
+          <PluginRow
+            key={p.id}
+            plugin={p}
+            online={!!p.endpoint_url && computeNodes.some((x) => x.online && x.endpoint_url === p.endpoint_url)}
+            onSaved={onRefresh}
+            onToast={onToast}
+          />
+        ))}
+        {catalog.stages
+          .filter((s) => s.kind === "custom")
+          .map((s) => (
+            <div key={s.id} className="flex items-center gap-3 py-2.5 text-xs">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span className="font-medium">{s.name}</span>
+              <span className="rounded bg-warm/15 px-1.5 py-0.5 font-mono text-[10px] text-warm">@mora_filter</span>
+              <span className="truncate text-ink-3">{s.description}</span>
+            </div>
+          ))}
+      </div>
+    </section>
+  );
+
+  const lutsCard = (
+    <section className={CARD}>
+      <div className="flex items-center justify-between">
+        <h2 className={H2}>
+          <HardDrive className="h-4 w-4 text-warm" /> {tr(".cube LUT 管理", ".cube LUTs")}
+        </h2>
+        <input
+          ref={lutInput}
+          type="file"
+          accept=".cube"
+          className="hidden"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) uploadLut(f);
+            e.target.value = "";
+          }}
+        />
+        <button disabled={busy === "lut"} onClick={() => lutInput.current?.click()} className={`mora-mutate ${BTN_LIGHT} px-2.5 py-1`}>
+          <Upload className="h-3 w-3" /> {tr("上传", "Upload")}
+        </button>
+      </div>
+      <div className="mt-3 space-y-1 text-xs">
+        {catalog.luts.length === 0 && <div className="text-ink-3">{tr("还没有自定义 LUT。", "No custom LUTs yet.")}</div>}
+        {catalog.luts.map((l) => (
+          <div key={l.id} className="flex items-center justify-between rounded-lg bg-surface-2 px-3 py-1.5">
+            <span>
+              {l.name} <span className="text-ink-3">{l.size ? `${l.size}³` : ""}</span>
+            </span>
+            <button onClick={() => deleteLut(l.id)} title={tr("删除", "Delete")} className="mora-mutate text-ink-3 transition hover:text-danger">
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+
+  /* ---------------------------------------------------------------- API & Family */
+
+  const inviteCard = (
+    <section className={`mora-mutate ${CARD}`}>
+      <h2 className={H2}>
+        <UserPlus className="h-4 w-4 text-emerald-600 dark:text-emerald-400" /> {tr("邀请家庭成员", "Invite Family")}
+      </h2>
+      <p className={SUB}>{tr("一次性链接 · 加入后成为共享图库的共同管理员。", "One-time link · joins as co-admin of the shared library.")}</p>
+      <div className="mt-3 flex gap-2">
+        <input
+          value={inviteHint}
+          onChange={(e) => setInviteHint(e.target.value)}
+          placeholder={tr("称呼提示（可选）", "Name hint (optional)")}
+          className={`flex-1 ${INPUT}`}
+        />
+        <button
+          disabled={!canInvite || busy === "invite"}
+          onClick={makeInvite}
+          title={canInvite ? "" : tr("以所有者或共同管理员身份登录后才能邀请", "Sign in as an owner or co-admin to invite")}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:opacity-40"
+        >
+          <Link2 className="h-3.5 w-3.5" /> {tr("生成链接", "Create link")}
+        </button>
+      </div>
+      {invite && (
+        <button
+          onClick={() => navigator.clipboard?.writeText(invite.url).then(() => setCopied(true))}
+          className="mt-3 flex w-full items-center justify-between gap-2 rounded-lg bg-emerald-500/10 px-3 py-2 text-left ring-1 ring-emerald-500/20"
+        >
+          <span className="truncate font-mono text-[11px] text-emerald-900 dark:text-emerald-100">{invite.url}</span>
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+            {copied ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+            {copied ? tr("已复制", "Copied") : tr("复制", "Copy")}
+          </span>
+        </button>
+      )}
+      {invite && (
+        <div className="mt-1 text-[10.5px] text-ink-3">
+          {tr("过期时间", "Expires")} {new Date(invite.expires_at).toLocaleString(locale)}
         </div>
-      </section>
+      )}
+    </section>
+  );
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-5 pb-16 text-ink">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">{tr("设置与算力", "Settings & Compute")}</h1>
+          <p className="mt-0.5 text-xs text-ink-3">
+            {tr(
+              "GPU 节点、索引流水线、AI 与插件、加密备份、远程访问和家庭成员。",
+              "GPU nodes, indexing pipelines, AI & plugins, encrypted backup, remote access and family members.",
+            )}
+          </p>
+        </div>
+      </div>
+
+      <div className="-mx-1 overflow-x-auto px-1">
+        <div role="tablist" className="inline-flex gap-0.5 rounded-xl border border-hairline bg-surface-2 p-1">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={tab === t.id}
+              onClick={() => setTab(t.id)}
+              className={`whitespace-nowrap rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
+                tab === t.id ? "bg-surface text-ink shadow-sm ring-1 ring-hairline" : "text-ink-3 hover:text-ink"
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {tab === "compute" && (
+        <>
+          {pipelines}
+          {gpuNodes}
+          {vaultsCard}
+        </>
+      )}
+
+      {tab === "ai" && (
+        <>
+          <AiConfigCard onToast={onToast} />
+          {pluginsCard}
+          {lutsCard}
+          <OfficialPlugins />
+        </>
+      )}
+
+      {tab === "backup" && (
+        <>
+          <VaultBackupCard onToast={onToast} />
+          <MoraLinkCard onToast={onToast} />
+        </>
+      )}
+
+      {tab === "access" && (
+        <>
+          <ApiTokensCard onToast={onToast} />
+          {inviteCard}
+        </>
+      )}
     </div>
   );
 }
@@ -436,6 +535,7 @@ function PluginRow({
   onSaved: () => Promise<void>;
   onToast: (msg: string) => void;
 }) {
+  const { tr } = useI18n();
   const [open, setOpen] = useState(false);
   const enabled = plugin.enabled !== false;
   const schema: UiControl[] = plugin.ui_schema?.config_controls ?? plugin.ui_schema?.controls ?? [];
@@ -453,45 +553,52 @@ function PluginRow({
     }
   }
 
+  const FIELD = "mt-1 w-full rounded-lg border border-hairline bg-surface px-2 py-1 text-xs text-ink outline-none focus:border-accent/60";
+
   return (
     <div className="py-2.5 text-xs">
       <div className="flex items-center gap-3">
-        <span className={`h-2 w-2 shrink-0 rounded-full ${enabled && (online || !plugin.endpoint_url) ? "bg-emerald-500" : "bg-red-400"}`} />
+        <span className={`h-2 w-2 shrink-0 rounded-full ${enabled && (online || !plugin.endpoint_url) ? "bg-emerald-500" : "bg-danger"}`} />
         <div className="min-w-0 flex-1">
           <div className="truncate font-medium">{plugin.name}</div>
-          <div className="truncate text-[10.5px] text-neutral-400">
+          <div className="truncate text-[10.5px] text-ink-3">
             v{plugin.version} · {plugin.capabilities.join(" · ")}
           </div>
         </div>
         {schema.length > 0 && (
-          <button onClick={() => setOpen((v) => !v)} className="mora-mutate rounded-lg px-2 py-1 text-[11px] text-neutral-500 hover:bg-black/5">
-            {open ? "Close" : "Configure"}
+          <button onClick={() => setOpen((v) => !v)} className="mora-mutate rounded-lg px-2 py-1 text-[11px] text-ink-2 transition hover:bg-hover">
+            {open ? tr("收起", "Close") : tr("配置", "Configure")}
           </button>
         )}
         <button
-          onClick={() => patch({ enabled: !enabled }, `${plugin.name} ${enabled ? "disabled" : "enabled"}`)}
-          className={`mora-mutate relative h-5 w-9 shrink-0 rounded-full transition ${enabled ? "bg-emerald-500" : "bg-black/15"}`}
-          title={enabled ? "Disable" : "Enable"}
+          onClick={() =>
+            patch(
+              { enabled: !enabled },
+              enabled ? tr(`已停用 ${plugin.name}`, `${plugin.name} disabled`) : tr(`已启用 ${plugin.name}`, `${plugin.name} enabled`),
+            )
+          }
+          className={`mora-mutate relative h-5 w-9 shrink-0 rounded-full transition ${enabled ? "bg-emerald-500" : "bg-hairline-strong"}`}
+          title={enabled ? tr("停用", "Disable") : tr("启用", "Enable")}
         >
           <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${enabled ? "left-[18px]" : "left-0.5"}`} />
         </button>
       </div>
       {open && (
-        <div className="mt-3 grid gap-3 rounded-xl bg-[#FDFBF8] p-3 sm:grid-cols-2">
+        <div className="mt-3 grid gap-3 rounded-xl border border-hairline bg-surface-2 p-3 sm:grid-cols-2">
           {schema.map((c) => {
             const v = config[c.key] ?? c.default;
             const set = (val: unknown) => setConfig((p) => ({ ...p, [c.key]: val }));
             return (
               <label key={c.key} className="block">
-                <span className="flex justify-between text-[11px] text-neutral-500">
+                <span className="flex justify-between text-[11px] text-ink-3">
                   {c.label}
                   {c.type === "slider" && <span className="font-mono">{String(v ?? "")}</span>}
                 </span>
                 {c.type === "slider" && (
-                  <input type="range" min={c.min} max={c.max} step={c.step} value={Number(v ?? 0)} onChange={(e) => set(Number(e.target.value))} className="w-full accent-[#4E60EC]" />
+                  <input type="range" min={c.min} max={c.max} step={c.step} value={Number(v ?? 0)} onChange={(e) => set(Number(e.target.value))} className="w-full accent-accent" />
                 )}
                 {c.type === "select" && (
-                  <select value={String(v ?? "")} onChange={(e) => set(e.target.value)} className="mt-1 w-full rounded-lg border border-black/10 bg-white px-2 py-1 text-xs">
+                  <select value={String(v ?? "")} onChange={(e) => set(e.target.value)} className={FIELD}>
                     {(c.options ?? []).map((o) => (
                       <option key={o.value} value={o.value}>
                         {o.label}
@@ -499,16 +606,17 @@ function PluginRow({
                     ))}
                   </select>
                 )}
-                {c.type === "toggle" && <input type="checkbox" checked={!!v} onChange={(e) => set(e.target.checked)} className="mt-1.5 block accent-[#4E60EC]" />}
-                {(c.type === "text" || c.type === "color") && (
-                  <input type={c.type} value={String(v ?? "")} onChange={(e) => set(e.target.value)} className="mt-1 w-full rounded-lg border border-black/10 bg-white px-2 py-1 text-xs" />
-                )}
+                {c.type === "toggle" && <input type="checkbox" checked={!!v} onChange={(e) => set(e.target.checked)} className="mt-1.5 block accent-accent" />}
+                {(c.type === "text" || c.type === "color") && <input type={c.type} value={String(v ?? "")} onChange={(e) => set(e.target.value)} className={FIELD} />}
               </label>
             );
           })}
           <div className="sm:col-span-2">
-            <button onClick={() => patch({ config }, `Saved ${plugin.name} defaults`)} className="rounded-lg bg-[#171826] px-3 py-1.5 text-[11px] font-medium text-white">
-              Save
+            <button
+              onClick={() => patch({ config }, tr(`已保存 ${plugin.name} 的默认设置`, `Saved ${plugin.name} defaults`))}
+              className="rounded-lg bg-ink px-3 py-1.5 text-[11px] font-medium text-canvas transition hover:opacity-90"
+            >
+              {tr("保存", "Save")}
             </button>
           </div>
         </div>

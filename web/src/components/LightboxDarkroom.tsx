@@ -1,21 +1,26 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
+  ArrowLeft,
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
   Columns2,
   Columns3,
   Copy,
   Download,
+  Ellipsis,
   Eye,
   EyeOff,
   Film,
   Heart,
   Info,
-  Link2,
-  Layers,
   LayoutGrid,
+  Layers,
+  Link2,
   Pin,
+  RotateCcw,
   Save,
   ScanSearch,
   Share2,
@@ -27,20 +32,26 @@ import {
   X,
 } from "lucide-react";
 import { Album, Asset, ComputeNodeStatus, Stage, StackDetail, StackLayer, UiControl, formatCamera } from "../types";
-import { api, apiBlob, downloadBlob, isTyping, media, RenderResult } from "../api";
+import { api, apiBlob, downloadBlob, downloadUrl, isTyping, media, RenderResult } from "../api";
 import {
+  BUILTIN_STAGES,
   DarkroomCatalog,
   FALLBACK_STOCKS,
-  STAGE_LABEL,
+  StockKind,
   activeStages,
   defaultParams,
+  defaultStages,
   extractRecipe,
   filmStockOf,
+  hasActiveEdits,
   mergeStages,
   prettyStock,
   recipeClipboard,
   recipeLink,
+  stockKind,
+  useRecipeClipboard,
 } from "../darkroom";
+import { useI18n } from "../i18n";
 import { WebGLLutCanvas, preloadLut } from "./WebGLLutCanvas";
 import { AssetInfoPanel } from "./AssetInfoPanel";
 import { FaceBoxes } from "./FaceBoxes";
@@ -65,23 +76,115 @@ interface Props {
 }
 
 type CompareView = "single" | "split2" | "split3";
+type Panel = "darkroom" | "info" | null;
+type Tr = (zh: string, en: string) => string;
 
-function layerLabel(l: StackLayer): string {
+const BUILTIN_IDS = ["raw_develop", "spektrafilm", "cube_lut", "film_frame"];
+
+/* ------------------------------------------------------------------ copy */
+
+/** Curated iconic stocks shown first, with a tonal bar and a one-line vibe. */
+const CURATED: { id: string; zh: string; en: string; tone: [string, string, string] }[] = [
+  { id: "kodak_portra_400", zh: "温润肤色", en: "Warm, flattering skin", tone: ["#E9C3A0", "#C99A7A", "#7E8F86"] },
+  { id: "kodak_portra_160", zh: "细腻柔和", en: "Fine, soft pastels", tone: ["#EBD2BC", "#C7A991", "#8FA3A0"] },
+  { id: "kodak_gold_200", zh: "金色暖阳", en: "Golden-hour nostalgia", tone: ["#F2C46B", "#D98F4E", "#6E7F5C"] },
+  { id: "kodak_ektar_100", zh: "浓郁饱和", en: "Punchy, vivid color", tone: ["#E8503A", "#F2B33D", "#3C8DBC"] },
+  { id: "fujifilm_pro_400h", zh: "清新粉绿", en: "Airy mint pastels", tone: ["#E7D3C8", "#CFE3D6", "#9CC3C0"] },
+  { id: "fujifilm_velvia_100", zh: "风光反转片", en: "Saturated slide film", tone: ["#D9342B", "#2E9E5B", "#1F6FB2"] },
+  { id: "kodak_vision3_500t", zh: "电影感夜景", en: "Cinematic tungsten night", tone: ["#E89A5A", "#3C7A8C", "#1E3A5F"] },
+];
+
+function toneFor(id: string): string[] {
+  const c = CURATED.find((x) => x.id === id);
+  if (c) return c.tone;
+  let h = 0;
+  for (const ch of id) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  return [`hsl(${h} 45% 72%)`, `hsl(${(h + 40) % 360} 38% 52%)`, `hsl(${(h + 190) % 360} 26% 38%)`];
+}
+
+const shortStock = (label: string) => label.replace(/^(Kodak|Fujifilm|Fuji|Ilford|CineStill|Agfa)\s+/i, "");
+
+const ZH_LABEL: Record<string, string> = {
+  white_balance: "白平衡",
+  exposure_ev: "曝光",
+  highlights: "高光",
+  shadows: "阴影",
+  contrast: "对比度",
+  saturation: "饱和度",
+  print_paper: "相纸",
+  quality: "渲染质量",
+  auto_exposure: "自动曝光",
+  wb_temp_shift: "色温",
+  wb_tint_shift: "色调偏移",
+  halation: "高光光晕",
+  grain: "胶片颗粒",
+  grain_seed: "颗粒种子",
+  pro_mist: "黑柔滤镜",
+  dir_couplers: "DIR 耦合剂",
+  enlarger_y: "放大机黄滤 (CC)",
+  enlarger_m: "放大机品滤 (CC)",
+  print_exposure: "相纸曝光",
+  preflash: "预曝光",
+  developer_exhaustion: "显影液疲劳",
+  lut_id: "LUT",
+  intensity: "强度",
+  style: "边框样式",
+  frame_number: "帧号",
+  theme: "底栏主题",
+  square: "拍立得方形裁切",
+};
+
+const EN_LABEL: Record<string, string> = {
+  exposure_ev: "Exposure (EV)",
+  wb_temp_shift: "Warmth",
+  grain: "Film Grain",
+  print_exposure: "Print Exposure",
+};
+
+const ZH_OPTION: Record<string, string> = {
+  camera: "机内",
+  daylight: "日光",
+  cloudy: "阴天",
+  tungsten: "钨丝灯",
+  auto: "自动",
+  fast: "快速 (LUT)",
+  full: "全光谱",
+  light: "浅色",
+  dark: "深色",
+  direct_scan: "直接扫描底片",
+};
+
+const FRAME_STYLES: { value: string; zh: string; en: string }[] = [
+  { value: "", zh: "无边框", en: "None" },
+  { value: "35mm_sprocket", zh: "35mm 齿孔", en: "35mm Sprockets" },
+  { value: "gallery_white", zh: "画廊白边", en: "Gallery White" },
+  { value: "polaroid_classic", zh: "拍立得", en: "Polaroid" },
+  { value: "minimal_exif_bar", zh: "EXIF 底栏", en: "EXIF Bar" },
+];
+
+const ctlLabel = (c: UiControl, tr: Tr) => tr(ZH_LABEL[c.key] ?? c.label, EN_LABEL[c.key] ?? c.label);
+const optLabel = (o: { value: string; label: string }, tr: Tr) => tr(ZH_OPTION[o.value] ?? o.label, o.label);
+
+function layerLabel(l: StackLayer, tr: Tr): string {
   const ext = (l.rel_path.split(".").pop() ?? "").toUpperCase();
   switch (l.stack_role) {
     case "negative":
       return `RAW ${ext}`;
     case "camera":
-      return l.media_type === "video" ? `Video ${ext}` : `Camera ${ext}`;
+      return l.media_type === "video" ? tr(`视频 ${ext}`, `Video ${ext}`) : tr(`机内 ${ext}`, `Camera ${ext}`);
     case "edit":
-      return "Lightroom Edit";
+      return tr("Lightroom 修图", "Lightroom Edit");
     case "recipe":
-      return `${l.recipe?.name ?? "Film"} (Virtual Copy)`;
+      return tr(`${l.recipe?.name ?? "胶片"}（虚拟副本）`, `${l.recipe?.name ?? "Film"} (Virtual Copy)`);
   }
 }
 
+const fileName = (a: { rel_path: string }) => a.rel_path.split("/").pop() ?? "photo";
+
+/* ------------------------------------------------------------------ compare divider */
+
 /** Drag a vertical divider inside the compare box; value is 0..100. */
-function Divider({ value, onChange, label }: { value: number; onChange: (v: number) => void; label?: string }) {
+function Divider({ value, onChange }: { value: number; onChange: (v: number) => void }) {
   return (
     <div
       className="absolute inset-y-0 z-20 w-6 -translate-x-1/2 cursor-ew-resize touch-none"
@@ -104,96 +207,149 @@ function Divider({ value, onChange, label }: { value: number; onChange: (v: numb
       <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/70 bg-black/60 text-[10px] text-white backdrop-blur">
         ↔
       </div>
-      {label && (
-        <div className="absolute left-1/2 top-3 -translate-x-1/2 whitespace-nowrap rounded-full bg-black/60 px-2 py-0.5 text-[10px] text-white/90 backdrop-blur">
-          {label}
-        </div>
-      )}
     </div>
   );
 }
 
-function Control({
-  c,
+/* ------------------------------------------------------------------ drawer controls */
+
+function Slider({
+  label,
   value,
+  min,
+  max,
+  step,
+  def,
   onLive,
   onCommit,
 }: {
-  c: UiControl;
-  value: unknown;
-  onLive: (v: unknown) => void;
-  onCommit: (v?: unknown) => void;
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  def: number;
+  onLive: (v: number) => void;
+  onCommit: (v?: number) => void;
 }) {
-  const v = value ?? c.default;
+  const { tr } = useI18n();
+  const reset = () => {
+    onLive(def);
+    onCommit(def);
+  };
+  const digits = step < 0.1 ? 2 : step < 1 ? 1 : 0;
+  const changed = value !== def;
   return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between text-[11px]">
-        <label className="text-white/70">{c.label}</label>
-        {c.type === "slider" && (
-          <button
-            onDoubleClick={() => {
-              onLive(c.default);
-              onCommit(c.default);
-            }}
-            title="Double-click to reset"
-            className="font-mono text-[10.5px] text-[#FFA563]"
-          >
-            {Number(v ?? 0).toFixed((c.step ?? 1) < 1 ? 2 : 0)}
-          </button>
-        )}
+    <div className="space-y-0.5">
+      <div className="flex items-center justify-between text-[11.5px]" onDoubleClick={reset} title={tr("双击恢复默认", "Double-click to reset")}>
+        <span className="select-none text-white/75">{label}</span>
+        <span className={`select-none font-mono text-[10.5px] tabular-nums ${changed ? "text-[#FFC696]" : "text-white/35"}`}>
+          {min < 0 && value > 0 ? "+" : ""}
+          {value.toFixed(digits)}
+        </span>
       </div>
-      {c.type === "slider" && (
-        <input
-          type="range"
-          min={c.min ?? 0}
-          max={c.max ?? 1}
-          step={c.step ?? 0.01}
-          value={Number(v ?? 0)}
-          onChange={(e) => onLive(Number(e.target.value))}
-          onPointerUp={() => onCommit()}
-          onKeyUp={() => onCommit()}
-          className="mora-range w-full"
-        />
-      )}
-      {c.type === "select" && (
-        <select
-          value={String(v ?? "")}
-          onChange={(e) => {
-            onLive(e.target.value);
-            onCommit(e.target.value);
-          }}
-          className="w-full rounded-lg border border-white/12 bg-black/30 px-2.5 py-1.5 text-xs text-white"
-        >
-          {(c.options ?? []).map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-      )}
-      {c.type === "toggle" && (
-        <button
-          onClick={() => {
-            onLive(!v);
-            onCommit(!v);
-          }}
-          className={`relative h-5 w-9 rounded-full transition ${v ? "bg-[#8266FA]" : "bg-white/15"}`}
-        >
-          <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${v ? "left-[18px]" : "left-0.5"}`} />
-        </button>
-      )}
-      {(c.type === "text" || c.type === "color") && (
-        <input
-          type={c.type === "color" ? "color" : "text"}
-          value={String(v ?? "")}
-          onChange={(e) => onLive(e.target.value)}
-          onBlur={() => onCommit()}
-          className="w-full rounded-lg border border-white/12 bg-black/30 px-2.5 py-1.5 text-xs"
-        />
-      )}
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(e) => onLive(Number(e.target.value))}
+        onPointerUp={() => onCommit()}
+        onKeyUp={() => onCommit()}
+        className="mora-range w-full"
+      />
     </div>
   );
 }
+
+function Toggle({ on, onClick }: { on: boolean; onClick: () => void }) {
+  return (
+    <button onClick={onClick} className={`relative h-5 w-9 shrink-0 rounded-full transition ${on ? "bg-[#FFA563]" : "bg-white/15"}`}>
+      <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${on ? "left-[18px]" : "left-0.5"}`} />
+    </button>
+  );
+}
+
+const SELECT_CLS =
+  "w-full rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/25 [&>option]:bg-[#14161D]";
+
+/** Any stage control (slider / select / toggle / text), labelled in the active language. */
+function ControlRow({ c, value, onLive, onCommit }: { c: UiControl; value: unknown; onLive: (v: unknown) => void; onCommit: (v?: unknown) => void }) {
+  const { tr } = useI18n();
+  const v = value ?? c.default;
+  const label = ctlLabel(c, tr);
+  if (c.type === "slider")
+    return (
+      <Slider
+        label={label}
+        value={Number(v ?? 0)}
+        min={c.min ?? 0}
+        max={c.max ?? 1}
+        step={c.step ?? 0.01}
+        def={Number(c.default ?? 0)}
+        onLive={onLive}
+        onCommit={onCommit}
+      />
+    );
+  if (c.type === "toggle")
+    return (
+      <div className="flex items-center justify-between text-[11.5px]">
+        <span className="text-white/75">{label}</span>
+        <Toggle on={!!v} onClick={() => onCommit(!v)} />
+      </div>
+    );
+  if (c.type === "select")
+    return (
+      <label className="block space-y-1 text-[11.5px]">
+        <span className="text-white/75">{label}</span>
+        <select value={String(v ?? "")} onChange={(e) => onCommit(e.target.value)} className={SELECT_CLS}>
+          {(c.options ?? []).map((o) => (
+            <option key={o.value} value={o.value}>
+              {optLabel(o, tr)}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  return (
+    <label className="block space-y-1 text-[11.5px]">
+      <span className="text-white/75">{label}</span>
+      <input
+        type={c.type === "color" ? "color" : "text"}
+        value={String(v ?? "")}
+        onChange={(e) => onLive(e.target.value)}
+        onBlur={() => onCommit()}
+        className={SELECT_CLS}
+      />
+    </label>
+  );
+}
+
+function Accordion({ title, tag, children }: { title: string; tag?: string; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="border-t border-white/8">
+      <button onClick={() => setOpen((v) => !v)} className="flex w-full items-center gap-2 px-4 py-3 text-left text-[12px] font-medium text-white/85 hover:bg-white/[0.03]">
+        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-white/40 transition ${open ? "" : "-rotate-90"}`} />
+        <span className="flex-1 truncate">{title}</span>
+        {tag && <span className="max-w-[45%] truncate rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-normal text-white/50">{tag}</span>}
+      </button>
+      {open && <div className="space-y-3.5 px-4 pb-4 pt-0.5">{children}</div>}
+    </div>
+  );
+}
+
+function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
+  return (
+    <div className="mb-2.5 flex items-center justify-between">
+      <span className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-white/45">{children}</span>
+      {right}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ lightbox */
 
 export function LightboxDarkroom({
   ids,
@@ -212,15 +368,22 @@ export function LightboxDarkroom({
   readOnly = false,
   deepLink = null,
 }: Props) {
+  const { tr, locale } = useI18n();
   const id = ids[index];
   const [asset, setAsset] = useState<Asset | null>(null);
   const [stack, setStack] = useState<StackDetail | null>(null);
   const [layerId, setLayerId] = useState<string | null>(null);
-  const [sidebar, setSidebar] = useState<"darkroom" | "info">("darkroom");
+  /** No drawer by default: a pure full-bleed viewer. Only an explicit `?stock=` link opens the darkroom. */
+  const [panel, setPanel] = useState<Panel>(() => (deepLink?.stock ? "darkroom" : null));
+  const [menu, setMenu] = useState<"download" | "share" | "more" | null>(null);
+  const [shareUrl, setShareUrl] = useState<string | null>(null);
   const [stages, setStages] = useState<Stage[]>([]);
   const stagesRef = useRef<Stage[]>([]);
-  const [selStage, setSelStage] = useState(1);
   const [hoverStock, setHoverStock] = useState<string | null>(null);
+  /** The user has started working in the darkroom for this layer: preview the develop source in WebGL. */
+  const [engaged, setEngaged] = useState(false);
+  const [allStocks, setAllStocks] = useState(false);
+  const [stockFilter, setStockFilter] = useState<"all" | StockKind>("all");
   const [view, setView] = useState<CompareView>("single");
   const [p1, setP1] = useState(33);
   const [p2, setP2] = useState(66);
@@ -246,12 +409,15 @@ export function LightboxDarkroom({
   const [detectionsKey, setDetectionsKey] = useState(0);
   const [videoMode, setVideoMode] = useState<"direct" | "transcode" | "error">("direct");
   const [videoReady, setVideoReady] = useState(false);
+  const clip = useRecipeClipboard();
 
   /* ---------------- load asset + stack */
   useEffect(() => {
     let alive = true;
     setRender(null);
     setPatch(null);
+    setMenu(null);
+    setShareUrl(null);
     setVideoMode("direct");
     setVideoReady(false);
     api<Asset>(`/assets/${id}`)
@@ -262,7 +428,7 @@ export function LightboxDarkroom({
         const st = await api<StackDetail>(`/stacks/${a.stack_id}`).catch(() => null);
         if (alive) setStack(st);
       })
-      .catch((e) => onToast(`Cannot open photo: ${e.message}`));
+      .catch((e) => onToast(tr(`无法打开照片：${e.message}`, `Cannot open photo: ${e.message}`)));
     return () => {
       alive = false;
     };
@@ -274,7 +440,9 @@ export function LightboxDarkroom({
   const isVideo = layer?.media_type === "video";
   const rawLayer = layers.find((l) => l.stack_role === "negative");
   const editLayer = layers.find((l) => l.stack_role === "edit");
+  const coverLayer: Asset | null = layers.find((l) => l.id === stack?.cover_asset_id) ?? asset;
   const canThreeWay = !!rawLayer && !!editLayer;
+  const darkroomOn = panel === "darkroom" && !isVideo;
 
   /** The physical file the darkroom develops for this view. */
   const develop = useMemo(() => {
@@ -283,7 +451,7 @@ export function LightboxDarkroom({
     return { id: layer.id, exact: false, sourceId: stack?.darkroom_source_asset_id ?? layer.id };
   }, [layer, stack, id]);
 
-  /* ---------------- stages from the layer's recipe (virtual copy) or the stack's active recipe */
+  /* ---------------- stages from the layer's recipe (virtual copy) or the stack's active recipe; never auto-develop */
   useEffect(() => {
     if (!layer) return;
     const own = layers.find((l) => l.id === layer.id)?.recipe;
@@ -296,27 +464,33 @@ export function LightboxDarkroom({
       if (link.stages) next = mergeStages(catalog, link.stages);
       else if (link.stock)
         next = next.map((s) => (s.plugin === "spektrafilm" ? { ...s, enabled: true, params: { ...s.params, film_stock: link.stock } } : s));
-      setSidebar("darkroom");
+      setPanel("darkroom");
     }
-    setSelStage(Math.max(0, next.findIndex((s) => s.plugin === "spektrafilm")));
+    abortRef.current?.abort();
     setRender(null);
-    setAll(next, (!!saved?.length || !!link) && !!onlineGpu && !isVideo);
+    setEngaged(false);
+    setHoverStock(null);
+    setAll(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer?.id, stack?.stack_id]);
 
+  const hasEdits = useMemo(() => hasActiveEdits(stages, catalog), [stages, catalog]);
+  /** WebGL film preview runs only inside the darkroom, once there is something to show. */
+  const useGl = darkroomOn && (hasEdits || !!hoverStock || engaged);
+
   /* ---------------- preview source: best available URL, falling back on load errors */
-  const darkroomOn = sidebar === "darkroom" && !isVideo;
   const placeholderUrl = layer ? media.thumb(layer.id, 480) : null;
   const sourceUrl = useMemo(() => {
     if (!layer) return null;
     const chain = [
-      ...(darkroomOn ? [media.thumb(develop.sourceId, 1440)] : []),
+      // Only the working darkroom previews the develop source (e.g. the RAW negative); the viewer shows `layer` untouched.
+      ...(useGl ? [media.thumb(develop.sourceId, 1440)] : []),
       media.thumb(layer.id, 1440),
       media.thumb(layer.id, 480),
       media.original(layer.id),
     ];
     return chain.find((u) => !failed[u]) ?? null;
-  }, [layer, darkroomOn, develop.sourceId, failed]);
+  }, [layer, useGl, develop.sourceId, failed]);
   const hiResLoaded = !!sourceUrl && loadedUrl === sourceUrl;
   const onSourceSize = (w: number, h: number) =>
     sourceUrl && setSizes((m) => (m[sourceUrl] === w / h ? m : { ...m, [sourceUrl]: w / h }));
@@ -353,13 +527,17 @@ export function LightboxDarkroom({
     const ro = new ResizeObserver(fit);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [ratio, stageMounted, isVideo]);
+  }, [ratio, stageMounted, isVideo, panel]);
 
-  /* ---------------- GPU pipeline (release-to-physics), stale requests aborted */
+  /* ---------------- GPU pipeline (release-to-physics), only in the darkroom with real edits; stale requests aborted */
   const stagesKey = useCallback((s: Stage[]) => `${develop.id}:${JSON.stringify(activeStages(s))}`, [develop.id]);
 
-  async function renderPipeline(s: Stage[] = stages) {
-    if (!onlineGpu) return;
+  async function renderPipeline(s: Stage[] = stagesRef.current) {
+    if (!onlineGpu || !darkroomOn || !hasActiveEdits(s, catalog)) {
+      abortRef.current?.abort();
+      setRendering(false);
+      return;
+    }
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -376,11 +554,26 @@ export function LightboxDarkroom({
       });
       setDeveloped(Date.now());
     } catch (e) {
-      if ((e as Error).name !== "AbortError") onToast(`Darkroom: ${(e as Error).message}`);
+      if ((e as Error).name !== "AbortError") onToast(tr(`暗房：${(e as Error).message}`, `Darkroom: ${(e as Error).message}`));
     } finally {
       if (abortRef.current === ctrl) setRendering(false);
     }
   }
+
+  // Opening the darkroom on a photo that already carries a recipe develops it once; closing it cancels any render.
+  useEffect(() => {
+    if (!darkroomOn) {
+      abortRef.current?.abort();
+      setRendering(false);
+      setLoupe(false);
+      setPatch(null);
+      setPeekOriginal(false);
+      return;
+    }
+    const s = stagesRef.current;
+    if (hasActiveEdits(s, catalog) && !(render && render.key === stagesKey(s))) renderPipeline(s);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [darkroomOn, develop.id, layer?.id, stack?.stack_id]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
@@ -397,57 +590,106 @@ export function LightboxDarkroom({
     if (develop) renderPipeline(next);
   }
 
-  const withParam = (list: Stage[], i: number, key: string, value: unknown) =>
-    list.map((s, k) => (k === i ? { ...s, params: { ...s.params, [key]: value } } : s));
-
-  const updateParam = (i: number, key: string, value: unknown) => setAll(withParam(stagesRef.current, i, key, value));
-
-  const commit = (i?: number, key?: string, value?: unknown) =>
-    setAll(i !== undefined && key ? withParam(stagesRef.current, i, key, value) : stagesRef.current, true);
-
-  const mutateStages = (fn: (prev: Stage[]) => Stage[]) => setAll(fn(stagesRef.current), true);
-
-  function chooseStock(stock: string) {
-    mutateStages((prev) =>
-      prev.map((s) => (s.plugin === "spektrafilm" ? { ...s, enabled: true, params: { ...s.params, film_stock: stock } } : s))
+  /** Patch one stage by plugin id. Editing a RAW slider switches the RAW stage on. */
+  function editStage(plugin: string, change: { enabled?: boolean; params?: Record<string, unknown> }, develop: boolean) {
+    setEngaged(true);
+    setAll(
+      stagesRef.current.map((s) =>
+        s.plugin === plugin
+          ? {
+              ...s,
+              enabled: change.enabled ?? (plugin === "raw_develop" && change.params ? true : s.enabled),
+              params: { ...s.params, ...(change.params ?? {}) },
+            }
+          : s
+      ),
+      develop
     );
+  }
+
+  const live = (plugin: string, key: string) => (v: unknown) => editStage(plugin, { params: { [key]: v } }, false);
+  const commit = (plugin: string, key: string) => (v?: unknown) =>
+    v === undefined ? renderPipeline(stagesRef.current) : editStage(plugin, { params: { [key]: v } }, true);
+
+  function chooseStock(stock: string | null) {
+    if (stock) editStage("spektrafilm", { enabled: true, params: { film_stock: stock } }, true);
+    else {
+      editStage("spektrafilm", { enabled: false }, true);
+      setEngaged(false);
+    }
     setHoverStock(null);
+  }
+
+  function resetAll() {
+    abortRef.current?.abort();
+    setRendering(false);
+    setAll(defaultStages(catalog, null));
+    setEngaged(false);
+    setHoverStock(null);
+    setView("single");
+    setLoupe(false);
+    setPatch(null);
+    onToast(tr("已恢复原图", "Back to the original"));
   }
 
   /* ---------------- live WebGL parameters */
   const filmStage = stages.find((s) => s.plugin === "spektrafilm" && s.enabled);
-  const rawStage = stages.find((s) => s.plugin === "raw_develop" && s.enabled);
-  const liveStock = hoverStock ?? filmStock(filmStage);
+  const rawStage = stages.find((s) => s.plugin === "raw_develop");
+  const rawOn = !!rawStage?.enabled;
+  const lutStage = stages.find((s) => s.plugin === "cube_lut");
+  const frameStage = stages.find((s) => s.plugin === "film_frame");
+  const liveStock = hoverStock ?? (filmStage ? String(filmStage.params.film_stock ?? "kodak_portra_400") : null);
   const paper = String(filmStage?.params.print_paper ?? "auto");
-  const lutUrl = liveStock
-    ? `/api/v1/darkroom/preset-luts/${liveStock}${paper && paper !== "auto" ? `?print_paper=${encodeURIComponent(paper)}` : ""}`
-    : null;
-  const liveEv = Number(rawStage?.params.exposure_ev ?? 0) + Number(filmStage?.params.exposure_ev ?? 0);
-  const liveContrast = Number(rawStage?.params.contrast ?? 0);
+  const lutUrlFor = (stock: string) =>
+    `/api/v1/darkroom/preset-luts/${stock}${paper && paper !== "auto" ? `?print_paper=${encodeURIComponent(paper)}` : ""}`;
+  const lutUrl = liveStock ? lutUrlFor(liveStock) : null;
+  const liveEv = (rawOn ? Number(rawStage?.params.exposure_ev ?? 0) : 0) + Number(filmStage?.params.exposure_ev ?? 0);
+  const liveContrast = rawOn ? Number(rawStage?.params.contrast ?? 0) : 0;
   const liveWarmth = Number(filmStage?.params.wb_temp_shift ?? 0);
-  const gpuFresh = !!render && render.key === stagesKey(stages) && !hoverStock;
-
-  function filmStock(s: Stage | undefined) {
-    return s ? String(s.params.film_stock ?? "kodak_portra_400") : null;
-  }
+  const gpuFresh = !!render && render.key === stagesKey(stages) && !hoverStock && hasEdits;
 
   /* ---------------- actions */
   const currentName = (asset?.rel_path.split("/").pop() ?? "photo").replace(/\.[^.]+$/, "");
 
-  async function patchMeta(p: Record<string, unknown>, msg?: string) {
-    if (!layer) return;
-    const updated = await api<Asset>(`/assets/${layer.id}`, { method: "PATCH", body: { actor_user_id: activeUserId, ...p } });
-    if (layer.id === asset?.id) setAsset(updated);
-    setStack((st) => (st ? { ...st, layers: st.layers.map((l) => (l.id === updated.id ? { ...l, ...updated } : l)) } : st));
-    if (msg) onToast(msg);
-    onChanged();
+  async function patchAsset(targetId: string, p: Record<string, unknown>, msg?: string) {
+    try {
+      const updated = await api<Asset>(`/assets/${targetId}`, { method: "PATCH", body: { actor_user_id: activeUserId, ...p } });
+      if (targetId === asset?.id) setAsset(updated);
+      setStack((st) => (st ? { ...st, layers: st.layers.map((l) => (l.id === updated.id ? { ...l, ...updated } : l)) } : st));
+      if (msg) onToast(msg);
+      onChanged();
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  }
+
+  const patchMeta = async (p: Record<string, unknown>, msg?: string) => {
+    if (layer) await patchAsset(layer.id, p, msg);
+  };
+
+  /** "Hide from timeline" = archive the stack cover (the row the timeline shows). */
+  const hidden = !!coverLayer?.is_archived;
+  function toggleHidden() {
+    if (!coverLayer) return;
+    patchAsset(
+      coverLayer.id,
+      { is_archived: !hidden },
+      hidden ? tr("已恢复到时间线", "Back on the timeline") : tr("已从时间线隐藏，可在侧边栏「已隐藏」找回", "Hidden from timeline — find it in Hidden")
+    );
+  }
+
+  function downloadLayer(l: Asset) {
+    setMenu(null);
+    downloadUrl(media.original(l.id), fileName(l));
+    onToast(tr(`正在下载「${fileName(l)}」`, `Downloading “${fileName(l)}”`));
   }
 
   async function pinCover() {
     if (!stack || !layer) return;
     const st = await api<StackDetail>(`/stacks/${stack.stack_id}/pin`, { body: { asset_id: layer.id } });
     setStack(st);
-    onToast(`Pinned “${layerLabel(st.layers.find((l) => l.id === layer.id)!)}” as stack cover`);
+    const pinned = st.layers.find((l) => l.id === layer.id);
+    onToast(tr(`已将「${pinned ? layerLabel(pinned, tr) : ""}」设为封面`, `Pinned “${pinned ? layerLabel(pinned, tr) : ""}” as stack cover`));
     onChanged();
   }
 
@@ -456,7 +698,7 @@ export function LightboxDarkroom({
     setBusy("vc");
     try {
       const stock = filmStockOf(stages);
-      const name = stock ? prettyStock(stock).replace(/^(Kodak|Fuji) /, "") : "Mora Film";
+      const name = stock ? shortStock(prettyStock(stock)) : "Mora Film";
       const created = await api<Asset>(`/stacks/${stack.stack_id}/virtual-copy`, {
         body: {
           source_asset_id: develop.exact ? develop.id : undefined,
@@ -468,10 +710,10 @@ export function LightboxDarkroom({
       const st = await api<StackDetail>(`/stacks/${stack.stack_id}`);
       setStack(st);
       setLayerId(created.id);
-      onToast(`Saved “${name}” as a Virtual Copy`);
+      onToast(tr(`已保存虚拟副本「${name}」`, `Saved “${name}” as a Virtual Copy`));
       onChanged();
     } catch (e) {
-      onToast(`Virtual copy failed: ${(e as Error).message}`);
+      onToast(tr(`保存虚拟副本失败：${(e as Error).message}`, `Virtual copy failed: ${(e as Error).message}`));
     } finally {
       setBusy(null);
     }
@@ -488,9 +730,9 @@ export function LightboxDarkroom({
       });
       URL.revokeObjectURL(r.url);
       downloadBlob(r.blob, `${currentName}_${filmStockOf(stages) ?? "mora"}.jpg`);
-      onToast("Exported full-res JPEG with embedded Mora recipe (XMP)");
+      onToast(tr("已导出全尺寸 JPG（内嵌 Mora 配方 XMP）", "Exported full-res JPEG with embedded Mora recipe (XMP)"));
     } catch (e) {
-      onToast(`Export failed: ${(e as Error).message}`);
+      onToast(tr(`导出失败：${(e as Error).message}`, `Export failed: ${(e as Error).message}`));
     } finally {
       setBusy(null);
     }
@@ -502,9 +744,9 @@ export function LightboxDarkroom({
       const r = await apiBlob("/darkroom/bake-lut", { stages: activeStages(stages), format: "cube", size: 33 });
       URL.revokeObjectURL(r.url);
       downloadBlob(r.blob, `${filmStockOf(stages) ?? "mora"}_33.cube`);
-      onToast("Baked 33³ .cube LUT");
+      onToast(tr("已导出 33³ .cube LUT", "Baked 33³ .cube LUT"));
     } catch (e) {
-      onToast(`LUT bake failed: ${(e as Error).message}`);
+      onToast(tr(`LUT 导出失败：${(e as Error).message}`, `LUT bake failed: ${(e as Error).message}`));
     } finally {
       setBusy(null);
     }
@@ -515,13 +757,12 @@ export function LightboxDarkroom({
     fd.append("file", file, file.name);
     try {
       const meta = await api<{ id: string; name: string }>("/luts", { method: "POST", body: fd });
-      onToast(`Uploaded LUT “${meta.name}”`);
+      onToast(tr(`已上传 LUT「${meta.name}」`, `Uploaded LUT “${meta.name}”`));
       onLutsChanged();
-      mutateStages((prev) =>
-        prev.map((s) => (s.plugin === "cube_lut" ? { ...s, enabled: true, params: { ...s.params, lut_id: meta.id } } : s))
-      );
+      setPanel("darkroom");
+      editStage("cube_lut", { enabled: true, params: { lut_id: meta.id } }, true);
     } catch (e) {
-      onToast(`LUT upload failed: ${(e as Error).message}`);
+      onToast(tr(`LUT 上传失败：${(e as Error).message}`, `LUT upload failed: ${(e as Error).message}`));
     }
   }
 
@@ -549,18 +790,22 @@ export function LightboxDarkroom({
         return {
           url: r.url,
           blob: r.blob,
-          title: kind === "test_strip" ? "Enlarger Test Strip · −1 … +1 EV" : "All-Stock Contact Sheet",
+          title: kind === "test_strip" ? tr("放大机试条 · −1 … +1 EV", "Enlarger Test Strip · −1 … +1 EV") : tr("全胶片印样", "All-Stock Contact Sheet"),
         };
       });
     } catch (e) {
-      onToast(`${kind === "test_strip" ? "Test strip" : "Contact sheet"} failed: ${(e as Error).message}`);
+      onToast(
+        kind === "test_strip"
+          ? tr(`试条失败：${(e as Error).message}`, `Test strip failed: ${(e as Error).message}`)
+          : tr(`印样失败：${(e as Error).message}`, `Contact sheet failed: ${(e as Error).message}`)
+      );
     } finally {
       setBusy(null);
     }
   }
 
   async function loupeAt(e: React.MouseEvent<HTMLDivElement>) {
-    if (!loupe || isVideo) return;
+    if (!loupe || !useGl) return;
     const r = e.currentTarget.getBoundingClientRect();
     const x = (e.clientX - r.left) / r.width;
     const y = (e.clientY - r.top) / r.height;
@@ -582,24 +827,46 @@ export function LightboxDarkroom({
       });
     } catch (err) {
       setPatch(null);
-      onToast(`Loupe: ${(err as Error).message}`);
+      onToast(tr(`放大镜：${(err as Error).message}`, `Loupe: ${(err as Error).message}`));
     }
   }
 
-  async function shareLink() {
+  async function createShareLink() {
     if (!asset) return;
-    const link = await api<{ token: string }>("/share-links", {
-      body: {
-        title: asset.rel_path.split("/").pop(),
-        asset_id: asset.id,
-        allow_download: true,
-        expires_in_days: 14,
-        created_by_user_id: activeUserId,
-      },
-    });
-    const url = `${window.location.origin}/share/${link.token}`;
-    navigator.clipboard?.writeText(url).catch(() => {});
-    onToast(`Share link copied · ${url}`);
+    try {
+      const link = await api<{ token: string }>("/share-links", {
+        body: {
+          title: fileName(asset),
+          asset_id: asset.id,
+          allow_download: true,
+          expires_in_days: 14,
+          created_by_user_id: activeUserId,
+        },
+      });
+      const url = `${window.location.origin}/share/${link.token}`;
+      setShareUrl(url);
+      navigator.clipboard?.writeText(url).catch(() => {});
+      onToast(tr("分享链接已复制", "Share link copied"));
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  }
+
+  function copyRecipe() {
+    const stock = filmStockOf(stages);
+    recipeClipboard.set(stages, stock ? prettyStock(stock) : tr("Mora 配方", "Mora recipe"));
+    setMenu(null);
+    onToast(tr("已复制配方 · 在网格中选中照片按 ⌘V 粘贴", "Copied recipe — select photos in the grid and press ⌘V"));
+  }
+
+  function pasteRecipe() {
+    const c = recipeClipboard.get();
+    setMenu(null);
+    if (!c) return;
+    setPanel("darkroom");
+    setEngaged(true);
+    setAll(mergeStages(catalog, c.stages), true);
+    onToast(tr(`已粘贴配方 · ${c.label}`, `Pasted recipe · ${c.label}`));
   }
 
   async function onDropFile(e: React.DragEvent) {
@@ -609,11 +876,12 @@ export function LightboxDarkroom({
     if (/\.cube$/i.test(f.name)) return uploadCube(f);
     try {
       const st = await extractRecipe(f);
+      setPanel("darkroom");
+      setEngaged(true);
       setAll(mergeStages(catalog, st), true);
-      setSidebar("darkroom");
-      onToast(`Stole the film recipe from ${f.name}`);
+      onToast(tr(`已从 ${f.name} 取得胶片配方`, `Stole the film recipe from ${f.name}`));
     } catch (err) {
-      onToast(`No Mora recipe in ${f.name}: ${(err as Error).message}`);
+      onToast(tr(`${f.name} 里没有 Mora 配方：${(err as Error).message}`, `No Mora recipe in ${f.name}: ${(err as Error).message}`));
     }
   }
 
@@ -626,6 +894,11 @@ export function LightboxDarkroom({
     const next = layers[(i + dir + layers.length) % layers.length];
     setLayerId(next.id);
   };
+  const togglePanel = (p: "darkroom" | "info") => {
+    if (p === "darkroom" && isVideo) return;
+    setPanel((cur) => (cur === p ? null : p));
+    setMenu(null);
+  };
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -635,6 +908,8 @@ export function LightboxDarkroom({
       if (k === "Escape") {
         if (sheet) setSheet(null);
         else if (patch) setPatch(null);
+        else if (menu) setMenu(null);
+        else if (panel) setPanel(null);
         else onClose();
       } else if (k === "ArrowLeft") goPrev();
       else if (k === "ArrowRight") goNext();
@@ -645,28 +920,29 @@ export function LightboxDarkroom({
         e.preventDefault();
         flipLayer(1);
       } else if (mod && k.toLowerCase() === "c") {
-        if (window.getSelection()?.toString()) return;
+        if (!darkroomOn || window.getSelection()?.toString()) return;
         e.preventDefault();
-        const stock = filmStockOf(stages);
-        recipeClipboard.set(stages, stock ? prettyStock(stock) : "Mora recipe");
-        onToast(`Copied recipe · ${stock ? prettyStock(stock) : "pipeline"} — select photos and press ⌘V`);
+        copyRecipe();
       } else if (mod && k.toLowerCase() === "v") {
-        const clip = recipeClipboard.get();
-        if (!clip) return;
+        if (!recipeClipboard.get() || isVideo || readOnly) return;
         e.preventDefault();
-        setAll(mergeStages(catalog, clip.stages), true);
-        onToast(`Pasted recipe · ${clip.label}`);
+        pasteRecipe();
       } else if (mod) {
         return;
       } else if (k === "Delete" || k === "Backspace") {
         if (asset && !readOnly) onDelete(layer && e.shiftKey ? layer : asset, e.shiftKey ? "layer" : "stack");
       } else if (k === " ") {
+        if (!darkroomOn) return;
         e.preventDefault();
         setPeekOriginal(true);
-      } else if (k.toLowerCase() === "d") setSidebar("darkroom");
-      else if (k.toLowerCase() === "i") setSidebar("info");
-      else if (k.toLowerCase() === "l") setLoupe((v) => !v);
-      else if (k.toLowerCase() === "f" && layer && !readOnly) patchMeta({ is_favorite: !layer.is_favorite });
+      } else if (k.toLowerCase() === "d") togglePanel("darkroom");
+      else if (k.toLowerCase() === "i") togglePanel("info");
+      else if (k.toLowerCase() === "l") {
+        if (darkroomOn && hasEdits) {
+          setLoupe((v) => !v);
+          setPatch(null);
+        }
+      } else if (k.toLowerCase() === "f" && layer && !readOnly) patchMeta({ is_favorite: !layer.is_favorite });
     }
     function onKeyUp(e: KeyboardEvent) {
       if (e.key === " ") setPeekOriginal(false);
@@ -681,111 +957,211 @@ export function LightboxDarkroom({
 
   if (!asset || !layer) {
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0D14] text-xs text-white/50">
-        Opening…
-      </div>
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0C10] text-xs text-white/50">{tr("正在打开…", "Opening…")}</div>
     );
   }
 
-  const showFilm = darkroomOn && !peekOriginal;
-  const exif = [formatCamera(layer), layer.exif?.lens, layer.exif?.focal_length, layer.exif?.aperture, layer.exif?.shutter, layer.exif?.iso ? `ISO ${layer.exif.iso}` : null]
+  const showFilm = useGl && !peekOriginal;
+  const takenAt = layer.taken_at ?? layer.exif?.date_original ?? null;
+  const subtitle = [
+    formatCamera(layer),
+    takenAt ? new Date(takenAt).toLocaleDateString(locale, { year: "numeric", month: "short", day: "numeric" }) : null,
+  ]
     .filter(Boolean)
     .join(" · ");
-  const specs = catalog.stages;
-  const selected = stages[selStage];
-  const selectedSpec = specs.find((s) => s.id === selected?.plugin);
-  const stockOptions = catalog.stocks;
-  const effectiveView: CompareView = !darkroomOn ? "single" : view === "split3" && !canThreeWay ? "split2" : view;
+  const effectiveView: CompareView = !useGl || !hasEdits ? "single" : view === "split3" && !canThreeWay ? "split2" : view;
+
+  /* ---------------- drawer data */
+  const specOf = (plugin: string) => catalog.stages.find((s) => s.id === plugin) ?? BUILTIN_STAGES.find((s) => s.id === plugin);
+  const ctl = (plugin: string, key: string) => specOf(plugin)?.controls.find((c) => c.key === key);
+  const num = (s: Stage | undefined, c: UiControl | undefined) => Number(s?.params[c?.key ?? ""] ?? c?.default ?? 0);
+
+  const stocks = catalog.stocks;
+  const curated = (() => {
+    const picked = CURATED.map((c) => stocks.find((s) => s.value === c.id)).filter((s): s is (typeof stocks)[number] => !!s);
+    return picked.length >= 3 ? picked : stocks.slice(0, 6);
+  })();
+  const filteredStocks = stockFilter === "all" ? stocks : stocks.filter((s) => stockKind(s) === stockFilter);
+  const activeStockId = filmStage ? String(filmStage.params.film_stock ?? "") : null;
+  const stockLabel = (sid: string) => stocks.find((s) => s.value === sid)?.label ?? prettyStock(sid);
+
+  const expCtl = filmStage ? ctl("spektrafilm", "exposure_ev") : ctl("raw_develop", "exposure_ev");
+  const expStage = filmStage ? filmStage : rawStage;
+  const contrastCtl = ctl("raw_develop", "contrast");
+  const warmCtl = ctl("spektrafilm", "wb_temp_shift");
+  const grainCtl = ctl("spektrafilm", "grain");
+  const halCtl = ctl("spektrafilm", "halation");
+
+  const paperCtl = ctl("spektrafilm", "print_paper");
+  const frameStyleCtl = ctl("film_frame", "style");
+  const frameStyles = FRAME_STYLES.filter((f) => !f.value || !frameStyleCtl?.options?.length || frameStyleCtl.options.some((o) => o.value === f.value));
+  const frameStyle = frameStage?.enabled ? String(frameStage.params.style ?? "35mm_sprocket") : "";
+  const lutId = lutStage?.enabled ? String(lutStage.params.lut_id ?? "") : "";
+  const lutName = catalog.luts.find((l) => l.id === lutId)?.name;
+
+  const CORE_RAW = ["exposure_ev", "contrast"];
+  const CORE_FILM = ["film_stock", "print_paper", "exposure_ev", "wb_temp_shift", "grain", "halation"];
+  const proRaw = (specOf("raw_develop")?.controls ?? []).filter((c) => !CORE_RAW.includes(c.key));
+  const proFilm = (specOf("spektrafilm")?.controls ?? []).filter((c) => !CORE_FILM.includes(c.key));
+  const customSpecs = catalog.stages.filter((s) => !BUILTIN_IDS.includes(s.id));
+  const changedCount = (() => {
+    let n = 0;
+    const count = (s: Stage | undefined, list: UiControl[]) => {
+      if (!s?.enabled) return;
+      for (const c of list) if (s.params[c.key] !== undefined && s.params[c.key] !== c.default) n++;
+    };
+    count(rawStage, proRaw);
+    count(filmStage, proFilm);
+    n += customSpecs.filter((cs) => stages.find((s) => s.plugin === cs.id)?.enabled).length;
+    return n;
+  })();
+
+  const paperTag = paper !== "auto" ? optLabel(paperCtl?.options?.find((o) => o.value === paper) ?? { value: paper, label: paper }, tr) : null;
+  const frameTag = frameStyle ? FRAME_STYLES.find((f) => f.value === frameStyle) : null;
+  const paperFrameTag = [paperTag, frameTag ? tr(frameTag.zh, frameTag.en) : null].filter(Boolean).join(" · ") || tr("默认", "Default");
+
+  const topBtn = "inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] text-white/70 transition hover:bg-white/10 hover:text-white";
+  const menuCls = "absolute right-0 top-full z-50 mt-1.5 min-w-[220px] rounded-xl border border-white/10 bg-[#1A1C24] p-1 text-[12px] text-white shadow-2xl";
+  const menuItem = "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-white/85 hover:bg-white/10 disabled:opacity-35";
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#0B0D14] text-white lg:flex-row">
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        {/* Top bar */}
-        <div className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
-          <div className="flex min-w-0 items-center gap-3">
-            <button onClick={onClose} className="rounded-lg p-1.5 text-white/70 hover:bg-white/10 hover:text-white" title="Close (Esc)">
-              <X className="h-4 w-4" />
-            </button>
-            <div className="min-w-0">
-              <div className="truncate font-medium">{layer.rel_path.split("/").pop()}</div>
-              <div className="truncate text-[11px] text-white/45">{exif || layer.trip_folder}</div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-1">
-            {darkroomOn && (
-              <div className="mr-2 flex rounded-lg bg-white/8 p-0.5">
-                {(
-                  [
-                    ["single", Square, "Single"],
-                    ["split2", Columns2, "Split"],
-                    ["split3", Columns3, "3-Way"],
-                  ] as const
-                ).map(([v, Icon, label]) => (
-                  <button
-                    key={v}
-                    disabled={v === "split3" && !canThreeWay}
-                    onClick={() => setView(v)}
-                    title={v === "split3" && !canThreeWay ? "3-Way needs RAW + Lightroom edit layers" : label}
-                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition disabled:opacity-30 ${
-                      effectiveView === v ? "bg-white/15 text-white" : "text-white/55 hover:text-white"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span className="hidden xl:inline">{label}</span>
-                  </button>
-                ))}
-                <button
-                  onClick={() => {
-                    setLoupe((v) => !v);
-                    setPatch(null);
-                  }}
-                  title="100% grain & halation loupe (L)"
-                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] transition ${
-                    loupe ? "bg-[#FFA563] text-[#171826]" : "text-white/55 hover:text-white"
-                  }`}
-                >
-                  <ScanSearch className="h-3.5 w-3.5" />
-                  <span className="hidden xl:inline">100% Loupe</span>
-                </button>
-              </div>
-            )}
-            <IconBtn mutate title="Favorite (F)" active={layer.is_favorite} onClick={() => patchMeta({ is_favorite: !layer.is_favorite })}>
-              <Heart className="h-4 w-4" fill={layer.is_favorite ? "currentColor" : "none"} />
-            </IconBtn>
-            <IconBtn mutate title="Share link" onClick={shareLink}>
-              <Share2 className="h-4 w-4" />
-            </IconBtn>
-            <a href={media.original(layer.id)} download className="rounded-lg p-2 text-white/65 transition hover:bg-white/10 hover:text-white" title="Download original">
-              <Download className="h-4 w-4" />
-            </a>
-            <IconBtn
-              mutate
-              title={layer.is_archived ? "Unarchive" : "Archive"}
-              onClick={() => patchMeta({ is_archived: !layer.is_archived }, layer.is_archived ? "Unarchived" : "Archived")}
-            >
-              <Archive className="h-4 w-4" />
-            </IconBtn>
-            <IconBtn mutate title="Move stack to Shared Trash (⌫) · ⇧⌫ this layer only" onClick={() => onDelete(asset, "stack")}>
-              <Trash2 className="h-4 w-4" />
-            </IconBtn>
+    <div className="fixed inset-0 z-50 flex flex-col bg-[#0B0C10] text-white">
+      {/* ---------------- Top bar */}
+      <header className="relative z-40 flex shrink-0 items-center justify-between gap-3 border-b border-white/8 bg-[#0B0C10]/90 px-3 py-2 backdrop-blur">
+        <div className="flex min-w-0 items-center gap-2">
+          <button onClick={onClose} className="rounded-lg p-1.5 text-white/70 hover:bg-white/10 hover:text-white" title={tr("返回 (Esc)", "Back (Esc)")}>
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          <div className="min-w-0">
+            <div className="truncate text-[13px] font-medium">{fileName(layer)}</div>
+            {subtitle && <div className="truncate text-[11px] text-white/45">{subtitle}</div>}
           </div>
         </div>
 
-        {/* Stage */}
+        <div className="flex shrink-0 items-center gap-0.5">
+          {/* Download */}
+          <div className="relative">
+            <button
+              onClick={() => (layers.length > 1 ? setMenu((m) => (m === "download" ? null : "download")) : downloadLayer(layer))}
+              className={topBtn}
+              title={tr("下载原文件", "Download original")}
+            >
+              <Download className="h-4 w-4" />
+              <span className="hidden lg:inline">{tr("下载", "Download")}</span>
+              {layers.length > 1 && <ChevronDown className="h-3 w-3 text-white/40" />}
+            </button>
+            {menu === "download" && (
+              <div className={menuCls}>
+                <div className="px-2.5 pb-1 pt-1.5 text-[10.5px] text-white/40">{tr("下载这一组中的文件", "Download from this stack")}</div>
+                {layers.map((l) => (
+                  <button key={l.id} onClick={() => downloadLayer(l)} className={menuItem}>
+                    <Download className="h-3.5 w-3.5 text-white/40" />
+                    <span className="flex-1 truncate">{layerLabel(l, tr)}</span>
+                    {l.id === layer.id && <span className="text-[10px] text-[#FFC696]">{tr("当前", "Current")}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Hide from timeline */}
+          <button onClick={toggleHidden} className={`mora-mutate ${topBtn}`} title={hidden ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}>
+            {hidden ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+            <span className="hidden lg:inline">{hidden ? tr("恢复显示", "Unhide") : tr("隐藏", "Hide")}</span>
+          </button>
+
+          <button
+            onClick={() => patchMeta({ is_favorite: !layer.is_favorite })}
+            className={`mora-mutate rounded-lg p-2 transition hover:bg-white/10 ${layer.is_favorite ? "text-[#FF6B63]" : "text-white/70 hover:text-white"}`}
+            title={layer.is_favorite ? tr("取消收藏 (F)", "Unfavorite (F)") : tr("收藏 (F)", "Favorite (F)")}
+          >
+            <Heart className="h-4 w-4" fill={layer.is_favorite ? "currentColor" : "none"} />
+          </button>
+
+          {/* Share */}
+          <div className="mora-mutate relative">
+            <button onClick={() => setMenu((m) => (m === "share" ? null : "share"))} className="rounded-lg p-2 text-white/70 transition hover:bg-white/10 hover:text-white" title={tr("分享", "Share")}>
+              <Share2 className="h-4 w-4" />
+            </button>
+            {menu === "share" && (
+              <div className={`${menuCls} w-72 space-y-2 p-3`}>
+                <div className="text-[12px] font-medium">{tr("分享这张照片", "Share this photo")}</div>
+                <p className="text-[11px] leading-relaxed text-white/50">{tr("生成一个 14 天有效、可下载原图的公开链接。", "Creates a public link, valid for 14 days, with original download.")}</p>
+                {shareUrl ? (
+                  <div className="flex gap-1.5">
+                    <input readOnly value={shareUrl} onFocus={(e) => e.currentTarget.select()} className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1.5 text-[11px] text-white/80 outline-none" />
+                    <button
+                      onClick={() => navigator.clipboard?.writeText(shareUrl).then(() => onToast(tr("已复制", "Copied")))}
+                      className="rounded-lg bg-white/10 px-2.5 text-[11px] hover:bg-white/20"
+                    >
+                      {tr("复制", "Copy")}
+                    </button>
+                  </div>
+                ) : (
+                  <button onClick={createShareLink} className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-white/10 py-1.5 text-[12px] font-medium hover:bg-white/20">
+                    <Link2 className="h-3.5 w-3.5" /> {tr("生成并复制链接", "Create & copy link")}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <button
+            onClick={() => onDelete(asset, "stack")}
+            className="mora-mutate rounded-lg p-2 text-white/70 transition hover:bg-white/10 hover:text-[#FF8A80]"
+            title={tr("移入回收站 (⌫) · ⇧⌫ 仅当前图层", "Move to Trash (⌫) · ⇧⌫ this layer only")}
+          >
+            <Trash2 className="h-4 w-4" />
+          </button>
+
+          <span className="mx-1.5 h-5 w-px bg-white/12" />
+
+          <button
+            onClick={() => togglePanel("info")}
+            className={
+              panel === "info"
+                ? "inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2 py-1.5 text-[12px] text-white transition"
+                : topBtn
+            }
+            title={tr("信息 (I)", "Info (I)")}
+          >
+            <Info className="h-4 w-4" />
+            <span className="hidden lg:inline">{tr("信息", "Info")}</span>
+          </button>
+          {!isVideo && (
+            <button
+              onClick={() => togglePanel("darkroom")}
+              className={`ml-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition ${
+                panel === "darkroom"
+                  ? "border-[#FFA563] bg-[#FFA563] text-[#161722]"
+                  : "border-[#FFA563]/40 bg-[#FFA563]/15 text-[#FFC696] hover:bg-[#FFA563]/25"
+              }`}
+              title={tr("胶片暗房 (D)", "Film Darkroom (D)")}
+            >
+              <SlidersHorizontal className="h-4 w-4" />
+              <span className="hidden sm:inline">{tr("暗房", "Darkroom")}</span>
+            </button>
+          )}
+        </div>
+      </header>
+
+      {menu && <div className="fixed inset-0 z-30" onClick={() => setMenu(null)} />}
+
+      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+        {/* ---------------- Stage */}
         <div
           ref={stageRef}
-          className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden"
+          className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden"
           onDragOver={(e) => e.preventDefault()}
           onDrop={onDropFile}
         >
           {index > 0 && (
-            <button onClick={goPrev} className="absolute left-3 z-30 rounded-full bg-black/40 p-2.5 text-white/80 backdrop-blur hover:bg-black/70" title="Previous (←)">
+            <button onClick={goPrev} className="absolute left-3 z-30 rounded-full bg-black/40 p-2.5 text-white/80 backdrop-blur hover:bg-black/70" title={tr("上一张 (←)", "Previous (←)")}>
               <ChevronLeft className="h-5 w-5" />
             </button>
           )}
           {index < ids.length - 1 && (
-            <button onClick={goNext} className="absolute right-3 z-30 rounded-full bg-black/40 p-2.5 text-white/80 backdrop-blur hover:bg-black/70" title="Next (→)">
+            <button onClick={goNext} className="absolute right-3 z-30 rounded-full bg-black/40 p-2.5 text-white/80 backdrop-blur hover:bg-black/70" title={tr("下一张 (→)", "Next (→)")}>
               <ChevronRight className="h-5 w-5" />
             </button>
           )}
@@ -814,25 +1190,21 @@ export function LightboxDarkroom({
               />
               {!videoReady && videoMode !== "error" && (
                 <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs text-white/90 backdrop-blur">
-                  {videoMode === "transcode" ? "正在转码适配浏览器 (H.264)…" : "正在缓冲视频…"}
+                  {videoMode === "transcode" ? tr("正在转码适配浏览器 (H.264)…", "Transcoding for this browser (H.264)…") : tr("正在缓冲视频…", "Buffering video…")}
                 </div>
               )}
               {videoMode === "error" && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-md bg-black/80 p-6 text-center text-sm text-white/85">
-                  <p>当前浏览器无法直接解码该视频格式</p>
-                  <a
-                    href={media.original(layer.id)}
-                    download
-                    className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/25"
-                  >
-                    下载原始视频
-                  </a>
+                  <p>{tr("当前浏览器无法直接解码该视频格式", "This browser can't decode this video format")}</p>
+                  <button onClick={() => downloadLayer(layer)} className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/25">
+                    {tr("下载原始视频", "Download original video")}
+                  </button>
                 </div>
               )}
             </div>
           ) : (
             <div
-              className={`relative overflow-hidden rounded-[3px] shadow-[0_20px_80px_rgba(0,0,0,0.6)] ${loupe && darkroomOn ? "cursor-crosshair" : ""}`}
+              className={`relative overflow-hidden rounded-[3px] shadow-[0_20px_80px_rgba(0,0,0,0.6)] ${loupe && useGl ? "cursor-crosshair" : ""}`}
               style={{ width: box.w, height: box.h }}
               onClick={loupeAt}
             >
@@ -852,21 +1224,17 @@ export function LightboxDarkroom({
               )}
               {slowLoad && sourceUrl && (
                 <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur">
-                  正在加载高清预览…
+                  {tr("正在加载高清预览…", "Loading hi-res preview…")}
                 </div>
               )}
               {!sourceUrl && (
                 <div className="absolute inset-x-0 bottom-3 z-10 flex justify-center">
-                  <a
-                    href={media.original(layer.id)}
-                    download
-                    className="rounded-full bg-black/70 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur hover:bg-black/85"
-                  >
-                    无法加载高清预览 · 下载原图
-                  </a>
+                  <button onClick={() => downloadLayer(layer)} className="rounded-full bg-black/70 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur hover:bg-black/85">
+                    {tr("无法加载高清预览 · 下载原图", "Preview unavailable · download original")}
+                  </button>
                 </div>
               )}
-              {darkroomOn ? (
+              {useGl ? (
                 <>
                   {sourceUrl && (
                     <WebGLLutCanvas
@@ -896,13 +1264,13 @@ export function LightboxDarkroom({
                       key={developed}
                       className="mora-developed-label pointer-events-none absolute right-3 top-3 z-10 rounded-full bg-black/50 px-2.5 py-0.5 text-[10px] tracking-wide text-white/85 backdrop-blur"
                     >
-                      已显影 · 81-wavelength
+                      {tr("已显影 · 81 波长", "Developed · 81-wavelength")}
                     </div>
                   )}
                   {effectiveView === "split3" && editLayer && (
                     <img
                       src={media.thumb(editLayer.id, 1440)}
-                      alt="Lightroom edit"
+                      alt=""
                       draggable={false}
                       className="absolute inset-0 h-full w-full object-cover"
                       style={{ clipPath: `inset(0 ${100 - p2}% 0 0)` }}
@@ -911,7 +1279,7 @@ export function LightboxDarkroom({
                   {effectiveView !== "single" && sourceUrl && (
                     <img
                       src={sourceUrl}
-                      alt="Original"
+                      alt=""
                       draggable={false}
                       className="absolute inset-0 h-full w-full object-cover"
                       style={{ clipPath: `inset(0 ${100 - p1}% 0 0)` }}
@@ -921,13 +1289,9 @@ export function LightboxDarkroom({
                     <>
                       <Divider value={p1} onChange={(v) => setP1(effectiveView === "split3" ? Math.min(v, p2 - 4) : v)} />
                       {effectiveView === "split3" && <Divider value={p2} onChange={(v) => setP2(Math.max(v, p1 + 4))} />}
-                      <CompareLabel left="0%" text={rawLayer && develop.sourceId === rawLayer.id ? "RAW Negative" : "Original"} />
-                      {effectiveView === "split3" && <CompareLabel left={`${p1}%`} text="Lightroom Edit" />}
-                      <CompareLabel
-                        left={`${effectiveView === "split3" ? p2 : p1}%`}
-                        text={`Mora · ${prettyStock(liveStock ?? "film")}`}
-                        accent
-                      />
+                      <CompareLabel left="0%" text={rawLayer && develop.sourceId === rawLayer.id ? tr("RAW 底片", "RAW Negative") : tr("原图", "Original")} />
+                      {effectiveView === "split3" && <CompareLabel left={`${p1}%`} text={tr("Lightroom 修图", "Lightroom Edit")} />}
+                      <CompareLabel left={`${effectiveView === "split3" ? p2 : p1}%`} text={`Mora · ${liveStock ? shortStock(stockLabel(liveStock)) : tr("调整", "Edit")}`} accent />
                     </>
                   )}
                 </>
@@ -946,25 +1310,35 @@ export function LightboxDarkroom({
                       onError={onSourceError}
                     />
                   )}
-                  <FaceBoxes assetId={layer.id} readOnly={readOnly} onChanged={() => setDetectionsKey((k) => k + 1)} onToast={onToast} />
+                  {panel === "info" && (
+                    <FaceBoxes assetId={layer.id} readOnly={readOnly} onChanged={() => setDetectionsKey((k) => k + 1)} onToast={onToast} />
+                  )}
                 </>
               )}
             </div>
           )}
 
           {/* status pill */}
-          {darkroomOn && !isVideo && (
+          {darkroomOn && (
             <div className="pointer-events-none absolute bottom-16 left-4 flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-[10.5px] text-white/75 backdrop-blur">
-              <span className={`h-1.5 w-1.5 rounded-full ${rendering ? "animate-pulse bg-[#FFA563]" : gpuFresh ? "bg-emerald-400" : "bg-sky-400"}`} />
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  !hasEdits && !hoverStock ? "bg-white/40" : rendering ? "animate-pulse bg-[#FFA563]" : gpuFresh ? "bg-emerald-400" : "bg-sky-400"
+                }`}
+              />
               {peekOriginal
-                ? "Original"
-                : rendering
-                  ? "GPU developing halation · grain · diffusion…"
-                  : gpuFresh
-                    ? `${render!.device} · ${render!.ms} ms${render!.cache ? ` · ${render!.cache}` : ""}`
-                    : hoverStock
-                      ? `WebGL preview · ${prettyStock(hoverStock)}`
-                      : "WebGL live LUT · release to develop"}
+                ? tr("原图", "Original")
+                : !hasEdits && !hoverStock
+                  ? tr("原图 · 未应用滤镜", "Original · no filter")
+                  : rendering
+                    ? tr("GPU 正在显影：光晕 · 颗粒 · 扩散…", "GPU developing halation · grain · diffusion…")
+                    : gpuFresh
+                      ? `${render!.device} · ${render!.ms} ms${render!.cache ? ` · ${render!.cache}` : ""}`
+                      : hoverStock
+                        ? tr(`WebGL 预览 · ${shortStock(stockLabel(hoverStock))}`, `WebGL preview · ${shortStock(stockLabel(hoverStock))}`)
+                        : onlineGpu
+                          ? tr("WebGL 实时预览 · 松手后显影", "WebGL live preview · release to develop")
+                          : tr("WebGL 实时预览 · 无在线 GPU", "WebGL live preview · no GPU online")}
             </div>
           )}
 
@@ -981,12 +1355,12 @@ export function LightboxDarkroom({
                   }`}
                 >
                   {l.id === stack?.cover_asset_id && <Pin className="h-2.5 w-2.5" />}
-                  {layerLabel(l)}
+                  {layerLabel(l, tr)}
                 </button>
               ))}
               {layer.id !== stack?.cover_asset_id && (
-                <button onClick={pinCover} className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-[#4E60EC] px-2.5 py-1 font-medium">
-                  <Pin className="h-3 w-3" /> Pin as Cover
+                <button onClick={pinCover} className="mora-mutate ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-[#4E60EC] px-2.5 py-1 font-medium">
+                  <Pin className="h-3 w-3" /> {tr("设为封面", "Pin as Cover")}
                 </button>
               )}
               <span className="mx-2 shrink-0 text-[10px] text-white/35">↑ ↓</span>
@@ -1004,9 +1378,9 @@ export function LightboxDarkroom({
                 height: 384,
               }}
             >
-              {patch.url && <img src={patch.url} alt="100% crop" className="h-full w-full [image-rendering:pixelated]" />}
+              {patch.url && <img src={patch.url} alt="" className="h-full w-full [image-rendering:pixelated]" />}
               <div className="absolute left-2 top-2 rounded-full bg-black/60 px-2 py-0.5 text-[10px]">
-                {patch.loading ? "Developing 1:1…" : "100% · physical grain & halation"}
+                {patch.loading ? tr("正在显影 1:1…", "Developing 1:1…") : tr("100% · 真实颗粒与光晕", "100% · physical grain & halation")}
               </div>
               <button onClick={() => setPatch(null)} className="absolute right-2 top-2 rounded-full bg-black/60 p-1">
                 <X className="h-3 w-3" />
@@ -1014,215 +1388,447 @@ export function LightboxDarkroom({
             </div>
           )}
         </div>
-      </div>
 
-      {/* Inspector */}
-      <aside className="flex max-h-[45vh] w-full flex-col border-t border-white/8 bg-[#12141E] lg:max-h-none lg:w-[360px] lg:border-l lg:border-t-0">
-        <div className="flex gap-1 border-b border-white/8 p-2">
-          <TabBtn active={sidebar === "darkroom"} disabled={isVideo} onClick={() => setSidebar("darkroom")}>
-            <SlidersHorizontal className="h-3.5 w-3.5 text-[#FFA563]" /> Darkroom
-          </TabBtn>
-          <TabBtn active={sidebar === "info" || isVideo} onClick={() => setSidebar("info")}>
-            <Info className="h-3.5 w-3.5 text-[#8266FA]" /> Info
-          </TabBtn>
-        </div>
+        {/* ---------------- Info drawer */}
+        {panel === "info" && (
+          <aside className="flex max-h-[50vh] w-full flex-col border-t border-white/8 bg-[#14161D] lg:max-h-none lg:w-[340px] lg:border-l lg:border-t-0">
+            <div className="flex items-center justify-between border-b border-white/8 px-4 py-2.5">
+              <span className="text-[13px] font-semibold">{tr("信息", "Info")}</span>
+              <button onClick={() => setPanel(null)} className="rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white" title={tr("关闭 (Esc)", "Close (Esc)")}>
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <AssetInfoPanel
+              asset={layer}
+              detectionsKey={detectionsKey}
+              albums={albums}
+              onPatch={patchMeta}
+              onJumpToEntity={(eid) => {
+                onClose();
+                onJumpToEntity(eid);
+              }}
+              onToast={onToast}
+            />
+          </aside>
+        )}
 
-        {darkroomOn ? (
-          <>
-            {/* Pipeline stage chips */}
-            <div className="border-b border-white/8 px-3 py-2.5">
-              <div className="flex flex-wrap items-center gap-1">
-                {stages.map((s, i) => {
-                  const spec = specs.find((x) => x.id === s.plugin);
-                  return (
-                    <div key={s.plugin} className="flex items-center">
-                      {i > 0 && <span className="px-0.5 text-[10px] text-white/25">→</span>}
-                      <div
-                        className={`group flex items-center rounded-lg border text-[10.5px] transition ${
-                          i === selStage ? "border-[#FFA563]/70 bg-[#FFA563]/12" : "border-white/10 bg-white/[0.04] hover:border-white/25"
-                        } ${s.enabled ? "" : "opacity-45"}`}
-                      >
-                        <button onClick={() => setSelStage(i)} className="py-1 pl-2 pr-1 font-medium">
-                          {STAGE_LABEL[s.plugin] ?? spec?.name ?? s.plugin}
-                        </button>
+        {/* ---------------- Darkroom drawer */}
+        {darkroomOn && (
+          <aside className="flex max-h-[55vh] w-full flex-col border-t border-white/8 bg-[#14161D] lg:max-h-none lg:w-[360px] lg:border-l lg:border-t-0">
+            {/* 1 · header */}
+            <div className="flex items-center gap-1.5 border-b border-white/8 px-3 py-2.5">
+              <Film className="ml-1 h-4 w-4 text-[#FFA563]" />
+              <span className="mr-auto text-[13px] font-semibold">{tr("胶片暗房", "Film Darkroom")}</span>
+              {hasEdits && (
+                <div className="flex rounded-lg bg-white/[0.06] p-0.5">
+                  {(
+                    [
+                      ["single", Square, tr("单图", "Single")],
+                      ["split2", Columns2, tr("分屏", "Split")],
+                      ["split3", Columns3, tr("三屏", "3-Way")],
+                    ] as const
+                  ).map(([v, Icon, label]) => (
+                    <button
+                      key={v}
+                      disabled={v === "split3" && !canThreeWay}
+                      onClick={() => setView(v)}
+                      title={v === "split3" && !canThreeWay ? tr("三屏需要 RAW 和 Lightroom 修图两个图层", "3-Way needs RAW + Lightroom edit layers") : label}
+                      className={`rounded-md p-1.5 transition disabled:opacity-25 ${effectiveView === v ? "bg-white/15 text-white" : "text-white/50 hover:text-white"}`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button
+                disabled={!hasEdits}
+                onClick={() => {
+                  setLoupe((v) => !v);
+                  setPatch(null);
+                }}
+                title={tr("1:1 放大镜：点击照片查看真实颗粒 (L)", "1:1 loupe: click the photo for physical grain (L)")}
+                className={`rounded-lg px-1.5 py-1 text-[11px] font-semibold transition disabled:opacity-30 ${
+                  loupe ? "bg-[#FFA563] text-[#161722]" : "text-white/60 hover:bg-white/10 hover:text-white"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1">
+                  <ScanSearch className="h-3.5 w-3.5" />
+                  1:1
+                </span>
+              </button>
+              <button
+                disabled={!hasEdits}
+                onClick={resetAll}
+                title={tr("恢复原图并重置所有调整", "Back to the original, reset every slider")}
+                className="inline-flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] text-white/60 transition hover:bg-white/10 hover:text-white disabled:opacity-30"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {tr("重置", "Reset")}
+              </button>
+              <button onClick={() => setPanel(null)} className="rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white" title={tr("关闭 (Esc)", "Close (Esc)")}>
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mora-scroll min-h-0 flex-1 overflow-y-auto">
+              {/* 2 · film stock */}
+              <section className="px-4 pb-4 pt-3.5">
+                <SectionTitle right={<span className="text-[10.5px] text-white/30">{tr("悬停即预览", "Hover to preview")}</span>}>
+                  {tr("胶片风格", "Film Stock")}
+                </SectionTitle>
+                <div className="grid grid-cols-2 gap-1.5" onMouseLeave={() => setHoverStock(null)}>
+                  <button
+                    onClick={() => chooseStock(null)}
+                    onMouseEnter={() => setHoverStock(null)}
+                    className={`rounded-xl border p-2 text-left transition ${
+                      !filmStage ? "border-[#FFA563]/70 bg-[#FFA563]/12" : "border-white/8 bg-white/[0.03] hover:border-white/20"
+                    }`}
+                  >
+                    <div className="mb-1.5 h-1.5 rounded-full bg-gradient-to-r from-white/10 via-white/30 to-white/10" />
+                    <div className="flex items-center gap-1 text-[12px] font-medium">
+                      {tr("原图", "Original")}
+                      {!filmStage && <Check className="h-3 w-3 text-[#FFA563]" />}
+                    </div>
+                    <div className="truncate text-[10.5px] text-white/45">{tr("无滤镜", "No filter")}</div>
+                  </button>
+                  {curated.map((s) => (
+                    <StockCard
+                      key={s.value}
+                      name={shortStock(s.label)}
+                      vibe={(() => {
+                        const c = CURATED.find((x) => x.id === s.value);
+                        return c ? tr(c.zh, c.en) : s.label;
+                      })()}
+                      tone={toneFor(s.value)}
+                      active={activeStockId === s.value}
+                      onHover={() => {
+                        preloadLut(lutUrlFor(s.value)).catch(() => {});
+                        setHoverStock(s.value);
+                        setEngaged(true);
+                      }}
+                      onClick={() => chooseStock(s.value)}
+                    />
+                  ))}
+                </div>
+
+                <button
+                  onClick={() => setAllStocks((v) => !v)}
+                  className="mt-2 inline-flex w-full items-center justify-center gap-1 rounded-lg py-1.5 text-[11.5px] text-white/55 transition hover:bg-white/[0.05] hover:text-white"
+                >
+                  <ChevronDown className={`h-3.5 w-3.5 transition ${allStocks ? "rotate-180" : ""}`} />
+                  {allStocks ? tr("收起", "Show less") : tr(`展开全部 ${stocks.length} 款胶片`, `All ${stocks.length} stocks`)}
+                </button>
+
+                {allStocks && (
+                  <div className="mt-1.5 space-y-2">
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          ["all", tr("全部", "All")],
+                          ["negative", tr("彩色负片", "Negative")],
+                          ["slide", tr("反转片", "Slide")],
+                          ["cine", tr("电影卷", "Cine")],
+                        ] as const
+                      ).map(([k, label]) => (
                         <button
-                          onClick={() => mutateStages((prev) => prev.map((x, k) => (k === i ? { ...x, enabled: !x.enabled } : x)))}
-                          className="px-1 text-white/50 hover:text-white"
-                          title={s.enabled ? "Disable stage" : "Enable stage"}
+                          key={k}
+                          onClick={() => setStockFilter(k)}
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] transition ${
+                            stockFilter === k ? "bg-white text-[#161722]" : "bg-white/[0.06] text-white/60 hover:text-white"
+                          }`}
                         >
-                          {s.enabled ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+                          {label}
                         </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-2 gap-1" onMouseLeave={() => setHoverStock(null)}>
+                      {filteredStocks.map((s) => {
+                        const on = activeStockId === s.value;
+                        const tone = toneFor(s.value);
+                        return (
+                          <button
+                            key={s.value}
+                            onMouseEnter={() => {
+                              preloadLut(lutUrlFor(s.value)).catch(() => {});
+                              setHoverStock(s.value);
+                              setEngaged(true);
+                            }}
+                            onClick={() => chooseStock(s.value)}
+                            className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
+                              on ? "bg-[#FFA563]/15 text-[#FFC696] ring-1 ring-[#FFA563]/60" : "text-white/75 hover:bg-white/[0.07] hover:text-white"
+                            }`}
+                          >
+                            <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: `linear-gradient(135deg, ${tone[0]}, ${tone[1]} 55%, ${tone[2]})` }} />
+                            <span className="truncate">{shortStock(s.label)}</span>
+                          </button>
+                        );
+                      })}
+                      {filteredStocks.length === 0 && <div className="col-span-2 py-2 text-center text-[11px] text-white/35">{tr("没有这一类胶片", "No stocks in this family")}</div>}
+                    </div>
+                  </div>
+                )}
+              </section>
+
+              {/* 3 · core sliders */}
+              <section className="space-y-3 border-t border-white/8 px-4 pb-4 pt-3.5">
+                <SectionTitle>{tr("基础调整", "Light & Tone")}</SectionTitle>
+                {expCtl && (
+                  <Slider
+                    label={tr("曝光", "Exposure (EV)")}
+                    value={num(expStage, expCtl)}
+                    min={expCtl.min ?? -3}
+                    max={expCtl.max ?? 3}
+                    step={expCtl.step ?? 0.05}
+                    def={Number(expCtl.default ?? 0)}
+                    onLive={live(filmStage ? "spektrafilm" : "raw_develop", "exposure_ev")}
+                    onCommit={commit(filmStage ? "spektrafilm" : "raw_develop", "exposure_ev")}
+                  />
+                )}
+                {contrastCtl && (
+                  <Slider
+                    label={tr("对比度", "Contrast")}
+                    value={num(rawStage, contrastCtl)}
+                    min={contrastCtl.min ?? -100}
+                    max={contrastCtl.max ?? 100}
+                    step={contrastCtl.step ?? 1}
+                    def={Number(contrastCtl.default ?? 0)}
+                    onLive={live("raw_develop", "contrast")}
+                    onCommit={commit("raw_develop", "contrast")}
+                  />
+                )}
+                {filmStage ? (
+                  <>
+                    {warmCtl && (
+                      <Slider
+                        label={tr("色温", "Warmth")}
+                        value={num(filmStage, warmCtl)}
+                        min={warmCtl.min ?? -100}
+                        max={warmCtl.max ?? 100}
+                        step={warmCtl.step ?? 1}
+                        def={Number(warmCtl.default ?? 0)}
+                        onLive={live("spektrafilm", "wb_temp_shift")}
+                        onCommit={commit("spektrafilm", "wb_temp_shift")}
+                      />
+                    )}
+                    {grainCtl && (
+                      <Slider
+                        label={tr("胶片颗粒", "Film Grain")}
+                        value={num(filmStage, grainCtl)}
+                        min={grainCtl.min ?? 0}
+                        max={grainCtl.max ?? 2}
+                        step={grainCtl.step ?? 0.05}
+                        def={Number(grainCtl.default ?? 1)}
+                        onLive={live("spektrafilm", "grain")}
+                        onCommit={commit("spektrafilm", "grain")}
+                      />
+                    )}
+                    {halCtl && (
+                      <Slider
+                        label={tr("高光光晕", "Halation")}
+                        value={num(filmStage, halCtl)}
+                        min={halCtl.min ?? 0}
+                        max={halCtl.max ?? 2}
+                        step={halCtl.step ?? 0.05}
+                        def={Number(halCtl.default ?? 1)}
+                        onLive={live("spektrafilm", "halation")}
+                        onCommit={commit("spektrafilm", "halation")}
+                      />
+                    )}
+                  </>
+                ) : (
+                  <p className="text-[10.5px] text-white/35">{tr("选择一款胶片后可调色温、颗粒与光晕。", "Pick a film stock to unlock Warmth, Grain and Halation.")}</p>
+                )}
+              </section>
+
+              {/* 4 · accordions */}
+              <Accordion title={tr("相纸与边框", "Paper & Frame")} tag={paperFrameTag}>
+                {paperCtl && filmStage ? (
+                  <ControlRow c={paperCtl} value={filmStage.params.print_paper} onLive={live("spektrafilm", "print_paper")} onCommit={commit("spektrafilm", "print_paper")} />
+                ) : (
+                  <p className="text-[10.5px] text-white/35">{tr("相纸随胶片生效，请先选择胶片。", "Print paper applies with a film stock.")}</p>
+                )}
+                <div className="space-y-1.5">
+                  <span className="text-[11.5px] text-white/75">{tr("边框样式", "Frame")}</span>
+                  <div className="grid grid-cols-3 gap-1">
+                    {frameStyles.map((f) => (
+                      <button
+                        key={f.value || "none"}
+                        onClick={() =>
+                          f.value
+                            ? editStage("film_frame", { enabled: true, params: { style: f.value } }, true)
+                            : editStage("film_frame", { enabled: false }, true)
+                        }
+                        className={`truncate rounded-lg px-1.5 py-1.5 text-[11px] transition ${
+                          frameStyle === f.value ? "bg-[#FFA563]/15 text-[#FFC696] ring-1 ring-[#FFA563]/60" : "bg-white/[0.05] text-white/70 hover:bg-white/10"
+                        }`}
+                      >
+                        {tr(f.zh, f.en)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {frameStage?.enabled &&
+                  (specOf("film_frame")?.controls ?? [])
+                    .filter((c) => c.key !== "style" && (c.key !== "square" || frameStyle === "polaroid_classic") && (c.key !== "theme" || frameStyle === "minimal_exif_bar"))
+                    .map((c) => (
+                      <ControlRow key={c.key} c={c} value={frameStage.params[c.key]} onLive={live("film_frame", c.key)} onCommit={commit("film_frame", c.key)} />
+                    ))}
+              </Accordion>
+
+              <Accordion title={tr("自定义 .cube LUT", "Custom .cube LUT")} tag={lutName ?? tr("无", "None")}>
+                <select
+                  value={lutId}
+                  onChange={(e) =>
+                    e.target.value
+                      ? editStage("cube_lut", { enabled: true, params: { lut_id: e.target.value } }, true)
+                      : editStage("cube_lut", { enabled: false, params: { lut_id: "" } }, true)
+                  }
+                  className={SELECT_CLS}
+                >
+                  <option value="">{tr("无", "None")}</option>
+                  {catalog.luts.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name}
+                    </option>
+                  ))}
+                </select>
+                {lutId && ctl("cube_lut", "intensity") && (
+                  <ControlRow c={ctl("cube_lut", "intensity")!} value={lutStage?.params.intensity} onLive={live("cube_lut", "intensity")} onCommit={commit("cube_lut", "intensity")} />
+                )}
+                <input
+                  ref={lutInputRef}
+                  type="file"
+                  accept=".cube"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) uploadCube(f);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  onClick={() => lutInputRef.current?.click()}
+                  className="mora-mutate inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/20 py-2 text-[11.5px] text-white/70 hover:bg-white/5"
+                >
+                  <Upload className="h-3.5 w-3.5" /> {tr("上传 .cube", "Upload .cube")}
+                </button>
+              </Accordion>
+
+              <Accordion title={tr("专业光学与暗房工具", "Pro Optics & Lab")} tag={changedCount ? tr(`${changedCount} 项调整`, `${changedCount} changed`) : tr("默认", "Default")}>
+                <div className="text-[10px] font-semibold uppercase tracking-wider text-white/35">{tr("RAW 显影", "RAW Develop")}</div>
+                {proRaw.map((c) => (
+                  <ControlRow key={c.key} c={c} value={rawStage?.params[c.key]} onLive={live("raw_develop", c.key)} onCommit={commit("raw_develop", c.key)} />
+                ))}
+                <div className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-white/35">{tr("胶片与放大机", "Film & Enlarger")}</div>
+                {filmStage ? (
+                  proFilm.map((c) => (
+                    <ControlRow key={c.key} c={c} value={filmStage.params[c.key]} onLive={live("spektrafilm", c.key)} onCommit={commit("spektrafilm", c.key)} />
+                  ))
+                ) : (
+                  <p className="text-[10.5px] text-white/35">{tr("选择胶片后可用。", "Available once a film stock is selected.")}</p>
+                )}
+                {customSpecs.map((cs) => {
+                  const st = stages.find((s) => s.plugin === cs.id);
+                  return (
+                    <div key={cs.id} className="space-y-3 rounded-xl bg-white/[0.03] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate text-[11.5px] font-medium">{cs.name}</div>
+                          {cs.description && <div className="truncate text-[10.5px] text-white/40">{cs.description}</div>}
+                        </div>
+                        <Toggle on={!!st?.enabled} onClick={() => editStage(cs.id, { enabled: !st?.enabled, params: { ...defaultParams(cs), ...(st?.params ?? {}) } }, true)} />
                       </div>
+                      {st?.enabled &&
+                        cs.controls.map((c) => <ControlRow key={c.key} c={c} value={st.params[c.key]} onLive={live(cs.id, c.key)} onCommit={commit(cs.id, c.key)} />)}
                     </div>
                   );
                 })}
-              </div>
-              {selected && (
-                <div className="mt-2 flex items-center justify-between text-[10.5px] text-white/40">
-                  <span className="truncate">{selectedSpec?.description ?? selectedSpec?.name ?? selected.plugin}</span>
-                  <span className="flex shrink-0 gap-0.5">
-                    <MoveBtn disabled={selStage === 0} onClick={() => moveStage(-1)}>
-                      ←
-                    </MoveBtn>
-                    <MoveBtn disabled={selStage === stages.length - 1} onClick={() => moveStage(1)}>
-                      →
-                    </MoveBtn>
-                  </span>
+                <div className="grid grid-cols-2 gap-1.5 border-t border-white/8 pt-3">
+                  <ToolBtn busy={busy === "test_strip"} disabled={!onlineGpu} onClick={() => showSheet("test_strip")}>
+                    <SunMedium className="h-3.5 w-3.5" /> {tr("试条 ±1 EV", "Test Strip ±1 EV")}
+                  </ToolBtn>
+                  <ToolBtn mutate busy={busy === "contact"} disabled={!onlineGpu} onClick={() => showSheet("contact")}>
+                    <LayoutGrid className="h-3.5 w-3.5" /> {tr("全胶片印样", "All-Stock Sheet")}
+                  </ToolBtn>
+                  <ToolBtn mutate busy={busy === "cube"} disabled={!onlineGpu || !hasEdits} onClick={bakeCube}>
+                    <Download className="h-3.5 w-3.5" /> {tr("导出 .cube", "Bake .cube")}
+                  </ToolBtn>
                 </div>
-              )}
+              </Accordion>
             </div>
 
-            <div className="mora-scroll min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3">
-              {selected?.plugin === "spektrafilm" && (
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-white/40">
-                    <span>Film Stock</span>
-                    <span className="normal-case tracking-normal text-white/30">hover to preview</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1" onMouseLeave={() => setHoverStock(null)}>
-                    {stockOptions.map((o) => {
-                      const activeStock = String(filmStage?.params.film_stock ?? "") === o.value;
-                      return (
-                        <button
-                          key={o.value}
-                          onMouseEnter={() => {
-                            const url = `/api/v1/darkroom/preset-luts/${o.value}`;
-                            preloadLut(url).catch(() => {});
-                            setHoverStock(o.value);
-                          }}
-                          onClick={() => chooseStock(o.value)}
-                          className={`truncate rounded-md px-2 py-1.5 text-left text-[11px] transition ${
-                            activeStock ? "bg-[#FFA563] font-semibold text-[#171826]" : "bg-white/[0.05] text-white/80 hover:bg-white/12"
-                          }`}
-                        >
-                          {o.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              {selected?.plugin === "cube_lut" && (
-                <>
-                  <input
-                    ref={lutInputRef}
-                    type="file"
-                    accept=".cube"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) uploadCube(f);
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    onClick={() => lutInputRef.current?.click()}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-white/20 py-2 text-[11px] text-white/70 hover:bg-white/5"
-                  >
-                    <Upload className="h-3.5 w-3.5" /> Upload custom .cube LUT
-                  </button>
-                </>
-              )}
-
-              {(selectedSpec?.controls ?? [])
-                .filter((c) => !(selected.plugin === "spektrafilm" && c.key === "film_stock"))
-                .map((c) => (
-                  <Control
-                    key={c.key}
-                    c={c}
-                    value={selected.params[c.key]}
-                    onLive={(v) => updateParam(selStage, c.key, v)}
-                    onCommit={(v) => (v === undefined ? commit() : commit(selStage, c.key, v))}
-                  />
-                ))}
-              {selected && !selected.enabled && (
-                <button
-                  onClick={() =>
-                    mutateStages((prev) =>
-                      prev.map((x, k) => (k === selStage ? { ...x, enabled: true, params: { ...defaultParams(selectedSpec), ...x.params } } : x))
-                    )
-                  }
-                  className="w-full rounded-lg bg-white/8 py-1.5 text-[11px] text-white/70 hover:bg-white/14"
-                >
-                  Enable {selectedSpec?.name ?? selected.plugin}
-                </button>
-              )}
-
-              <div className="grid grid-cols-2 gap-1.5 border-t border-white/8 pt-3">
-                <ToolBtn busy={busy === "test_strip"} disabled={!onlineGpu} onClick={() => showSheet("test_strip")}>
-                  <SunMedium className="h-3.5 w-3.5" /> Test Strip ±1 EV
-                </ToolBtn>
-                <ToolBtn mutate busy={busy === "contact"} disabled={!onlineGpu} onClick={() => showSheet("contact")}>
-                  <LayoutGrid className="h-3.5 w-3.5" /> All-Stock Sheet
-                </ToolBtn>
-                <ToolBtn mutate busy={busy === "cube"} disabled={!onlineGpu} onClick={bakeCube}>
-                  <Download className="h-3.5 w-3.5" /> Bake .cube
-                </ToolBtn>
-                <ToolBtn
-                  onClick={() => {
-                    const stock = filmStockOf(stages);
-                    recipeClipboard.set(stages, stock ? prettyStock(stock) : "Mora recipe");
-                    onToast("Copied recipe — select photos in the grid and press ⌘V");
-                  }}
-                >
-                  <Copy className="h-3.5 w-3.5" /> Copy Recipe
-                </ToolBtn>
-                <ToolBtn
-                  onClick={() => {
-                    const url = recipeLink(layer.id, stages);
-                    navigator.clipboard
-                      ?.writeText(url)
-                      .then(() => onToast("Recipe link copied — opens this photo with exactly this film"))
-                      .catch(() => onToast(url));
-                  }}
-                >
-                  <Link2 className="h-3.5 w-3.5" /> Copy Recipe Link
-                </ToolBtn>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 border-t border-white/8 p-3">
+            {/* 5 · sticky footer */}
+            <div className="relative flex items-center gap-2 border-t border-white/8 bg-[#14161D] p-3">
               <button
-                disabled={busy === "vc" || !stack}
+                disabled={busy === "vc" || !stack || !hasEdits}
                 onClick={saveVirtualCopy}
-                className="mora-mutate inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/8 py-2.5 text-xs font-medium hover:bg-white/14 disabled:opacity-40"
+                title={hasEdits ? undefined : tr("先选择胶片或做一处调整", "Pick a film or make an adjustment first")}
+                className="mora-mutate inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#FFA563] py-2.5 text-[12px] font-semibold text-[#161722] transition hover:bg-[#FFB57E] disabled:opacity-40"
               >
                 <Save className="h-3.5 w-3.5" />
-                {busy === "vc" ? "Saving…" : "Virtual Copy"}
+                {busy === "vc" ? tr("正在保存…", "Saving…") : tr("保存为虚拟副本", "Save Copy")}
               </button>
               <button
                 disabled={busy === "export" || !onlineGpu}
                 onClick={exportJpeg}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-[#FF6B63] via-[#8266FA] to-[#4E60EC] py-2.5 text-xs font-semibold disabled:opacity-40"
+                title={onlineGpu ? undefined : tr("需要在线 GPU 节点", "Needs an online GPU node")}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/[0.08] px-3.5 py-2.5 text-[12px] font-medium text-white/90 transition hover:bg-white/[0.14] disabled:opacity-40"
               >
                 <Film className="h-3.5 w-3.5" />
-                {busy === "export" ? "Developing…" : "Export JPEG"}
+                {busy === "export" ? tr("显影中…", "Developing…") : tr("导出 JPG", "Export JPG")}
               </button>
+              <button
+                onClick={() => setMenu((m) => (m === "more" ? null : "more"))}
+                className="relative z-40 rounded-xl bg-white/[0.08] p-2.5 text-white/75 transition hover:bg-white/[0.14] hover:text-white"
+                title={tr("更多", "More")}
+              >
+                <Ellipsis className="h-4 w-4" />
+              </button>
+              {menu === "more" && (
+                <div className="absolute bottom-full right-3 z-50 mb-1.5 min-w-[220px] rounded-xl border border-white/10 bg-[#1A1C24] p-1 text-[12px] shadow-2xl">
+                  <button onClick={copyRecipe} className={menuItem}>
+                    <Copy className="h-3.5 w-3.5 text-white/45" />
+                    <span className="flex-1">{tr("复制配方", "Copy Recipe")}</span>
+                    <span className="text-[10.5px] text-white/35">⌘C</span>
+                  </button>
+                  {clip && (
+                    <button onClick={pasteRecipe} className={`mora-mutate ${menuItem}`}>
+                      <ClipboardPaste className="h-3.5 w-3.5 text-white/45" />
+                      <span className="flex-1 truncate">{tr(`粘贴配方 · ${clip.label}`, `Paste Recipe · ${clip.label}`)}</span>
+                      <span className="text-[10.5px] text-white/35">⌘V</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setMenu(null);
+                      const url = recipeLink(layer.id, stages);
+                      navigator.clipboard
+                        ?.writeText(url)
+                        .then(() => onToast(tr("配方链接已复制 · 打开即是这张照片加这款胶片", "Recipe link copied — opens this photo with exactly this film")))
+                        .catch(() => onToast(url));
+                    }}
+                    className={menuItem}
+                  >
+                    <Link2 className="h-3.5 w-3.5 text-white/45" />
+                    <span className="flex-1">{tr("复制配方链接", "Copy Recipe Link")}</span>
+                  </button>
+                </div>
+              )}
             </div>
-          </>
-        ) : (
-          <AssetInfoPanel
-            asset={layer}
-            detectionsKey={detectionsKey}
-            albums={albums}
-            onPatch={patchMeta}
-            onJumpToEntity={(eid) => {
-              onClose();
-              onJumpToEntity(eid);
-            }}
-            onToast={onToast}
-          />
+          </aside>
         )}
-      </aside>
+      </div>
 
       {sheet && (
         <div className="fixed inset-0 z-[60] flex flex-col bg-black/90 p-6 backdrop-blur" onClick={() => setSheet(null)}>
           <div className="mb-3 flex items-center justify-between text-xs" onClick={(e) => e.stopPropagation()}>
             <span className="font-semibold">{sheet.title}</span>
             <div className="flex gap-2">
-              <button onClick={() => downloadBlob(sheet.blob, `${currentName}_${sheet.title.split(" ")[0].toLowerCase()}.webp`)} className="rounded-lg bg-white/10 px-3 py-1.5 hover:bg-white/20">
-                Download
+              <button
+                onClick={() => downloadBlob(sheet.blob, `${currentName}_${sheet.title.split(" ")[0].toLowerCase()}.webp`)}
+                className="rounded-lg bg-white/10 px-3 py-1.5 hover:bg-white/20"
+              >
+                {tr("下载", "Download")}
               </button>
               <button onClick={() => setSheet(null)} className="rounded-lg bg-white/10 p-1.5 hover:bg-white/20">
                 <X className="h-4 w-4" />
@@ -1236,61 +1842,41 @@ export function LightboxDarkroom({
       )}
     </div>
   );
-
-  function moveStage(dir: -1 | 1) {
-    const j = selStage + dir;
-    if (j < 0 || j >= stages.length) return;
-    mutateStages((prev) => {
-      const next = [...prev];
-      [next[selStage], next[j]] = [next[j], next[selStage]];
-      return next;
-    });
-    setSelStage(j);
-  }
 }
 
-function IconBtn({
-  children,
-  onClick,
-  title,
+function StockCard({
+  name,
+  vibe,
+  tone,
   active,
-  mutate,
+  onHover,
+  onClick,
 }: {
-  children: React.ReactNode;
+  name: string;
+  vibe: string;
+  tone: string[];
+  active: boolean;
+  onHover: () => void;
   onClick: () => void;
-  title: string;
-  active?: boolean;
-  mutate?: boolean;
 }) {
   return (
     <button
+      onMouseEnter={onHover}
       onClick={onClick}
-      title={title}
-      className={`rounded-lg p-2 transition ${mutate ? "mora-mutate" : ""} ${active ? "text-[#FF6B63]" : "text-white/65 hover:bg-white/10 hover:text-white"}`}
-    >
-      {children}
-    </button>
-  );
-}
-
-function TabBtn({ children, onClick, active, disabled }: { children: React.ReactNode; onClick: () => void; active: boolean; disabled?: boolean }) {
-  return (
-    <button
-      disabled={disabled}
-      onClick={onClick}
-      className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition disabled:opacity-30 ${
-        active ? "bg-white/10 text-white" : "text-white/50 hover:text-white"
+      className={`rounded-xl border p-2 text-left transition ${
+        active ? "border-[#FFA563]/70 bg-[#FFA563]/12" : "border-white/8 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]"
       }`}
     >
-      {children}
-    </button>
-  );
-}
-
-function MoveBtn({ children, onClick, disabled }: { children: React.ReactNode; onClick: () => void; disabled: boolean }) {
-  return (
-    <button disabled={disabled} onClick={onClick} className="rounded px-1.5 hover:bg-white/10 disabled:opacity-25" title="Reorder stage">
-      {children}
+      <div className="mb-1.5 flex h-1.5 overflow-hidden rounded-full">
+        {tone.map((c, i) => (
+          <span key={i} className="flex-1" style={{ background: c }} />
+        ))}
+      </div>
+      <div className="flex items-center gap-1 truncate text-[12px] font-medium">
+        <span className="truncate">{name}</span>
+        {active && <Check className="h-3 w-3 shrink-0 text-[#FFA563]" />}
+      </div>
+      <div className="truncate text-[10.5px] text-white/45">{vibe}</div>
     </button>
   );
 }
@@ -1302,7 +1888,7 @@ function ToolBtn({
   disabled,
   mutate,
 }: {
-  children: React.ReactNode;
+  children: ReactNode;
   onClick: () => void;
   busy?: boolean;
   disabled?: boolean;
@@ -1323,7 +1909,7 @@ function CompareLabel({ left, text, accent }: { left: string; text: string; acce
   return (
     <div
       className={`pointer-events-none absolute bottom-3 z-10 ml-3 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10px] font-medium backdrop-blur ${
-        accent ? "bg-[#8266FA]/80" : "bg-black/60"
+        accent ? "bg-[#FFA563]/85 text-[#161722]" : "bg-black/60"
       }`}
       style={{ left }}
     >

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Archive,
   ArrowLeft,
   ClipboardPaste,
   Command,
-  Cpu,
+  Compass,
+  Download,
+  Eye,
+  EyeOff,
   FolderPlus,
   Heart,
   Image as ImageIcon,
@@ -13,6 +15,7 @@ import {
   LogOut,
   Map as MapIcon,
   Search,
+  Settings,
   Trash2,
   Upload,
   Users,
@@ -33,7 +36,8 @@ import {
   Vault,
   VisionIndexState,
 } from "./types";
-import { api, ApiError, isMac, isTyping } from "./api";
+import { api, ApiError, downloadAssets, isMac, isTyping } from "./api";
+import { useI18n } from "./i18n";
 import {
   DarkroomCatalog,
   DeepLink,
@@ -56,7 +60,7 @@ import { ComputePluginsView } from "./components/ComputePluginsView";
 import { TrashView } from "./components/TrashView";
 import { IndexingPill } from "./components/IndexingPill";
 import { RollOfFilm } from "./components/RollOfFilm";
-import { InviteScreen, LoginScreen, SetupScreen } from "./components/AuthScreens";
+import { InviteScreen, LoginScreen, SetupScreen, ThemeLangDock } from "./components/AuthScreens";
 import { CommandAssistant } from "./components/CommandAssistant";
 import { CurateWithAI } from "./components/CurateWithAI";
 
@@ -81,7 +85,7 @@ function AuthGate() {
   useEffect(refresh, [refresh]);
 
   if (invite && !status?.authenticated) return <InviteScreen token={invite[1]} onDone={refresh} />;
-  if (!status) return <div className="h-full bg-[#FDFBF8]" />;
+  if (!status) return <div className="h-full bg-canvas" />;
   if (status.auth_disabled || status.authenticated) return <Library auth={status} onAuthChanged={refresh} />;
   if (status.setup_needed) return <SetupScreen onDone={refresh} />;
   return <LoginScreen onDone={refresh} />;
@@ -94,6 +98,7 @@ type Undo = { ids: string[]; count: number; until: number };
 const TIMELINE_SECTIONS: NavSection[] = ["photos", "favorites", "archive"];
 
 function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () => void }) {
+  const { tr, locale } = useI18n();
   const [section, setSection] = useState<NavSection>("photos");
   const [stats, setStats] = useState<SystemStats | null>(null);
   const [users, setUsers] = useState<User[]>([]);
@@ -136,9 +141,9 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const handleError = useCallback(
     (e: unknown) => {
       if (e instanceof ApiError && e.status === 401) onAuthChanged();
-      else notify(`Cannot reach Mora Core: ${(e as Error).message}`);
+      else notify(tr(`无法连接 Mora Core：${(e as Error).message}`, `Cannot reach Mora Core: ${(e as Error).message}`));
     },
-    [notify, onAuthChanged]
+    [notify, onAuthChanged, tr]
   );
 
   const refreshStats = useCallback(() => {
@@ -246,7 +251,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       const trashed = results.flatMap((r) => r.trashed);
       const failed = results.find((r) => "error" in r) as { error: string } | undefined;
       if (failed) {
-        notify(`部分照片无法删除：${failed.error}`);
+        notify(tr(`部分照片无法删除：${failed.error}`, `Some photos couldn't be deleted: ${failed.error}`));
         loadTimeline();
       }
       if (scope === "layer") loadTimeline();
@@ -257,7 +262,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       }
       return trashed;
     },
-    [notify, loadTimeline, refreshStats]
+    [notify, loadTimeline, refreshStats, tr]
   );
 
   const doUndo = useCallback(async () => {
@@ -265,14 +270,14 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     setUndo(null);
     try {
       const r = await api<{ count: number }>("/trash/restore", { body: { asset_ids: undo.ids, scope: "layer" } });
-      notify(`已撤销 · 恢复 ${r.count} 个文件`);
+      notify(tr(`已撤销 · 恢复 ${r.count} 个文件`, `Undone · restored ${r.count} file(s)`));
       loadTimeline();
       setTrashKey((k) => k + 1);
       refreshStats();
     } catch (e) {
-      notify(`撤销失败：${(e as Error).message}`);
+      notify(tr(`撤销失败：${(e as Error).message}`, `Undo failed: ${(e as Error).message}`));
     }
-  }, [undo, notify, loadTimeline, refreshStats]);
+  }, [undo, notify, loadTimeline, refreshStats, tr]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
@@ -339,30 +344,30 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   async function applyRecipe(targets: TimelineItem[], stages: unknown[], label: string) {
     const n = await batch("apply_recipe", targets.map((t) => t.id), { stages, create_virtual_copy: true, name: label });
     if (n) {
-      notify(`已将「${label}」应用到 ${n} 张照片 · 生成虚拟副本`);
+      notify(tr(`已将「${label}」应用到 ${n} 张照片 · 生成虚拟副本`, `Applied “${label}” to ${n} photo(s) as Virtual Copies`));
       loadTimeline();
     }
   }
 
   async function copyRecipe(it: TimelineItem) {
     const r = await recipeOfStack(it.stack_id).catch(() => null);
-    if (!r) return notify("这张照片还没有胶片配方");
+    if (!r) return notify(tr("这张照片还没有胶片配方", "This photo has no film recipe yet"));
     recipeClipboard.set(r.stages, r.name);
-    notify(`已复制配方「${r.name}」· 选中照片按 ⌘V 粘贴`);
+    notify(tr(`已复制配方「${r.name}」· 选中照片按 ⌘V 粘贴`, `Copied recipe “${r.name}” · select photos and press ⌘V`));
   }
 
   function pasteRecipe(targets: TimelineItem[]) {
     const c = recipeClipboard.get();
-    if (!c) return notify("先选中一张有配方的照片按 ⌘C");
+    if (!c) return notify(tr("先选中一张有配方的照片按 ⌘C", "First select a photo with a recipe and press ⌘C"));
     applyRecipe(targets, c.stages, c.label);
   }
 
   async function stealRecipe(file: File, targets: TimelineItem[]) {
     try {
       const stages = await extractRecipe(file);
-      await applyRecipe(targets, stages, `From ${file.name.replace(/\.[^.]+$/, "")}`);
+      await applyRecipe(targets, stages, tr(`来自 ${file.name.replace(/\.[^.]+$/, "")}`, `From ${file.name.replace(/\.[^.]+$/, "")}`));
     } catch (e) {
-      notify(`${file.name} 里没有 Mora 配方：${(e as Error).message}`);
+      notify(tr(`${file.name} 里没有 Mora 配方：${(e as Error).message}`, `No Mora recipe in ${file.name}: ${(e as Error).message}`));
     }
   }
 
@@ -375,11 +380,11 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       if (activeUserId) fd.append("actor_user_id", activeUserId);
       files.forEach((f) => fd.append("file", f, f.name));
       const up = await api<Asset[]>(`/vaults/${target.id}/upload`, { method: "POST", body: fd });
-      notify(`Uploaded ${up.length} file(s) into “${target.name}”`);
+      notify(tr(`已上传 ${up.length} 个文件到「${target.name}」`, `Uploaded ${up.length} file(s) into “${target.name}”`));
       loadTimeline();
       refreshStats();
     } catch (e) {
-      notify(`Upload failed: ${(e as Error).message}`);
+      notify(tr(`上传失败：${(e as Error).message}`, `Upload failed: ${(e as Error).message}`));
     } finally {
       setUploading(false);
     }
@@ -392,23 +397,49 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       .catch(() => {});
   }
 
+  const isHiddenView = section === "archive";
+
+  function downloadItems(list: TimelineItem[]) {
+    if (!list.length) return;
+    downloadAssets(list);
+    notify(
+      list.length === 1
+        ? tr(`正在下载「${list[0].original_filename}」`, `Downloading “${list[0].original_filename}”`)
+        : tr(`正在下载 ${list.length} 个原文件`, `Downloading ${list.length} originals`)
+    );
+  }
+
+  /** Hide from the timeline = archive the stack cover; in the Hidden view the same action restores. */
+  async function setHidden(list: TimelineItem[], hide: boolean) {
+    const ids = new Set(list.map((i) => i.id));
+    setItems((prev) => prev.filter((i) => !ids.has(i.id)));
+    const n = await batch(hide ? "archive" : "unarchive", [...ids]);
+    if (n)
+      notify(
+        hide
+          ? tr(`已从时间线隐藏 ${n} 张，可在侧边栏「已隐藏」找回`, `Hid ${n} from the timeline — find them in Hidden`)
+          : tr(`已恢复 ${n} 张到时间线`, `Restored ${n} to the timeline`)
+      );
+    loadTimeline();
+    refreshStats();
+  }
+
   const openAssets = (a: Asset, list: Asset[]) =>
     setLightbox({ ids: list.map((x) => x.id), index: Math.max(0, list.findIndex((x) => x.id === a.id)), nonce: 0 });
 
   const visibleItems = useMemo(() => (trip ? items.filter((i) => i.trip_folder === trip) : items), [items, trip]);
 
   /* ---------------- nav */
-  const nav: { id: NavSection; label: string; icon: typeof ImageIcon; badge?: number; group: "library" | "system" }[] = [
-    { id: "photos", label: "Photos", icon: ImageIcon, badge: stats?.active_assets, group: "library" },
-    { id: "explore", label: "Explore", icon: Search, group: "library" },
-    { id: "people", label: "People & Pets", icon: Users, badge: stats?.entities, group: "library" },
-    { id: "map", label: "Places", icon: MapIcon, badge: stats?.geotagged_assets, group: "library" },
-    { id: "albums", label: "Albums", icon: Images, badge: stats?.albums, group: "library" },
-    { id: "favorites", label: "Favorites", icon: Heart, badge: stats?.favorites_assets, group: "library" },
-    { id: "archive", label: "Archive", icon: Archive, badge: stats?.archived_assets, group: "library" },
-    { id: "trash", label: "Shared Trash", icon: Trash2, badge: stats?.trashed_assets, group: "library" },
-    { id: "reviews", label: "Review Inbox", icon: Inbox, badge: stats?.pending_reviews, group: "system" },
-    { id: "compute", label: "GPU & Plugins", icon: Cpu, badge: stats?.plugins, group: "system" },
+  const nav: { id: NavSection; label: string; icon: typeof ImageIcon; badge?: number; warm?: boolean; group: "primary" | "secondary" }[] = [
+    { id: "photos", label: tr("照片", "Photos"), icon: ImageIcon, badge: stats?.active_assets, group: "primary" },
+    { id: "albums", label: tr("相册", "Albums"), icon: Images, badge: stats?.albums, group: "primary" },
+    { id: "people", label: tr("人物与宠物", "People & Pets"), icon: Users, badge: stats?.entities, group: "primary" },
+    { id: "explore", label: tr("探索", "Explore"), icon: Compass, group: "primary" },
+    { id: "map", label: tr("地图", "Map"), icon: MapIcon, badge: stats?.geotagged_assets, group: "primary" },
+    { id: "favorites", label: tr("收藏", "Favorites"), icon: Heart, badge: stats?.favorites_assets, group: "primary" },
+    { id: "reviews", label: tr("审片箱", "Review Inbox"), icon: Inbox, badge: stats?.pending_reviews, warm: true, group: "secondary" },
+    { id: "archive", label: tr("已隐藏", "Hidden"), icon: EyeOff, badge: stats?.archived_assets, group: "secondary" },
+    { id: "trash", label: tr("回收站", "Trash"), icon: Trash2, badge: stats?.trashed_assets, group: "secondary" },
   ];
 
   function go(s: NavSection) {
@@ -418,22 +449,25 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   }
 
   const isTimeline = TIMELINE_SECTIONS.includes(section);
-  const sectionTitle = section === "favorites" ? "Favorites" : section === "archive" ? "Archive" : "Photos";
+  const sectionTitle = section === "favorites" ? tr("收藏", "Favorites") : section === "archive" ? tr("已隐藏", "Hidden") : tr("照片", "Photos");
 
   const timelineHeader = (
     <div className="space-y-3 pb-3">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex items-center gap-3">
           {trip && (
-            <button onClick={() => setTrip(null)} className="rounded-xl border border-black/10 bg-white p-2 hover:bg-neutral-50" title="Back to timeline">
+            <button onClick={() => setTrip(null)} className="rounded-xl border border-hairline bg-surface p-2 text-ink-2 hover:bg-hover hover:text-ink" title={tr("返回时间线", "Back to timeline")}>
               <ArrowLeft className="h-3.5 w-3.5" />
             </button>
           )}
           <div>
-            <h1 className="text-xl font-semibold tracking-tight">{trip ?? sectionTitle}</h1>
-            <p className="mt-0.5 text-xs text-neutral-500">
-              {loadingItems && !items.length ? "Loading…" : `${visibleItems.length.toLocaleString()} ${visibleItems.length === 1 ? "photo" : "photos"}`}
-              {clip && <span className="ml-2 rounded-full bg-[#FFA563]/15 px-2 py-0.5 text-[10.5px] text-[#9C4A0B]">配方剪贴板 · {clip.label}</span>}
+            <h1 className="text-xl font-semibold tracking-tight text-ink">{trip ?? sectionTitle}</h1>
+            <p className="mt-0.5 text-xs text-ink-2">
+              {loadingItems && !items.length
+                ? tr("正在加载…", "Loading…")
+                : tr(`${visibleItems.length.toLocaleString(locale)} 张`, `${visibleItems.length.toLocaleString(locale)} ${visibleItems.length === 1 ? "photo" : "photos"}`)}
+              {isHiddenView && !trip && <span className="ml-2 text-ink-3">{tr("· 不会出现在时间线中", "· kept off the timeline")}</span>}
+              {clip && <span className="ml-2 rounded-full bg-warm/15 px-2 py-0.5 text-[10.5px] text-warm">{tr("配方剪贴板", "Recipe clipboard")} · {clip.label}</span>}
             </p>
           </div>
         </div>
@@ -474,10 +508,10 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
               <button
                 disabled={uploading}
                 onClick={() => uploadRef.current?.click()}
-                className="mora-mutate inline-flex items-center gap-1.5 rounded-xl bg-[#171826] px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+                className="mora-mutate inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 disabled:opacity-50"
               >
                 <Upload className="h-3.5 w-3.5" />
-                {uploading ? "Uploading…" : "Upload"}
+                {uploading ? tr("正在上传…", "Uploading…") : tr("上传", "Upload")}
               </button>
             </>
           )}
@@ -485,16 +519,16 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       </div>
       {section === "photos" && !trip && vaults.length > 1 && (
         <div className="flex flex-wrap gap-1.5">
-          {[{ id: "all", name: "Everything", kind: "" } as const, ...vaults].map((v) => (
+          {[{ id: "all", name: tr("全部", "Everything"), kind: "" } as const, ...vaults].map((v) => (
             <button
               key={v.id}
               onClick={() => setSelectedVaultId(v.id)}
               className={`rounded-full px-3 py-1 text-xs font-medium transition ${
-                selectedVaultId === v.id ? "bg-[#171826] text-white" : "border border-black/8 bg-white text-neutral-600 hover:bg-neutral-50"
+                selectedVaultId === v.id ? "bg-ink text-canvas" : "border border-hairline bg-surface text-ink-2 hover:bg-hover hover:text-ink"
               }`}
             >
               {v.name}
-              {v.kind === "shared" && <span className="ml-1 opacity-60">· shared</span>}
+              {v.kind === "shared" && <span className="ml-1 opacity-60">· {tr("共享", "shared")}</span>}
             </button>
           ))}
         </div>
@@ -502,64 +536,67 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     </div>
   );
 
+  const navButton = (n: (typeof nav)[number]) => {
+    const Icon = n.icon;
+    const on = section === n.id;
+    return (
+      <button
+        key={n.id}
+        onClick={() => go(n.id)}
+        className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-[12.5px] font-medium transition ${
+          on ? "bg-accent-soft text-accent" : "text-ink-2 hover:bg-hover hover:text-ink"
+        }`}
+      >
+        <span className="flex items-center gap-2.5">
+          <Icon className="h-4 w-4" />
+          {n.label}
+        </span>
+        {!!n.badge &&
+          (n.warm ? (
+            <span className="rounded-full bg-warm px-1.5 py-[1px] text-[10px] font-semibold tabular-nums text-white">{n.badge.toLocaleString(locale)}</span>
+          ) : (
+            <span className="text-[10px] tabular-nums text-ink-3">{n.badge.toLocaleString(locale)}</span>
+          ))}
+      </button>
+    );
+  };
+
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[#FDFBF8] text-[#171826]">
+    <div className="flex h-full flex-col overflow-hidden bg-canvas text-ink">
       {readOnly && (
-        <div className="shrink-0 truncate bg-[#171826] px-4 py-1 text-center text-[11px] tracking-wide text-white/75">
-          Read-Only Live Demo · Explore 60fps WebGL Darkroom, Stacks &amp; Search (edits disabled)
+        <div className="shrink-0 truncate bg-[var(--bar-bg)] px-4 py-1 text-center text-[11px] tracking-wide text-[var(--bar-fg)] opacity-90">
+          {tr("只读演示 · 可体验 60fps WebGL 暗房、照片堆栈与搜索（编辑已禁用）", "Read-Only Live Demo · Explore 60fps WebGL Darkroom, Stacks & Search (edits disabled)")}
         </div>
       )}
     <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Sidebar */}
-      <aside className="hidden h-full w-56 shrink-0 flex-col border-r border-black/6 bg-white/80 px-3 py-4 backdrop-blur md:flex">
+      <aside className="hidden h-full w-56 shrink-0 flex-col border-r border-hairline bg-sidebar px-3 py-4 md:flex">
         <button onClick={() => go("photos")} className="flex items-center gap-2.5 px-2 pb-5 text-left">
           <img src="/mora-icon.svg" alt="Mora" className="h-8 w-8 rounded-xl" />
           <div>
             <div className="text-sm font-semibold leading-tight tracking-tight">Mora Photos</div>
-            <div className="text-[10px] text-neutral-400">v{stats?.version ?? "0.4"}</div>
+            <div className="text-[10px] text-ink-3">v{stats?.version ?? "0.4"}</div>
           </div>
         </button>
-        <nav className="mora-scroll flex-1 space-y-5 overflow-y-auto">
-          {(["library", "system"] as const).map((g) => (
-            <div key={g} className="space-y-0.5">
-              {g === "system" && <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">Engine</div>}
-              {nav
-                .filter((n) => n.group === g)
-                .map((n) => {
-                  const Icon = n.icon;
-                  const on = section === n.id;
-                  return (
-                    <button
-                      key={n.id}
-                      onClick={() => go(n.id)}
-                      className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition ${
-                        on ? "bg-[#4E60EC]/10 text-[#3B4AD4]" : "text-neutral-600 hover:bg-black/[0.04] hover:text-[#171826]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2.5">
-                        <Icon className="h-4 w-4" />
-                        {n.label}
-                      </span>
-                      {!!n.badge && <span className="text-[10px] tabular-nums text-neutral-400">{n.badge.toLocaleString()}</span>}
-                    </button>
-                  );
-                })}
-            </div>
-          ))}
+        <nav className="mora-scroll flex-1 space-y-0.5 overflow-y-auto">
+          {nav.filter((n) => n.group === "primary").map(navButton)}
+          <div className="mx-3 my-3 h-px bg-hairline" />
+          {nav.filter((n) => n.group === "secondary").map(navButton)}
         </nav>
-        <div className="mt-3 rounded-2xl bg-[#F6F3EE] p-3 text-[11px]">
-          <div className="flex justify-between text-neutral-500">
-            <span>AI indexed</span>
-            <span className="tabular-nums font-semibold text-[#171826]">
-              {(stats?.indexed_assets ?? 0).toLocaleString()} / {((stats?.active_assets ?? 0) + (stats?.archived_assets ?? 0)).toLocaleString()}
+        <div className="mt-3 space-y-2 border-t border-hairline pt-3">
+          <button
+            onClick={() => go("compute")}
+            className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-[12.5px] font-medium transition ${
+              section === "compute" ? "bg-accent-soft text-accent" : "text-ink-2 hover:bg-hover hover:text-ink"
+            }`}
+          >
+            <span className="flex items-center gap-2.5">
+              <Settings className="h-4 w-4" />
+              {tr("设置与算力", "Settings")}
             </span>
-          </div>
-          <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-black/8">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-[#FF6B63] via-[#8266FA] to-[#4E60EC]"
-              style={{ width: `${stats?.active_assets ? Math.min(100, (stats.indexed_assets / stats.active_assets) * 100) : 0}%` }}
-            />
-          </div>
+            <span className={`h-1.5 w-1.5 rounded-full ${onlineGpu ? "bg-emerald-500" : "bg-amber-500"}`} title={onlineGpu ? tr("GPU 在线", "GPU online") : tr("无在线 GPU", "No GPU online")} />
+          </button>
+          <ThemeLangDock stretch />
         </div>
       </aside>
 
@@ -572,20 +609,20 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
               setExploreQuery(quickSearch);
               go("explore");
             }}
-            className="flex max-w-md flex-1 items-center gap-2 rounded-xl border border-black/8 bg-white px-3 py-1.5 text-xs focus-within:border-[#8266FA]"
+            className="flex max-w-md flex-1 items-center gap-2 rounded-xl border border-hairline bg-surface px-3 py-1.5 text-xs text-ink focus-within:border-accent"
           >
-            <Search className="h-3.5 w-3.5 text-neutral-400" />
+            <Search className="h-3.5 w-3.5 text-ink-3" />
             <input
               value={quickSearch}
               onChange={(e) => setQuickSearch(e.target.value)}
-              placeholder="Search photos — “雪地教堂”, “dog”, “Leica Q3”…"
-              className="w-full bg-transparent outline-none"
+              placeholder={tr("搜索照片 —「雪地教堂」「小狗」「Leica Q3」…", "Search photos — “snowy church”, “dog”, “Leica Q3”…")}
+              className="w-full bg-transparent outline-none placeholder:text-ink-3"
             />
             <button
               type="button"
               onClick={() => setAssistantOpen(true)}
-              title="Command bar"
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-black/8 px-1.5 py-0.5 text-[10.5px] text-neutral-500 hover:border-black/20 hover:text-[#171826]"
+              title={tr("命令栏", "Command bar")}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-hairline px-1.5 py-0.5 text-[10.5px] text-ink-3 hover:border-hairline-strong hover:text-ink"
             >
               {isMac ? <Command className="h-3 w-3" /> : "Ctrl "}K
             </button>
@@ -594,8 +631,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             <IndexingPill state={vision} onState={setVision} />
             <button
               onClick={() => go("compute")}
-              title={onlineGpu ? `${onlineGpu.health?.gpu?.device_name ?? onlineGpu.name} · ${onlineGpu.latency_ms} ms` : "No GPU node online"}
-              className="inline-flex items-center gap-1.5 rounded-full border border-black/8 bg-white px-2.5 py-1 text-[11px] font-medium"
+              title={onlineGpu ? `${onlineGpu.health?.gpu?.device_name ?? onlineGpu.name} · ${onlineGpu.latency_ms} ms` : tr("没有在线的 GPU 节点", "No GPU node online")}
+              className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-2 hover:text-ink"
             >
               <span className={`h-1.5 w-1.5 rounded-full ${onlineGpu ? "bg-emerald-500" : "bg-amber-500"}`} />
               {onlineGpu ? onlineGpu.health?.gpu?.device_name?.replace("NVIDIA GeForce ", "") ?? onlineGpu.name : "CPU"}
@@ -605,8 +642,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 <select
                   value={activeUserId}
                   onChange={(e) => setSwitchUserId(e.target.value)}
-                  className="rounded-xl border border-black/8 bg-white px-2.5 py-1.5 text-xs font-medium"
-                  title="Demo mode: act as household member"
+                  className="rounded-xl border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink"
+                  title={tr("演示模式：以家庭成员身份操作", "Demo mode: act as household member")}
                 >
                   {users.map((u) => (
                     <option key={u.id} value={u.id}>
@@ -616,15 +653,15 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 </select>
               )
             ) : (
-              <div className="flex items-center gap-1.5 rounded-full border border-black/8 bg-white py-0.5 pl-0.5 pr-1">
-                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#4E60EC] text-[10px] font-bold text-white">
+              <div className="flex items-center gap-1.5 rounded-full border border-hairline bg-surface py-0.5 pl-0.5 pr-1">
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-[10px] font-bold text-white">
                   {(me?.display_name ?? "?").slice(0, 1).toUpperCase()}
                 </span>
                 <span className="text-xs font-medium">{me?.display_name}</span>
                 <button
                   onClick={() => api("/auth/logout", { method: "POST" }).finally(onAuthChanged)}
-                  className="rounded-full p-1 text-neutral-400 hover:bg-black/5 hover:text-[#171826]"
-                  title="Sign out"
+                  className="rounded-full p-1 text-ink-3 hover:bg-hover hover:text-ink"
+                  title={tr("退出登录", "Sign out")}
                 >
                   <LogOut className="h-3.5 w-3.5" />
                 </button>
@@ -633,16 +670,17 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           </div>
         </header>
 
-        <div className="mora-scroll flex gap-1 overflow-x-auto px-4 pb-2 text-xs md:hidden">
-          {nav.map((n) => (
+        <div className="mora-scroll flex items-center gap-1 overflow-x-auto px-4 pb-2 text-xs md:hidden">
+          {[...nav, { id: "compute" as NavSection, label: tr("设置", "Settings") }].map((n) => (
             <button
               key={n.id}
               onClick={() => go(n.id)}
-              className={`shrink-0 rounded-lg px-2.5 py-1 font-medium ${section === n.id ? "bg-[#171826] text-white" : "text-neutral-600"}`}
+              className={`shrink-0 rounded-lg px-2.5 py-1 font-medium ${section === n.id ? "bg-ink text-canvas" : "text-ink-2"}`}
             >
               {n.label}
             </button>
           ))}
+          <ThemeLangDock className="ml-1 shrink-0" />
         </div>
 
         {isTimeline || section === "trash" ? (
@@ -663,8 +701,14 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 active={!lightbox}
                 header={timelineHeader}
                 emptyState={
-                  <div className="rounded-3xl border border-dashed border-black/10 bg-white py-20 text-center text-xs text-neutral-500">
-                    {loadingItems ? "Loading timeline…" : section === "photos" ? "No photos yet — drop files anywhere or rescan a vault." : "Nothing here yet."}
+                  <div className="rounded-3xl border border-dashed border-hairline-strong bg-surface py-20 text-center text-xs text-ink-2">
+                    {loadingItems
+                      ? tr("正在加载时间线…", "Loading timeline…")
+                      : section === "photos"
+                        ? tr("还没有照片 — 把文件拖到任意位置，或重新扫描图库。", "No photos yet — drop files anywhere or rescan a vault.")
+                        : section === "archive"
+                          ? tr("没有隐藏的照片。在照片上点「隐藏」即可把它移出时间线。", "Nothing hidden. Use Hide on a photo to keep it off the timeline.")
+                          : tr("这里还什么都没有。", "Nothing here yet.")}
                   </div>
                 }
                 onOpen={(_, i) => setLightbox({ ids: visibleItems.map((x) => x.id), index: i, nonce: 0 })}
@@ -676,12 +720,15 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 onUpload={section === "photos" && !readOnly ? upload : undefined}
                 onTripClick={openTrip}
                 onSelectionChange={setSelection}
+                onDownload={(it) => downloadItems([it])}
+                onToggleHide={readOnly ? undefined : (it) => setHidden([it], !isHiddenView)}
+                isHiddenView={isHiddenView}
                 renderBatchBar={(sel, clear) => (
                   <BatchBar
                     selected={sel}
                     albums={albums}
                     clipLabel={clip?.label}
-                    archived={section === "archive"}
+                    hiddenView={isHiddenView}
                     onClear={clear}
                     curate={
                       <CurateWithAI
@@ -692,21 +739,21 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                         onOpenSettings={() => go("compute")}
                       />
                     }
+                    onDownload={() => downloadItems(sel)}
                     onFavorite={async () => {
                       const n = await batch("favorite", sel.map((s) => s.id));
-                      notify(`Favorited ${n}`);
+                      notify(tr(`已收藏 ${n} 张`, `Favorited ${n}`));
                       loadTimeline();
                     }}
                     onAlbum={async (album) => {
                       const n = await batch("add_to_album", sel.map((s) => s.id), { album_id: album.id });
-                      notify(`Added ${n} to “${album.title}”`);
+                      notify(tr(`已将 ${n} 张加入「${album.title}」`, `Added ${n} to “${album.title}”`));
                       refreshAll();
                     }}
                     onPaste={() => pasteRecipe(sel)}
-                    onArchive={async () => {
-                      await batch(section === "archive" ? "unarchive" : "archive", sel.map((s) => s.id));
-                      loadTimeline();
-                      refreshStats();
+                    onToggleHide={() => {
+                      setHidden(sel, !isHiddenView);
+                      clear();
                     }}
                     onTrash={() => {
                       trash(sel);
@@ -757,7 +804,11 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                       method: "POST",
                     });
                     setVision(vs);
-                    notify(vs.total ? `GPU indexing ${vs.total.toLocaleString()} photos` : "Everything is already indexed");
+                    notify(
+                      vs.total
+                        ? tr(`GPU 正在索引 ${vs.total.toLocaleString(locale)} 张照片`, `GPU indexing ${vs.total.toLocaleString(locale)} photos`)
+                        : tr("所有照片都已索引", "Everything is already indexed")
+                    );
                   }}
                   onToast={notify}
                 />
@@ -821,13 +872,14 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
 
       {/* Toasts */}
       {undo && (
-        <div className="mora-toast fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-2xl bg-[#171826] py-2 pl-4 pr-2 text-xs text-white shadow-2xl">
+        <div className="mora-toast fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-2xl bg-[var(--bar-bg)] py-2 pl-4 pr-2 text-xs text-[var(--bar-fg)] shadow-2xl">
           <Trash2 className="h-3.5 w-3.5 text-white/60" />
           <span>
-            已移入共享回收站{undo.count > 1 ? ` · ${undo.count} 张` : ""}
+            {tr("已移入共享回收站", "Moved to shared Trash")}
+            {undo.count > 1 ? tr(` · ${undo.count} 张`, ` · ${undo.count} items`) : ""}
           </span>
           <button onClick={doUndo} className="rounded-lg bg-white/12 px-2.5 py-1 font-semibold hover:bg-white/20">
-            撤销 <span className="ml-1 font-normal text-white/50">⌘Z</span>
+            {tr("撤销", "Undo")} <span className="ml-1 font-normal text-white/50">{isMac ? "⌘Z" : "Ctrl+Z"}</span>
           </button>
           <button onClick={() => setUndo(null)} className="rounded-lg p-1 text-white/40 hover:text-white">
             <X className="h-3.5 w-3.5" />
@@ -837,7 +889,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       {toast && (
         <div
           key={toast.id}
-          className={`mora-toast fixed left-1/2 z-[70] max-w-[90vw] -translate-x-1/2 truncate rounded-2xl bg-white px-4 py-2.5 text-xs text-[#171826] shadow-xl ring-1 ring-black/8 ${
+          className={`mora-toast fixed left-1/2 z-[70] max-w-[90vw] -translate-x-1/2 truncate rounded-2xl bg-surface px-4 py-2.5 text-xs text-ink shadow-xl ring-1 ring-hairline-strong ${
             undo ? "bottom-20" : "bottom-6"
           }`}
         >
@@ -854,43 +906,57 @@ function BatchBar({
   selected,
   albums,
   clipLabel,
-  archived,
+  hiddenView,
   curate,
   onClear,
+  onDownload,
   onFavorite,
   onAlbum,
   onPaste,
-  onArchive,
+  onToggleHide,
   onTrash,
 }: {
   selected: TimelineItem[];
   albums: Album[];
   clipLabel?: string;
-  archived: boolean;
+  hiddenView: boolean;
   curate: React.ReactNode;
   onClear: () => void;
+  onDownload: () => void;
   onFavorite: () => void;
   onAlbum: (a: Album) => void;
   onPaste: () => void;
-  onArchive: () => void;
+  onToggleHide: () => void;
   onTrash: () => void;
 }) {
+  const { tr } = useI18n();
   const [albumsOpen, setAlbumsOpen] = useState(false);
-  const btn = "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 transition hover:bg-white/12";
+  const btn = "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 transition hover:bg-white/12";
   return (
-    <div className="mora-toast absolute bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-2xl bg-[#141724]/95 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur-md">
-      <span className="mr-1 px-1 font-semibold tabular-nums text-[#FFA563]">{selected.length}</span>
-      {curate}
-      <button onClick={onFavorite} className={`mora-mutate ${btn}`}>
-        <Heart className="h-3.5 w-3.5" /> Favorite
+    <div className="mora-toast absolute bottom-5 left-1/2 z-40 flex w-max max-w-[calc(100%-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-2xl bg-[var(--bar-bg)] px-2.5 py-2 text-xs text-[var(--bar-fg)] shadow-2xl ring-1 ring-white/10 backdrop-blur-md">
+      <span className="mr-1 shrink-0 whitespace-nowrap px-1.5 font-semibold tabular-nums">{tr(`已选 ${selected.length} 张`, `${selected.length} selected`)}</span>
+      <button
+        onClick={onDownload}
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 font-semibold text-[#161722] transition hover:bg-white/90"
+        title={tr("下载原文件", "Download originals")}
+      >
+        <Download className="h-3.5 w-3.5" /> {tr("下载", "Download")}
       </button>
-      <div className="mora-mutate relative">
+      <button
+        onClick={onToggleHide}
+        className="mora-mutate inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#FFA563]/40 bg-[#FFA563]/15 px-2.5 py-1.5 font-medium text-[#FFC696] transition hover:bg-[#FFA563]/25"
+      >
+        {hiddenView ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+        {hiddenView ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}
+      </button>
+      <span className="mx-1 h-4 w-px shrink-0 bg-white/15" />
+      <div className="mora-mutate relative shrink-0">
         <button onClick={() => setAlbumsOpen((v) => !v)} className={btn}>
-          <FolderPlus className="h-3.5 w-3.5" /> Album
+          <FolderPlus className="h-3.5 w-3.5" /> {tr("相册", "Album")}
         </button>
         {albumsOpen && (
-          <div className="absolute bottom-10 left-0 max-h-60 w-56 overflow-y-auto rounded-xl bg-[#1B1F30] p-1 shadow-xl">
-            {albums.length === 0 && <div className="px-2.5 py-2 text-white/45">No albums yet</div>}
+          <div className="absolute bottom-full left-0 z-50 mb-2 max-h-60 w-56 overflow-y-auto rounded-xl border border-white/10 bg-[#1A1C24] p-1 text-white shadow-xl">
+            {albums.length === 0 && <div className="px-2.5 py-2 text-white/45">{tr("还没有相册", "No albums yet")}</div>}
             {albums.map((a) => (
               <button
                 key={a.id}
@@ -906,18 +972,19 @@ function BatchBar({
           </div>
         )}
       </div>
+      <button onClick={onFavorite} className={`mora-mutate ${btn}`}>
+        <Heart className="h-3.5 w-3.5" /> {tr("收藏", "Favorite")}
+      </button>
+      <span className="shrink-0">{curate}</span>
       {clipLabel && (
-        <button onClick={onPaste} className={`mora-mutate ${btn} text-[#FFC9A0]`} title="Paste recipe as Virtual Copies (⌘V)">
+        <button onClick={onPaste} className={`mora-mutate ${btn} text-[#FFC9A0]`} title={tr("粘贴配方为虚拟副本 (⌘V)", "Paste recipe as Virtual Copies (⌘V)")}>
           <ClipboardPaste className="h-3.5 w-3.5" /> {clipLabel}
         </button>
       )}
-      <button onClick={onArchive} className={`mora-mutate ${btn}`}>
-        <Archive className="h-3.5 w-3.5" /> {archived ? "Unarchive" : "Archive"}
-      </button>
-      <button onClick={onTrash} className={`mora-mutate ${btn} text-[#FFA7A2]`} title="Move to Shared Trash (⌫)">
+      <button onClick={onTrash} className={`mora-mutate ${btn} text-[#FFA7A2]`} title={tr("移入共享回收站 (⌫)", "Move to shared Trash (⌫)")}>
         <Trash2 className="h-3.5 w-3.5" />
       </button>
-      <button onClick={onClear} className="ml-1 rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white">
+      <button onClick={onClear} className="ml-0.5 shrink-0 rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white" title={tr("取消选择 (Esc)", "Clear selection (Esc)")}>
         <X className="h-4 w-4" />
       </button>
     </div>

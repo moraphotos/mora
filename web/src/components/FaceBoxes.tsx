@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AssetDetection, EntityCluster } from "../types";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 
 /**
  * Detected face / pet boxes over the photo (normalized x1,y1,x2,y2). Clicking a box opens an
@@ -17,6 +18,7 @@ export function FaceBoxes({
   onChanged: () => void;
   onToast: (msg: string) => void;
 }) {
+  const { tr } = useI18n();
   const [detections, setDetections] = useState<AssetDetection[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
   const [entities, setEntities] = useState<EntityCluster[]>([]);
@@ -60,7 +62,7 @@ export function FaceBoxes({
     <div className="pointer-events-none absolute inset-0 z-10" onClick={(e) => e.stopPropagation()}>
       {detections.map((d) => {
         const [x1, y1, x2, y2] = d.bbox;
-        const label = d.entity_name ?? (d.kind === "person" ? "Unnamed" : d.label);
+        const label = d.entity_name ?? (d.kind === "person" ? tr("未命名", "Unnamed") : d.label);
         return (
           <button
             key={d.id}
@@ -79,7 +81,7 @@ export function FaceBoxes({
       })}
       {open && (
         <div
-          className="pointer-events-auto absolute z-20 w-56 space-y-2 rounded-xl bg-[#1B1F30]/95 p-2.5 text-xs text-white shadow-2xl ring-1 ring-white/10 backdrop-blur"
+          className="pointer-events-auto absolute z-20 w-56 space-y-2 rounded-xl border border-white/10 bg-[#14161D]/95 p-2.5 text-xs text-white shadow-2xl backdrop-blur"
           style={{
             left: `${Math.min(open.bbox[0] * 100, 70)}%`,
             // Below the box in the upper half, above it in the lower half, so the photo never clips it.
@@ -89,15 +91,15 @@ export function FaceBoxes({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (name.trim()) patch({ new_name: name.trim() }, `已标记为「${name.trim()}」`);
+              if (name.trim()) patch({ new_name: name.trim() }, tr(`已标记为「${name.trim()}」`, `Tagged as “${name.trim()}”`));
             }}
           >
             <input
               autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={open.kind === "person" ? "Who is this?" : "Pet's name"}
-              className="w-full rounded-lg border border-white/12 bg-black/30 px-2.5 py-1.5 outline-none placeholder-white/30 focus:border-white/30"
+              placeholder={open.kind === "person" ? tr("这是谁？输入名字后回车", "Who is this? Type and press Enter") : tr("宠物的名字", "Pet's name")}
+              className="w-full rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 outline-none placeholder-white/30 focus:border-white/25"
             />
           </form>
           <div className="mora-scroll max-h-40 overflow-y-auto">
@@ -107,7 +109,7 @@ export function FaceBoxes({
               .map((e) => (
                 <button
                   key={e.id}
-                  onClick={() => patch({ entity_id: e.id }, `已归入「${e.name ?? "Unnamed"}」`)}
+                  onClick={() => patch({ entity_id: e.id }, tr(`已归入「${e.name ?? "未命名"}」`, `Moved to “${e.name ?? "Unnamed"}”`))}
                   className="flex w-full items-center gap-2 rounded-lg px-1.5 py-1 text-left hover:bg-white/10"
                 >
                   {e.cover_detection_id ? (
@@ -115,17 +117,20 @@ export function FaceBoxes({
                   ) : (
                     <span className="h-6 w-6 rounded-full bg-white/10" />
                   )}
-                  <span className="truncate">{e.name ?? (e.kind === "person" ? "Unnamed" : `Unnamed ${e.species}`)}</span>
+                  <span className="truncate">{e.name ?? (e.kind === "person" ? tr("未命名", "Unnamed") : tr(`未命名${e.species}`, `Unnamed ${e.species}`))}</span>
                   <span className="ml-auto text-[10px] text-white/35">{e.asset_count}</span>
                 </button>
               ))}
           </div>
           {open.entity_id && (
             <button
-              onClick={() => patch({ exclude_entity_id: open.entity_id }, `不是「${open.entity_name ?? "this cluster"}」· 已排除`)}
-              className="w-full rounded-lg border border-white/12 py-1 text-white/70 hover:bg-white/8"
+              onClick={() => patch(
+                  { exclude_entity_id: open.entity_id },
+                  tr(`不是「${open.entity_name ?? "这一组"}」· 已排除`, `Not “${open.entity_name ?? "this cluster"}” · excluded`)
+                )}
+              className="w-full rounded-lg border border-white/10 py-1 text-white/70 hover:bg-white/[0.08]"
             >
-              Not {open.entity_name ?? "this cluster"}
+              {tr(`不是「${open.entity_name ?? "这一组"}」`, `Not ${open.entity_name ?? "this cluster"}`)}
             </button>
           )}
         </div>

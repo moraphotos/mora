@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import { MapPin } from "lucide-react";
 import { Asset, formatCamera } from "../types";
+import { useI18n } from "../i18n";
 
 interface MapViewProps {
   onOpenAsset: (asset: Asset, list: Asset[]) => void;
 }
 
 export function MapView({ onOpenAsset }: MapViewProps) {
+  const { tr, locale } = useI18n();
   const [geoAssets, setGeoAssets] = useState<Asset[]>([]);
   const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null);
   const mapElRef = useRef<HTMLDivElement | null>(null);
@@ -80,39 +82,42 @@ export function MapView({ onOpenAsset }: MapViewProps) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-2">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Places &amp; World Map</h1>
-          <p className="mt-0.5 text-xs text-neutral-500">
-            {geoAssets.length} geotagged photos plotted automatically from EXIF GPS coordinates.
+          <h1 className="text-xl font-semibold tracking-tight text-ink">{tr("地点与世界地图", "Places & World Map")}</h1>
+          <p className="mt-0.5 text-xs text-ink-3">
+            {tr(
+              `${geoAssets.length.toLocaleString(locale)} 张带定位的照片，按 EXIF GPS 坐标自动标在地图上。`,
+              `${geoAssets.length.toLocaleString(locale)} geotagged photos plotted automatically from EXIF GPS coordinates.`,
+            )}
           </p>
         </div>
       </div>
 
-      <div className="relative overflow-hidden rounded-3xl border border-black/10 bg-white shadow-xs">
+      <div className="relative overflow-hidden rounded-3xl border border-hairline bg-surface shadow-xs">
         <div ref={mapElRef} className="h-[580px] w-full" />
 
         {selectedAsset && (
-          <div className="absolute bottom-4 left-4 z-[400] flex w-80 items-center gap-3 rounded-2xl border border-black/10 bg-white/95 p-3 shadow-xl backdrop-blur">
+          <div className="absolute bottom-4 left-4 z-[400] flex w-80 items-center gap-3 rounded-2xl border border-hairline bg-surface/95 p-3 text-ink shadow-xl backdrop-blur">
             <img
               src={`/api/v1/assets/${selectedAsset.id}/thumb?size=480`}
               alt={selectedAsset.rel_path}
               className="h-16 w-20 shrink-0 rounded-xl object-cover"
             />
             <div className="min-w-0 flex-1 text-xs">
-              <div className="truncate font-semibold text-[#171826]">
+              <div className="truncate font-semibold text-ink">
                 {selectedAsset.rel_path.split("/").pop()}
               </div>
-              <div className="mt-0.5 flex items-center gap-1 text-[11px] text-neutral-500">
-                <MapPin className="h-3 w-3 text-[#FF6B63]" />
+              <div className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-3">
+                <MapPin className="h-3 w-3 text-danger" />
                 {selectedAsset.latitude?.toFixed(4)}, {selectedAsset.longitude?.toFixed(4)}
               </div>
-              <div className="mt-0.5 text-[10px] text-neutral-400">
+              <div className="mt-0.5 text-[10px] text-ink-3">
                 {formatCamera(selectedAsset)}
               </div>
               <button
                 onClick={() => onOpenAsset(selectedAsset, geoAssets)}
-                className="mt-1.5 rounded-lg bg-[#4E60EC] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-[#3f4fd6]"
+                className="mt-1.5 rounded-lg bg-accent px-2.5 py-1 text-[11px] font-medium text-white transition hover:opacity-90"
               >
-                Open in Darkroom →
+                {tr("在暗房中打开 →", "Open in Darkroom →")}
               </button>
             </div>
           </div>
@@ -130,7 +135,7 @@ export function MapView({ onOpenAsset }: MapViewProps) {
                   mapRef.current.flyTo([a.latitude, a.longitude], 11, { duration: 0.8 });
                 }
               }}
-              className="flex shrink-0 items-center gap-2 rounded-xl border border-black/8 bg-white p-1.5 pr-3 text-left text-xs hover:border-[#4E60EC]/40"
+              className="flex shrink-0 items-center gap-2 rounded-xl border border-hairline bg-surface p-1.5 pr-3 text-left text-xs text-ink transition hover:border-accent/40"
             >
               <img
                 src={`/api/v1/assets/${a.id}/thumb?size=480`}
@@ -141,7 +146,7 @@ export function MapView({ onOpenAsset }: MapViewProps) {
                 <div className="max-w-[130px] truncate font-medium">
                   {a.rel_path.split("/")[0]}
                 </div>
-                <div className="text-[10px] text-neutral-400">
+                <div className="text-[10px] text-ink-3">
                   {a.latitude?.toFixed(2)}, {a.longitude?.toFixed(2)}
                 </div>
               </div>

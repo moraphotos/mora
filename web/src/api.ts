@@ -77,8 +77,30 @@ export function downloadBlob(blob: Blob, filename: string) {
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
+  a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/** Trigger a native browser download for a media URL. */
+export function downloadUrl(url: string, filename?: string) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename || "";
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+/** Trigger sequential original downloads for one or more assets (staggered so browsers don't drop batch downloads). */
+export function downloadAssets(items: { id: string; original_filename?: string }[], share?: string) {
+  items.forEach((item, idx) => {
+    const run = () => downloadUrl(media.original(item.id, share), item.original_filename);
+    if (idx === 0) run();
+    else setTimeout(run, idx * 220);
+  });
 }
 
 export function formatBytes(n: number): string {

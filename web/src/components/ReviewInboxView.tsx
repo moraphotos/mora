@@ -4,6 +4,9 @@ import { ReviewProposal } from "../types";
 import { api, isTyping, media } from "../api";
 import { prettyStock } from "../darkroom";
 import { WebGLLutCanvas } from "./WebGLLutCanvas";
+import { useI18n } from "../i18n";
+
+type Tr = (zh: string, en: string) => string;
 
 interface ReviewInboxViewProps {
   reviews: ReviewProposal[];
@@ -14,34 +17,42 @@ interface ReviewInboxViewProps {
   onToast: (msg: string) => void;
 }
 
-const KIND_TITLE: Record<string, string> = {
-  keep_or_drop: "Red-Circle Contact Sheet",
-  story_album: "Story Album",
-  film_recommendation: "Film Roll",
-  add_tags: "Add Tags",
-  set_caption: "Caption",
-  apply_recipe: "Film Recipe",
-  create_album: "Album",
-  suggest_trash: "Trash Candidates",
+const KIND_TITLE: Record<string, [string, string]> = {
+  keep_or_drop: ["红圈样张", "Red-Circle Contact Sheet"],
+  story_album: ["故事相册", "Story Album"],
+  film_recommendation: ["胶片推荐", "Film Roll"],
+  add_tags: ["添加标签", "Add Tags"],
+  set_caption: ["描述", "Caption"],
+  apply_recipe: ["胶片配方", "Film Recipe"],
+  create_album: ["相册", "Album"],
+  suggest_trash: ["建议删除", "Trash Candidates"],
 };
+
+const kindTitle = (kind: string, tr: Tr) => (KIND_TITLE[kind] ? tr(...KIND_TITLE[kind]) : kind);
 
 const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const str = (v: unknown, d = "") => (typeof v === "string" ? v : d);
 
-function approveLabel(r: ReviewProposal): string {
+function approveLabel(r: ReviewProposal, tr: Tr): string {
   switch (r.kind) {
-    case "keep_or_drop":
-      return `移入回收站 ${ids(r.payload.drop_ids).length || r.target_asset_ids.length} 张`;
+    case "keep_or_drop": {
+      const n = ids(r.payload.drop_ids).length || r.target_asset_ids.length;
+      return tr(`${n} 张移入回收站`, `Move ${n} to Trash`);
+    }
     case "story_album":
-      return "建相册";
-    case "film_recommendation":
-      return `装 ${prettyStock(str(r.payload.stock, "kodak_portra_400"))}`;
+      return tr("建相册", "Create album");
+    case "film_recommendation": {
+      const stock = prettyStock(str(r.payload.stock, "kodak_portra_400"));
+      return tr(`装上 ${stock}`, `Load ${stock}`);
+    }
     default:
-      return "Approve";
+      return tr("批准", "Approve");
   }
 }
 
 export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onToast }: ReviewInboxViewProps) {
+  const { tr, locale } = useI18n();
+  const n = (v: number) => v.toLocaleString(locale);
   const [scanning, setScanning] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -59,12 +70,19 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
     setBusy(true);
     try {
       await api(`/reviews/${proposal.id}/resolve`, { body: { actor_user_id: activeUserId, approve } });
-      if (!approve) onToast(`已跳过 · ${KIND_TITLE[proposal.kind] ?? proposal.kind}`);
-      else if (proposal.kind === "keep_or_drop") onToast(`${ids(proposal.payload.drop_ids).length} 张移入共享回收站 · 30 天内可恢复`);
-      else if (proposal.kind === "story_album") onToast(`已建相册「${str(proposal.payload.title, "Story")}」`);
-      else if (proposal.kind === "film_recommendation")
-        onToast(`已为 ${proposal.target_asset_ids.length} 张装上 ${prettyStock(str(proposal.payload.stock))} · 虚拟副本`);
-      else onToast(`Applied ${KIND_TITLE[proposal.kind] ?? proposal.kind} to ${proposal.target_asset_ids.length} photo(s)`);
+      const kind = kindTitle(proposal.kind, tr);
+      const count = n(proposal.target_asset_ids.length);
+      if (!approve) onToast(tr(`已跳过：${kind}`, `Skipped · ${kind}`));
+      else if (proposal.kind === "keep_or_drop") {
+        const d = n(ids(proposal.payload.drop_ids).length);
+        onToast(tr(`${d} 张已移入共享回收站，30 天内可恢复`, `${d} moved to Shared Trash · restorable for 30 days`));
+      } else if (proposal.kind === "story_album") {
+        const t = str(proposal.payload.title, tr("故事", "Story"));
+        onToast(tr(`已建相册「${t}」`, `Created album “${t}”`));
+      } else if (proposal.kind === "film_recommendation") {
+        const stock = prettyStock(str(proposal.payload.stock));
+        onToast(tr(`已为 ${count} 张照片装上 ${stock}（虚拟副本）`, `Loaded ${stock} on ${count} photos as virtual copies`));
+      } else onToast(tr(`已对 ${count} 张照片应用“${kind}”`, `Applied ${kind} to ${count} photo(s)`));
       await onRefresh();
     } catch (e) {
       onToast((e as Error).message);
@@ -93,7 +111,11 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
     setScanning(true);
     try {
       const created = await api<ReviewProposal[]>("/agent/curate", { method: "POST" });
-      onToast(created.length ? `${created.length} new proposal(s)` : "Nothing to propose — index the library with GPU Vision first");
+      onToast(
+        created.length
+          ? tr(`生成了 ${n(created.length)} 条新提议`, `${n(created.length)} new proposal(s)`)
+          : tr("暂时没有可提议的内容，请先用 GPU 视觉索引整理图库", "Nothing to propose — index the library with GPU Vision first"),
+      );
       await onRefresh();
     } catch (e) {
       onToast((e as Error).message);
@@ -106,52 +128,60 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">Review Inbox</h1>
-          <p className="mt-0.5 text-xs text-neutral-500">
-            Curators and agents propose; nothing changes until you approve. <Kbd>A</Kbd> approve · <Kbd>R</Kbd> skip · <Kbd>←</Kbd>
-            <Kbd>→</Kbd> browse
+          <h1 className="text-xl font-semibold tracking-tight text-ink">{tr("审阅箱", "Review Inbox")}</h1>
+          <p className="mt-0.5 text-xs text-ink-3">
+            {tr("选片助手和插件只提议，你批准之前什么都不会改。", "Curators and agents propose; nothing changes until you approve.")} <Kbd>A</Kbd>{" "}
+            {tr("批准", "approve")} · <Kbd>R</Kbd> {tr("跳过", "skip")} · <Kbd>←</Kbd>
+            <Kbd>→</Kbd> {tr("翻看", "browse")}
           </p>
         </div>
         <button
           disabled={scanning}
           onClick={runLocalScan}
-          className="mora-mutate rounded-xl border border-black/10 bg-white px-3.5 py-2 text-xs font-medium hover:bg-neutral-50 disabled:opacity-50"
+          className="mora-mutate rounded-xl border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition hover:bg-hover disabled:opacity-50"
         >
-          {scanning ? "Scanning…" : "Local quick scan"}
+          {scanning ? tr("扫描中…", "Scanning…") : tr("本地快速扫描", "Local quick scan")}
         </button>
       </div>
 
       {!current ? (
-        <div className="rounded-2xl border border-dashed border-black/10 bg-white py-14 text-center text-xs text-neutral-400">
-          <Inbox className="mx-auto mb-2 h-6 w-6 text-neutral-300" />
-          Inbox clear. Open a trip, album or selection and choose “交给 Mora 选片”.
+        <div className="rounded-2xl border border-dashed border-hairline-strong bg-surface py-14 text-center text-xs text-ink-3">
+          <Inbox className="mx-auto mb-2 h-6 w-6 text-ink-3" />
+          {tr("审阅箱已清空。打开一趟旅行、一个相册或一组选中的照片，点“交给 Mora 选片”。", "Inbox clear. Open a trip, album or selection and choose “Curate with AI”.")}
         </div>
       ) : (
         <section className="space-y-3">
-          <div className="flex items-center justify-between text-xs text-neutral-500">
-            <span>
-              {Math.min(cursor, pending.length - 1) + 1} / {pending.length} awaiting
+          <div className="flex items-center justify-between text-xs text-ink-3">
+            <span className="tabular-nums">
+              {tr(
+                `第 ${Math.min(cursor, pending.length - 1) + 1} / ${pending.length} 条待审`,
+                `${Math.min(cursor, pending.length - 1) + 1} / ${pending.length} awaiting`,
+              )}
             </span>
             <span className="flex gap-1">
-              <button disabled={cursor === 0} onClick={() => setCursor((c) => c - 1)} className="rounded-lg border border-black/10 bg-white p-1.5 disabled:opacity-30">
+              <button
+                disabled={cursor === 0}
+                onClick={() => setCursor((c) => c - 1)}
+                className="rounded-lg border border-hairline bg-surface p-1.5 text-ink transition hover:bg-hover disabled:opacity-30"
+              >
                 <ChevronLeft className="h-3.5 w-3.5" />
               </button>
               <button
                 disabled={cursor >= pending.length - 1}
                 onClick={() => setCursor((c) => c + 1)}
-                className="rounded-lg border border-black/10 bg-white p-1.5 disabled:opacity-30"
+                className="rounded-lg border border-hairline bg-surface p-1.5 text-ink transition hover:bg-hover disabled:opacity-30"
               >
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
             </span>
           </div>
 
-          <article key={current.id} className="overflow-hidden rounded-2xl border border-black/8 bg-white">
+          <article key={current.id} className="overflow-hidden rounded-2xl border border-hairline bg-surface text-ink">
             <header className="flex flex-wrap items-baseline justify-between gap-2 px-5 pt-4">
-              <h2 className="text-sm font-semibold">{KIND_TITLE[current.kind] ?? current.kind}</h2>
-              <span className="text-[11px] text-neutral-400">{current.created_by_plugin_id}</span>
+              <h2 className="text-sm font-semibold">{kindTitle(current.kind, tr)}</h2>
+              <span className="text-[11px] text-ink-3">{current.created_by_plugin_id}</span>
             </header>
-            <p className="px-5 pt-1 text-xs text-neutral-600">{current.rationale}</p>
+            <p className="px-5 pt-1 text-xs text-ink-2">{current.rationale}</p>
             <div className="px-5 py-4">
               {current.kind === "keep_or_drop" ? (
                 <RedCircleSheet p={current} />
@@ -163,20 +193,20 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
                 <LegacyPreview p={current} />
               )}
             </div>
-            <footer className="mora-mutate flex justify-end gap-2 border-t border-black/6 bg-[#FDFBF8] px-5 py-3">
+            <footer className="mora-mutate flex justify-end gap-2 border-t border-hairline bg-surface-2 px-5 py-3">
               <button
                 disabled={busy}
                 onClick={() => resolve(current, false)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-black/12 bg-white px-3.5 py-2 text-xs font-medium text-neutral-700 hover:bg-neutral-50 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-hairline-strong bg-surface px-3.5 py-2 text-xs font-medium text-ink-2 transition hover:bg-hover hover:text-ink disabled:opacity-50"
               >
-                <X className="h-3.5 w-3.5" /> Skip <Kbd>R</Kbd>
+                <X className="h-3.5 w-3.5" /> {tr("跳过", "Skip")} <Kbd>R</Kbd>
               </button>
               <button
                 disabled={busy}
                 onClick={() => resolve(current, true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#171826] px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 disabled:opacity-50"
               >
-                <Check className="h-3.5 w-3.5" /> {approveLabel(current)} <Kbd dark>A</Kbd>
+                <Check className="h-3.5 w-3.5" /> {approveLabel(current, tr)} <Kbd inverted>A</Kbd>
               </button>
             </footer>
           </article>
@@ -185,16 +215,20 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
 
       {resolved.length > 0 && (
         <section className="space-y-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-neutral-500">History</h2>
-          <div className="divide-y divide-black/6 rounded-2xl border border-black/8 bg-white px-4">
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-ink-3">{tr("历史", "History")}</h2>
+          <div className="divide-y divide-hairline rounded-2xl border border-hairline bg-surface px-4 text-ink">
             {resolved.map((r) => (
               <div key={r.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
                 <div className="min-w-0 truncate">
-                  <span className="font-medium">{KIND_TITLE[r.kind] ?? r.kind}</span>
-                  <span className="ml-2 text-neutral-500">{r.rationale}</span>
+                  <span className="font-medium">{kindTitle(r.kind, tr)}</span>
+                  <span className="ml-2 text-ink-3">{r.rationale}</span>
                 </div>
-                <span className={`shrink-0 text-[11px] ${r.status === "approved" ? "text-emerald-700" : "text-neutral-400"}`}>
-                  {r.status === "approved" ? "Approved" : "Skipped"}
+                <span
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                    r.status === "approved" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-hover text-ink-3"
+                  }`}
+                >
+                  {r.status === "approved" ? tr("已批准", "Approved") : tr("已跳过", "Skipped")}
                 </span>
               </div>
             ))}
@@ -205,9 +239,9 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
   );
 }
 
-function Kbd({ children, dark }: { children: React.ReactNode; dark?: boolean }) {
+function Kbd({ children, inverted }: { children: React.ReactNode; inverted?: boolean }) {
   return (
-    <kbd className={`mx-0.5 rounded px-1 font-mono text-[10px] ${dark ? "bg-white/15 text-white/80" : "bg-black/[0.06] text-neutral-500"}`}>{children}</kbd>
+    <kbd className={`mx-0.5 rounded px-1 font-mono text-[10px] ${inverted ? "bg-canvas/20 text-canvas/80" : "bg-hover text-ink-3"}`}>{children}</kbd>
   );
 }
 
@@ -218,7 +252,7 @@ function RedCircleSheet({ p }: { p: ReviewProposal }) {
     ? (p.payload.groups as { keep_ids?: unknown; drop_ids?: unknown; rationale?: unknown }[])
     : [{ keep_ids: p.payload.keep_ids, drop_ids: p.payload.drop_ids ?? p.target_asset_ids }];
   return (
-    <div className="space-y-2 rounded-lg bg-[#16130F] p-3">
+    <div className="space-y-2 rounded-lg border border-hairline bg-[#16130F] p-3">
       {groups.map((g, gi) => {
         const keep = ids(g.keep_ids);
         const drop = ids(g.drop_ids);
@@ -258,22 +292,25 @@ function RedCircleSheet({ p }: { p: ReviewProposal }) {
 /* ------------------------------------------------------------------ story_album */
 
 function StoryAlbum({ p }: { p: ReviewProposal }) {
+  const { tr, locale } = useI18n();
   const picks = ids(p.payload.asset_ids).length ? ids(p.payload.asset_ids) : p.target_asset_ids;
   const cover = str(p.payload.cover_asset_id) || picks[0];
   return (
     <div className="space-y-2">
       {cover && (
-        <div className="relative overflow-hidden rounded-xl bg-neutral-900">
+        <div className="relative overflow-hidden rounded-xl border border-hairline bg-neutral-900">
           <img src={media.thumb(cover, 1440)} alt="" className="max-h-80 w-full object-cover" />
           <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-4 pb-3 pt-10">
-            <div className="text-lg font-semibold text-white">{str(p.payload.title, "Story")}</div>
-            <div className="text-[11px] text-white/70">{picks.length} photos</div>
+            <div className="text-lg font-semibold text-white">{str(p.payload.title, tr("故事", "Story"))}</div>
+            <div className="text-[11px] text-white/70">
+              {tr(`${picks.length.toLocaleString(locale)} 张照片`, `${picks.length.toLocaleString(locale)} photos`)}
+            </div>
           </div>
         </div>
       )}
       <div className="mora-scroll flex gap-1 overflow-x-auto">
         {picks.map((id) => (
-          <img key={id} src={media.thumb(id, 240)} alt="" className={`h-14 w-auto min-w-[2.5rem] shrink-0 rounded object-cover ${id === cover ? "ring-2 ring-[#171826]" : ""}`} />
+          <img key={id} src={media.thumb(id, 240)} alt="" className={`h-14 w-auto min-w-[2.5rem] shrink-0 rounded object-cover ${id === cover ? "ring-2 ring-accent" : ""}`} />
         ))}
       </div>
     </div>
@@ -283,6 +320,7 @@ function StoryAlbum({ p }: { p: ReviewProposal }) {
 /* ------------------------------------------------------------------ film_recommendation */
 
 function FilmRoll({ p }: { p: ReviewProposal }) {
+  const { tr } = useI18n();
   const stock = str(p.payload.stock, "kodak_portra_400");
   const alternatives = ids(p.payload.alternatives);
   const [preview, setPreview] = useState<string | null>(null);
@@ -292,25 +330,27 @@ function FilmRoll({ p }: { p: ReviewProposal }) {
   const live = preview ?? stock;
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-3 gap-1.5 rounded-lg bg-[#16130F] p-2">
+      <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-hairline bg-[#16130F] p-2">
         {frames.map((id) => (
           <FilmFrame key={id} id={id} stock={live} />
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className="rounded-md bg-[#171826] px-2 py-1 font-medium text-white">{prettyStock(stock)}</span>
+        <span className="rounded-md bg-ink px-2 py-1 font-medium text-canvas">{prettyStock(stock)}</span>
         {alternatives.map((a) => (
           <span
             key={a}
             onMouseEnter={() => setPreview(a)}
             onMouseLeave={() => setPreview(null)}
-            className="cursor-default rounded-md border border-black/10 px-2 py-1 text-neutral-600 hover:border-black/30"
+            className="cursor-default rounded-md border border-hairline px-2 py-1 text-ink-2 transition hover:border-hairline-strong hover:text-ink"
           >
             {prettyStock(a)}
           </span>
         ))}
-        <span className="text-neutral-400">
-          {preview ? `previewing ${prettyStock(preview)} · approve loads ${prettyStock(stock)}` : "hover a frame for the original · hover a stock to compare"}
+        <span className="text-ink-3">
+          {preview
+            ? tr(`正在预览 ${prettyStock(preview)}，批准后装的是 ${prettyStock(stock)}`, `Previewing ${prettyStock(preview)} · approve loads ${prettyStock(stock)}`)
+            : tr("悬停画面看原图，悬停胶片名对比效果", "Hover a frame for the original · hover a stock to compare")}
         </span>
       </div>
     </div>
@@ -350,14 +390,14 @@ function LegacyPreview({ p }: { p: ReviewProposal }) {
     <div className="space-y-2">
       {(tags.length > 0 || caption || title || stock) && (
         <div className="flex flex-wrap gap-1.5 text-[11px]">
-          {title && <span className="rounded-md bg-black/[0.05] px-2 py-0.5 font-medium">{title}</span>}
-          {stock && <span className="rounded-md bg-black/[0.05] px-2 py-0.5">{prettyStock(stock)}</span>}
+          {title && <span className="rounded-md bg-hover px-2 py-0.5 font-medium">{title}</span>}
+          {stock && <span className="rounded-md bg-hover px-2 py-0.5">{prettyStock(stock)}</span>}
           {tags.map((t) => (
-            <span key={t} className="rounded-md bg-black/[0.05] px-2 py-0.5">
+            <span key={t} className="rounded-md bg-hover px-2 py-0.5">
               #{t}
             </span>
           ))}
-          {caption && <span className="italic text-neutral-600">“{caption}”</span>}
+          {caption && <span className="italic text-ink-2">“{caption}”</span>}
         </div>
       )}
       <div className="flex flex-wrap gap-1.5">
@@ -365,7 +405,7 @@ function LegacyPreview({ p }: { p: ReviewProposal }) {
           <img key={aid} src={media.thumb(aid, 240)} alt="" className={`h-16 w-16 rounded-lg object-cover ${p.kind === "suggest_trash" ? "opacity-60" : ""}`} />
         ))}
         {p.target_asset_ids.length > 12 && (
-          <span className="flex h-16 items-center px-2 text-[11px] text-neutral-400">+{p.target_asset_ids.length - 12}</span>
+          <span className="flex h-16 items-center px-2 text-[11px] text-ink-3">+{p.target_asset_ids.length - 12}</span>
         )}
       </div>
     </div>

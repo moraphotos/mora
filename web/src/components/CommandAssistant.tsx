@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, Command, CornerDownLeft, Link2, Loader2, X } from "lucide-react";
 import { api, isMac, media } from "../api";
+import { useI18n } from "../i18n";
+
+type Tr = (zh: string, en: string) => string;
 
 /** One tool call in a run: `tool_start` opens it, `tool_done` fills summary/result. */
 interface Step {
@@ -29,28 +32,45 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
-const TOOL_LABEL: Record<string, string> = {
-  search_photos: "Search",
-  list_trips_and_albums: "Trips & Albums",
-  create_album: "Album",
-  apply_film_recipe: "Load Film",
-  render_contact_sheet: "Contact Sheet",
-  create_share_link: "Share Link",
-  get_library_stats: "Library",
+const TOOL_LABEL: Record<string, [string, string]> = {
+  search_photos: ["搜索", "Search"],
+  list_trips_and_albums: ["旅行与相册", "Trips & Albums"],
+  create_album: ["相册", "Album"],
+  apply_film_recipe: ["装胶片", "Load Film"],
+  render_contact_sheet: ["样张", "Contact Sheet"],
+  create_share_link: ["分享链接", "Share Link"],
+  get_library_stats: ["图库", "Library"],
 };
 
+const toolLabel = (tool: string, tr: Tr) => (TOOL_LABEL[tool] ? tr(...TOOL_LABEL[tool]) : tool);
+
 /** A real chain the assistant runs for “pick portraits, load Portra 400, print a contact sheet”. */
-const REPLAY: Turn = {
-  message: "挑 12 张 2024NZ 竖图装一卷 Portra 400 出印样",
-  steps: [
-    { tool: "search_photos", args: { trip_folder: "2024NZ", orientation: "portrait", limit: 12 }, summary: "Found 12 photos" },
-    { tool: "create_album", args: { title: "2024NZ · Portra 400" }, summary: "Created album “2024NZ · Portra 400” (12 photos)" },
-    { tool: "apply_film_recipe", args: { stock: "kodak_portra_400", create_virtual_copy: true }, summary: "Developed 12 photos with kodak_portra_400" },
-    { tool: "render_contact_sheet", args: { mode: "roll", stock: "kodak_portra_400" }, summary: "Contact sheet ready (12 frames)" },
-  ],
-  text: ["已把 12 张竖图装进一卷 Portra 400，每张生成虚拟副本，原片不动；印样在右侧。"],
-  done: true,
-};
+function replayTurn(tr: Tr): Turn {
+  return {
+    message: tr("挑 12 张 2024NZ 的竖图，装一卷 Portra 400，出一张样张", "Pick 12 portrait shots from 2024NZ, load a roll of Portra 400 and print a contact sheet"),
+    steps: [
+      { tool: "search_photos", args: { trip_folder: "2024NZ", orientation: "portrait", limit: 12 }, summary: tr("找到 12 张照片", "Found 12 photos") },
+      {
+        tool: "create_album",
+        args: { title: "2024NZ · Portra 400" },
+        summary: tr("已建相册「2024NZ · Portra 400」（12 张）", "Created album “2024NZ · Portra 400” (12 photos)"),
+      },
+      {
+        tool: "apply_film_recipe",
+        args: { stock: "kodak_portra_400", create_virtual_copy: true },
+        summary: tr("已用 kodak_portra_400 冲洗 12 张", "Developed 12 photos with kodak_portra_400"),
+      },
+      { tool: "render_contact_sheet", args: { mode: "roll", stock: "kodak_portra_400" }, summary: tr("样张已生成（12 格）", "Contact sheet ready (12 frames)") },
+    ],
+    text: [
+      tr(
+        "已把 12 张竖图装进一卷 Portra 400，每张都生成了虚拟副本，原片不动。",
+        "Loaded 12 portrait shots onto a roll of Portra 400 — each one is a virtual copy, originals untouched.",
+      ),
+    ],
+    done: true,
+  };
+}
 
 /** Steps worth jumping to: they have something to look at or act on. */
 const hasView = (s: Step) =>
@@ -61,6 +81,8 @@ const hasView = (s: Step) =>
     Array.isArray(s.result.trips));
 
 export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tripFolder, readOnly, onOpenAssets, onToast }: Props) {
+  const { tr, lang, locale } = useI18n();
+  const REPLAY = replayTurn(tr);
   const [input, setInput] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const [prompts, setPrompts] = useState<string[]>([]);
@@ -74,11 +96,10 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
   useEffect(() => {
     if (!open) return;
     setTimeout(() => inputRef.current?.focus(), 0);
-    const lang = navigator.language.startsWith("zh") ? "zh" : "en";
     api<{ prompts: string[] }>(`/ai/prompts?lang=${lang}${vaultId ? `&vault_id=${vaultId}` : ""}`)
       .then((r) => setPrompts(r.prompts))
       .catch(() => setPrompts([]));
-  }, [open, vaultId]);
+  }, [open, vaultId, lang]);
 
   // Replay the recorded chain step by step in the read-only demo.
   useEffect(() => {
@@ -86,6 +107,7 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
     setReplaySteps(0);
     const timers = REPLAY.steps.map((_, i) => setTimeout(() => setReplaySteps(i + 1), 500 * (i + 1)));
     return () => timers.forEach(clearTimeout);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, readOnly]);
 
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -198,7 +220,7 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
           ti !== turn ? t : { ...t, steps: t.steps.map((x, si) => (si === step ? { ...x, summary: r.summary, result: { ...r.result, url } } : x)) }
         )
       );
-      onToast(`分享链接已复制 · ${url}`);
+      onToast(tr(`分享链接已复制：${url}`, `Share link copied · ${url}`));
     } catch (e) {
       onToast((e as Error).message);
     }
@@ -211,50 +233,55 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
   if (!open) return null;
 
   const context = [
-    tripFolder && `Trip · ${tripFolder}`,
-    selectedAssetIds.length > 0 && `${selectedAssetIds.length} selected`,
+    tripFolder && tr(`旅行 · ${tripFolder}`, `Trip · ${tripFolder}`),
+    selectedAssetIds.length > 0 &&
+      tr(`已选 ${selectedAssetIds.length.toLocaleString(locale)} 张`, `${selectedAssetIds.length.toLocaleString(locale)} selected`),
   ].filter(Boolean);
 
   return (
-    <div className="fixed inset-0 z-[80] flex justify-center bg-black/25 px-4 pt-[12vh] backdrop-blur-[2px]" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-[80] flex justify-center bg-black/30 px-4 pt-[12vh] backdrop-blur-[2px] dark:bg-black/55" onMouseDown={onClose}>
       <div
         onMouseDown={(e) => e.stopPropagation()}
-        className="flex max-h-[72vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl bg-white text-[#171826] shadow-2xl ring-1 ring-black/10"
+        className="flex max-h-[72vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-hairline bg-surface text-ink shadow-2xl"
       >
         <form
           onSubmit={(e) => {
             e.preventDefault();
             send(input);
           }}
-          className="flex items-center gap-3 border-b border-black/6 px-4 py-3"
+          className="flex items-center gap-3 border-b border-hairline px-4 py-3"
         >
-          <Command className="h-4 w-4 shrink-0 text-neutral-400" />
+          <Command className="h-4 w-4 shrink-0 text-ink-3" />
           <input
             ref={inputRef}
             value={input}
             disabled={readOnly}
             onChange={(e) => setInput(e.target.value)}
-            placeholder={readOnly ? "Live commands are disabled in the read-only demo" : "Find, develop, collect, share — or /search /trips /film /sheet /album"}
-            className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-neutral-400 disabled:cursor-not-allowed"
+            placeholder={
+              readOnly
+                ? tr("只读演示中不能执行命令", "Live commands are disabled in the read-only demo")
+                : tr("查找、冲洗、整理、分享，或输入 /search /trips /film /sheet /album", "Find, develop, collect, share — or /search /trips /film /sheet /album")
+            }
+            className="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-ink-3 disabled:cursor-not-allowed"
           />
           {context.map((c) => (
-            <span key={c as string} className="shrink-0 rounded-md bg-black/[0.05] px-1.5 py-0.5 text-[10.5px] text-neutral-500">
+            <span key={c as string} className="shrink-0 rounded-md bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-2">
               {c}
             </span>
           ))}
           {running ? (
-            <button type="button" onClick={() => abortRef.current?.abort()} className="shrink-0 text-[11px] text-neutral-500 hover:text-[#171826]">
-              Stop
+            <button type="button" onClick={() => abortRef.current?.abort()} className="shrink-0 text-[11px] text-ink-2 hover:text-ink">
+              {tr("停止", "Stop")}
             </button>
           ) : (
-            <kbd className="shrink-0 text-[10.5px] text-neutral-400">esc</kbd>
+            <kbd className="shrink-0 rounded border border-hairline px-1 font-mono text-[10px] text-ink-3">esc</kbd>
           )}
         </form>
 
         <div ref={scrollRef} className="mora-scroll min-h-0 flex-1 overflow-y-auto">
           {readOnly && (
-            <div className="border-b border-black/6 px-4 py-2 text-[10.5px] font-semibold uppercase tracking-wider text-neutral-400">
-              Recorded Tool Chain Replay
+            <div className="border-b border-hairline px-4 py-2 text-[10.5px] font-semibold uppercase tracking-wider text-ink-3">
+              {tr("录制的工具链回放", "Recorded tool chain replay")}
             </div>
           )}
 
@@ -264,17 +291,17 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
                 <button
                   key={p}
                   onClick={() => send(p)}
-                  className="group flex w-full items-center justify-between gap-3 px-4 py-2 text-left text-[13px] hover:bg-black/[0.035]"
+                  className="group flex w-full items-center justify-between gap-3 px-4 py-2 text-left text-[13px] text-ink transition hover:bg-hover"
                 >
                   <span className="truncate">{p}</span>
-                  <CornerDownLeft className="h-3.5 w-3.5 shrink-0 text-neutral-300 group-hover:text-neutral-500" />
+                  <CornerDownLeft className="h-3.5 w-3.5 shrink-0 text-ink-3 opacity-60 group-hover:opacity-100" />
                 </button>
               ))}
             </div>
           )}
 
           {shown.map((t, ti) => (
-            <div key={ti} className="space-y-2 border-b border-black/5 px-4 py-3 last:border-0">
+            <div key={ti} className="space-y-2 border-b border-hairline px-4 py-3 last:border-0">
               <div className="text-[13px] font-medium">{t.message}</div>
               {t.steps.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1">
@@ -282,28 +309,28 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
                     const on = focus?.turn === ti && focus.step === si && !readOnly;
                     return (
                       <div key={si} className="flex items-center">
-                        {si > 0 && <span className="px-0.5 text-[10px] text-neutral-300">→</span>}
+                        {si > 0 && <span className="px-0.5 text-[10px] text-ink-3">→</span>}
                         <button
                           disabled={readOnly || !hasView(s)}
                           onClick={() => setFocus({ turn: ti, step: si })}
                           title={s.summary ?? JSON.stringify(s.args)}
                           className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] transition disabled:cursor-default ${
                             on
-                              ? "border-[#171826] bg-[#171826] text-white"
+                              ? "border-ink bg-ink text-canvas"
                               : s.error
-                                ? "border-red-200 bg-red-50 text-red-700"
-                                : "border-black/8 bg-[#FDFBF8] text-neutral-700 enabled:hover:border-black/20"
+                                ? "border-danger/30 bg-danger/10 text-danger"
+                                : "border-hairline bg-surface-2 text-ink-2 enabled:hover:border-hairline-strong"
                           }`}
                         >
                           {s.summary === undefined ? (
-                            <Loader2 className="h-3 w-3 animate-spin text-neutral-400" />
+                            <Loader2 className="h-3 w-3 animate-spin text-ink-3" />
                           ) : s.error ? (
                             <X className="h-3 w-3" />
                           ) : (
-                            <Check className={`h-3 w-3 ${on ? "text-white" : "text-emerald-600"}`} />
+                            <Check className={`h-3 w-3 ${on ? "text-canvas" : "text-emerald-600 dark:text-emerald-400"}`} />
                           )}
-                          <span className="font-medium">{TOOL_LABEL[s.tool] ?? s.tool}</span>
-                          {s.summary && <span className={on ? "text-white/70" : "text-neutral-400"}>{s.summary}</span>}
+                          <span className="font-medium">{toolLabel(s.tool, tr)}</span>
+                          {s.summary && <span className={on ? "opacity-70" : "text-ink-3"}>{s.summary}</span>}
                         </button>
                       </div>
                     );
@@ -311,7 +338,7 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
                 </div>
               )}
               {t.text.map((line, i) => (
-                <p key={i} className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-neutral-600">
+                <p key={i} className="whitespace-pre-wrap text-[12.5px] leading-relaxed text-ink-2">
                   {line}
                 </p>
               ))}
@@ -321,8 +348,12 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
           {focused && focus && <StepView step={focused} onOpenAssets={onOpenAssets} onConfirmShare={() => confirmShare(focus.turn, focus.step)} />}
         </div>
 
-        <div className="flex items-center justify-between border-t border-black/6 bg-[#FDFBF8] px-4 py-1.5 text-[10.5px] text-neutral-400">
-          <span>{readOnly ? "Read-only demo · nothing is changed" : "Edits land as Virtual Copies — originals are never touched"}</span>
+        <div className="flex items-center justify-between border-t border-hairline bg-surface-2 px-4 py-1.5 text-[10.5px] text-ink-3">
+          <span>
+            {readOnly
+              ? tr("只读演示，不会改动任何内容", "Read-only demo · nothing is changed")
+              : tr("修改都以虚拟副本保存，原片永远不动", "Edits land as virtual copies — originals are never touched")}
+          </span>
           <span>{isMac ? "⌘K" : "Ctrl K"}</span>
         </div>
       </div>
@@ -331,46 +362,48 @@ export function CommandAssistant({ open, onClose, vaultId, selectedAssetIds, tri
 }
 
 function StepView({ step, onOpenAssets, onConfirmShare }: { step: Step; onOpenAssets: (ids: string[], i: number) => void; onConfirmShare: () => void }) {
+  const { tr } = useI18n();
   const r = step.result;
   const ids: string[] = Array.isArray(r?.asset_ids) ? r.asset_ids : [];
   return (
-    <div className="space-y-2 bg-[#FDFBF8] px-4 py-3">
+    <div className="space-y-2 border-t border-hairline bg-surface-2 px-4 py-3">
       {ids.length > 0 && (
         <div className="mora-scroll flex gap-1 overflow-x-auto">
           {ids.slice(0, 60).map((id, i) => (
-            <button key={id} onClick={() => onOpenAssets(ids, i)} className="shrink-0 overflow-hidden rounded-md ring-1 ring-black/5 hover:ring-[#171826]">
+            <button key={id} onClick={() => onOpenAssets(ids, i)} className="shrink-0 overflow-hidden rounded-md ring-1 ring-hairline transition hover:ring-accent">
               <img src={media.thumb(id, 240)} alt="" loading="lazy" className="h-16 w-auto min-w-[3rem] object-cover" />
             </button>
           ))}
         </div>
       )}
       {step.tool === "render_contact_sheet" && r?.url && (
-        <a href={r.url} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg bg-[#111] ring-1 ring-black/10">
+        <a href={r.url} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg bg-[#111] ring-1 ring-hairline">
           {String(r.content_type ?? "").includes("pdf") ? (
-            <div className="px-3 py-6 text-center text-xs text-white/70">Open contact sheet (PDF)</div>
+            <div className="px-3 py-6 text-center text-xs text-white/70">{tr("打开样张（PDF）", "Open contact sheet (PDF)")}</div>
           ) : (
-            <img src={r.url} alt="Contact sheet" className="max-h-[40vh] w-full object-contain" />
+            <img src={r.url} alt={tr("样张", "Contact sheet")} className="max-h-[40vh] w-full object-contain" />
           )}
         </a>
       )}
       {step.tool === "create_share_link" && r?.preview === true && (
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-black/8 bg-white px-3 py-2">
-          <span className="text-xs text-neutral-600">{r.scope_summary}</span>
-          <button onClick={onConfirmShare} className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#171826] px-3 py-1.5 text-xs font-medium text-white hover:bg-neutral-800">
-            <Link2 className="h-3.5 w-3.5" /> 签发分享链接 · Issue Share Link
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-hairline bg-surface px-3 py-2">
+          <span className="text-xs text-ink-2">{r.scope_summary}</span>
+          <button onClick={onConfirmShare} className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-canvas transition hover:opacity-90"
+          >
+            <Link2 className="h-3.5 w-3.5" /> {tr("签发分享链接", "Issue share link")}
           </button>
         </div>
       )}
       {step.tool === "create_share_link" && !r?.preview && r?.url && (
-        <a href={r.url} target="_blank" rel="noreferrer" className="block truncate rounded-lg bg-white px-3 py-2 font-mono text-[11px] text-[#3B4AD4] ring-1 ring-black/8">
+        <a href={r.url} target="_blank" rel="noreferrer" className="block truncate rounded-lg bg-surface px-3 py-2 font-mono text-[11px] text-accent ring-1 ring-hairline">
           {r.url}
         </a>
       )}
       {Array.isArray(r?.trips) && (
         <div className="flex flex-wrap gap-1">
           {r.trips.map((t: { trip_folder: string; count: number }) => (
-            <span key={t.trip_folder} className="rounded-md bg-white px-2 py-0.5 text-[11px] ring-1 ring-black/8">
-              {t.trip_folder} <span className="text-neutral-400">{t.count}</span>
+            <span key={t.trip_folder} className="rounded-md bg-surface px-2 py-0.5 text-[11px] text-ink ring-1 ring-hairline">
+              {t.trip_folder} <span className="text-ink-3">{t.count}</span>
             </span>
           ))}
         </div>

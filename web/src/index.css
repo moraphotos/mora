@@ -1,9 +1,70 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-canvas: #faf8f5;
+  --bg-sidebar: #f4f1ec;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f1eee8;
+  --bg-hover: rgba(23, 24, 38, 0.045);
+  --border-subtle: rgba(23, 24, 38, 0.085);
+  --border-strong: rgba(23, 24, 38, 0.16);
+  --text-primary: #171826;
+  --text-secondary: #525566;
+  --text-muted: #8a8d9e;
+  --accent: #4e60ec;
+  --accent-soft: rgba(78, 96, 236, 0.11);
+  --warm: #e07a38;
+  --danger: #dc4b45;
+  --bar-bg: rgba(23, 24, 38, 0.94);
+  --bar-fg: #ffffff;
+}
+
+.dark {
+  --bg-canvas: #101115;
+  --bg-sidebar: #14161c;
+  --bg-surface: #1a1d25;
+  --bg-surface-2: #222631;
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --text-primary: #f3f4f8;
+  --text-secondary: #a6abb9;
+  --text-muted: #6e7485;
+  --accent: #7382ff;
+  --accent-soft: rgba(115, 130, 255, 0.16);
+  --warm: #ffa563;
+  --danger: #ff7870;
+  --bar-bg: rgba(28, 31, 42, 0.96);
+  --bar-fg: #f5f6fa;
+}
+
+@theme inline {
+  --color-canvas: var(--bg-canvas);
+  --color-sidebar: var(--bg-sidebar);
+  --color-surface: var(--bg-surface);
+  --color-surface-2: var(--bg-surface-2);
+  --color-hover: var(--bg-hover);
+  --color-hairline: var(--border-subtle);
+  --color-hairline-strong: var(--border-strong);
+  --color-ink: var(--text-primary);
+  --color-ink-2: var(--text-secondary);
+  --color-ink-3: var(--text-muted);
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-warm: var(--warm);
+  --color-danger: var(--danger);
+}
+
 .leaflet-container {
   font-family: inherit;
   z-index: 1;
+}
+
+.dark .leaflet-tile-pane {
+  filter: brightness(0.86) contrast(1.06) saturate(0.9);
 }
 
 html,
@@ -19,7 +80,7 @@ body,
   display: none;
 }
 
-/* Darkroom sliders */
+/* Darkroom sliders (always rendered on dark darkroom drawer) */
 .mora-range {
   appearance: none;
   height: 18px;

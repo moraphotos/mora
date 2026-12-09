@@ -85,7 +85,8 @@ export function prettyStock(id: string): string {
 
 export interface DarkroomCatalog {
   stages: StageSpec[];
-  stocks: { value: string; label: string }[];
+  /** `slide` comes from the live manifest (positive / reversal stock). */
+  stocks: { value: string; label: string; slide?: boolean }[];
   luts: { id: string; name: string; size?: number }[];
   live: boolean;
 }
@@ -124,9 +125,10 @@ export async function loadCatalog(plugin: PluginRecord | null, node: ComputeNode
     const stages: StageSpec[] | undefined = m?.darkroom?.stages;
     if (!stages?.length) return null;
     const stocks =
-      (m.darkroom.film_stocks as { id: string; name: string }[] | undefined)?.map((f) => ({
+      (m.darkroom.film_stocks as { id: string; name: string; slide?: boolean; type?: string }[] | undefined)?.map((f) => ({
         value: f.id,
         label: f.name,
+        slide: !!f.slide || f.type === "positive",
       })) ?? base.stocks;
     return { stages, stocks, luts: m.darkroom.luts ?? luts, live: true };
   };
@@ -157,8 +159,11 @@ export function defaultParams(spec: StageSpec | undefined): Record<string, unkno
   return p;
 }
 
-/** Default chain: RAW develop → SpektraFilm → (Cube LUT) → (Film Frame) → (custom filters, off). */
-export function defaultStages(catalog: DarkroomCatalog, stock = "kodak_portra_400"): Stage[] {
+/**
+ * Default chain: RAW develop (neutral) → SpektraFilm → Cube LUT → Film Frame → custom filters.
+ * Without a `stock` every look stage starts off, so a freshly opened photo is the untouched original.
+ */
+export function defaultStages(catalog: DarkroomCatalog, stock: string | null = null): Stage[] {
   const order = ["raw_develop", "spektrafilm", "cube_lut", "film_frame"];
   const specs = [
     ...order.map((id) => catalog.stages.find((s) => s.id === id)).filter((s): s is StageSpec => !!s),
@@ -166,14 +171,14 @@ export function defaultStages(catalog: DarkroomCatalog, stock = "kodak_portra_40
   ];
   return specs.map((s) => ({
     plugin: s.id,
-    enabled: s.id === "raw_develop" || s.id === "spektrafilm",
-    params: s.id === "spektrafilm" ? { ...defaultParams(s), film_stock: stock } : defaultParams(s),
+    enabled: s.id === "raw_develop" || (s.id === "spektrafilm" && !!stock),
+    params: s.id === "spektrafilm" && stock ? { ...defaultParams(s), film_stock: stock } : defaultParams(s),
   }));
 }
 
-/** Merge a saved / extracted recipe onto the full default chain so every chip stays available. */
+/** Merge a saved / extracted recipe onto the full default chain; no recipe → the original (no film). */
 export function mergeStages(catalog: DarkroomCatalog, saved: unknown): Stage[] {
-  const base = defaultStages(catalog);
+  const base = defaultStages(catalog, null);
   if (!Array.isArray(saved) || saved.length === 0) return base;
   const savedStages: Stage[] = saved
     .filter((s): s is { plugin: string; enabled?: boolean; params?: Record<string, unknown> } => !!s && typeof s === "object" && "plugin" in s)
@@ -184,6 +189,34 @@ export function mergeStages(catalog: DarkroomCatalog, saved: unknown): Stage[] {
     return { ...s, params: { ...(def?.params ?? {}), ...s.params } };
   });
   return [...filled, ...base.filter((b) => !seen.has(b.plugin)).map((b) => ({ ...b, enabled: false }))];
+}
+
+/** True only when the chain changes the picture: a film, a LUT, a frame, a custom filter, or a moved RAW slider. */
+export function hasActiveEdits(stages: Stage[], catalog: DarkroomCatalog): boolean {
+  return stages.some((s) => {
+    if (!s.enabled) return false;
+    switch (s.plugin) {
+      case "spektrafilm":
+      case "film_frame":
+        return true;
+      case "cube_lut":
+        return !!s.params.lut_id;
+      case "raw_develop": {
+        const def = defaultParams(catalog.stages.find((x) => x.id === "raw_develop"));
+        return Object.keys(def).some((k) => s.params[k] !== undefined && s.params[k] !== def[k]);
+      }
+      default:
+        return true;
+    }
+  });
+}
+
+/** Rough family of a stock for the picker filters. */
+export type StockKind = "negative" | "slide" | "cine";
+export function stockKind(stock: { value: string; slide?: boolean }): StockKind {
+  if (stock.slide || /velvia|provia|ektachrome|kodachrome|astia|e100|slide/i.test(stock.value)) return "slide";
+  if (/vision|eterna|cine|\d{2,3}[td](_|$)/i.test(stock.value)) return "cine";
+  return "negative";
 }
 
 export function filmStockOf(stages: Stage[]): string | null {
