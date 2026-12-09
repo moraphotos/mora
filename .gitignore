@@ -1,0 +1,26 @@
+# Build & dependencies
+/target
+/Cargo.lock
+**/node_modules
+/web/dist
+/web/.vite
+*.tsbuildinfo
+**/.venv
+**/__pycache__
+**/*.pyc
+*.egg-info
+/.pytest_cache
+
+# Local runtime data
+/data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# OS & editor
+.DS_Store
+.idea
+.vscode
+*.swp

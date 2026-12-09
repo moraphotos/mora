@@ -1,0 +1,48 @@
+{
+  "id": "org.moraphotos.vlm-curator",
+  "name": "VLM Batch Photo Curator",
+  "version": "0.1.0",
+  "protocol_version": "1.0",
+  "license": "AGPL-3.0",
+  "author": "Mora Photos",
+  "homepage": "https://moraphotos.com",
+  "capabilities": ["agent.workflow"],
+  "execution_modes": ["pull_queue"],
+  "endpoint_url": null,
+  "scopes": [
+    "assets:read_proxy",
+    "vaults:read",
+    "proposals:create"
+  ],
+  "ui_schema": {
+    "slot": "agent.curator",
+    "title": "AI Batch Curation",
+    "controls": [
+      {
+        "key": "provider",
+        "type": "select",
+        "label": "Vision Model Provider",
+        "default": "byok_anthropic",
+        "options": [
+          { "value": "byok_anthropic", "label": "Claude (BYOK API Key)" },
+          { "value": "byok_gemini", "label": "Gemini (BYOK API Key)" },
+          { "value": "byok_openai", "label": "OpenAI (BYOK API Key)" },
+          { "value": "local_ollama", "label": "Local VLM (Ollama / vLLM)" },
+          { "value": "mora_cloud_compute", "label": "Mora Cloud Compute (Credits)" }
+        ]
+      },
+      {
+        "key": "curation_goal",
+        "type": "text",
+        "label": "Curation Instruction",
+        "default": "Pick the sharpest shots from each burst, write concise captions, and flag accidental pocket/blurry frames for the Review Inbox."
+      },
+      {
+        "key": "propose_film_recipe",
+        "type": "toggle",
+        "label": "Suggest Optical Film Recipes",
+        "default": true
+      }
+    ]
+  }
+}
