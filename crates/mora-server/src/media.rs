@@ -1,21 +1,29 @@
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use image::ImageFormat;
-use mora_core::{Asset, AssetDetection, ComputeNode, MoraDb, MoraError, Result};
+use mora_core::stack::{self, IMAGE_EXTENSIONS, RAW_EXTENSIONS, VIDEO_EXTENSIONS};
+use mora_core::{
+    Asset, AssetDetection, ComputeNode, MoraDb, MoraError, Result, ScannedFile, StackStats,
+};
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-const IMAGE_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "heic", "heif", "arw", "dng", "cr2", "cr3", "nef", "raf",
-];
-const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "webm"];
+/// Directories never scanned (Synology metadata, recycle bins, Mora's own trash).
+const SKIP_DIRS: &[&str] = &["@eaDir", "#recycle", ".mora-trash", "#snapshot"];
+/// Archive-root siblings of `Albums/` + `Edited_JPG/` that hold no library photos.
+const ARCHIVE_SKIP_DIRS: &[&str] = &["RawDownload", "_scripts", "Presets"];
+const SCAN_CHUNK: usize = 256;
+const SCAN_THREADS: usize = 4;
+/// Bytes read from TIFF-based RAW files for EXIF (IFDs live at the start).
+const RAW_EXIF_PREFIX: u64 = 512 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct ScanReport {
@@ -24,6 +32,10 @@ pub struct ScanReport {
     pub scanned: usize,
     pub added: usize,
     pub updated: usize,
+    pub unchanged: usize,
+    pub elapsed_ms: u128,
+    pub stack_stats: StackStats,
+    pub albums: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,39 +53,289 @@ struct CacheMeta {
     compute_node: String,
     compute_device: String,
     elapsed_ms: String,
+    #[serde(default)]
+    content_type: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// GPU node client
+// ---------------------------------------------------------------------------
+
+/// Everything needed to talk to the LAN GPU node(s).
+#[derive(Clone)]
+pub struct Gpu {
+    pub db: MoraDb,
+    pub http: reqwest::Client,
+    pub cache_dir: PathBuf,
+    /// Where the GPU node sees the NAS archive (e.g. `/mnt/photos-archive`).
+    pub nas_gpu_root: Option<String>,
+    pub token: Option<String>,
+}
+
+/// One input image for a GPU call: a path the GPU can open directly, or bytes to upload.
+pub struct Source {
+    pub filename: String,
+    pub abs_path: Option<PathBuf>,
+    pub gpu_path: Option<String>,
+    pub bytes: Option<Vec<u8>>,
+}
+
+impl Source {
+    async fn load(&self) -> Result<Vec<u8>> {
+        if let Some(b) = &self.bytes {
+            return Ok(b.clone());
+        }
+        let p = self
+            .abs_path
+            .as_ref()
+            .ok_or_else(|| MoraError::BadRequest("source has no file".into()))?;
+        tokio::fs::read(p)
+            .await
+            .map_err(|e| MoraError::BadRequest(format!("cannot read source file: {e}")))
+    }
+}
+
+pub struct GpuReply {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub compute_node: String,
+    pub compute_device: String,
+    pub elapsed_ms: String,
+}
+
+impl GpuReply {
+    fn into_outcome(self, cache_status: &str) -> RenderOutcome {
+        RenderOutcome {
+            bytes: self.bytes,
+            content_type: self.content_type,
+            compute_node: self.compute_node,
+            compute_device: self.compute_device,
+            elapsed_ms: self.elapsed_ms,
+            cache_status: cache_status.into(),
+        }
+    }
+}
+
+impl Gpu {
+    pub fn nodes(&self) -> Result<Vec<ComputeNode>> {
+        Ok(self
+            .db
+            .list_compute_nodes()?
+            .into_iter()
+            .filter(|n| n.enabled)
+            .collect())
+    }
+
+    pub fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.token {
+            Some(t) => req.bearer_auth(t),
+            None => req,
+        }
+    }
+
+    /// File source for an asset (virtual copies resolve to their physical source).
+    pub fn source_for(&self, asset: &Asset) -> Result<Source> {
+        let asset = self.db.physical_asset(asset)?;
+        let abs = resolve_asset_file_path(&self.db, &asset)?;
+        Ok(Source {
+            filename: stack::file_name(&asset.rel_path).to_string(),
+            gpu_path: self
+                .nas_gpu_root
+                .as_ref()
+                .filter(|_| !asset.rel_path.is_empty())
+                .map(|root| format!("{}/{}", root.trim_end_matches('/'), asset.rel_path)),
+            abs_path: Some(abs),
+            bytes: None,
+        })
+    }
+
+    async fn send_form(&self, url: &str, form: Form) -> std::result::Result<GpuReply, String> {
+        let resp = self
+            .authed(self.http.post(url).multipart(form))
+            .send()
+            .await
+            .map_err(|e| format!("{url} unreachable: {e}"))?;
+        let status = resp.status();
+        let hdr = |n: &str, d: &str| {
+            resp.headers()
+                .get(n)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(d)
+                .to_string()
+        };
+        let content_type = hdr("content-type", "application/octet-stream");
+        let compute_node = hdr("x-mora-compute-node", "gpu");
+        let compute_device = hdr("x-mora-compute-device", "GPU");
+        let elapsed_ms = hdr("x-mora-elapsed-ms", "0");
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+        if !status.is_success() {
+            return Err(format!(
+                "{url} returned HTTP {status}: {}",
+                String::from_utf8_lossy(&bytes[..bytes.len().min(300)])
+            ));
+        }
+        Ok(GpuReply {
+            status: status.as_u16(),
+            bytes,
+            content_type,
+            compute_node,
+            compute_device,
+            elapsed_ms,
+        })
+    }
+
+    /// POST a multipart request to the first GPU node that accepts it. Sends
+    /// `source_path(s)` when every source is visible to the GPU, falling back to
+    /// uploading `file`/`files` bytes if that fails.
+    pub async fn multipart(
+        &self,
+        path_and_query: &str,
+        fields: &[(&str, String)],
+        sources: &[Source],
+    ) -> Result<GpuReply> {
+        let nodes = self.nodes()?;
+        if nodes.is_empty() {
+            return Err(MoraError::BadRequest(
+                "no GPU compute nodes configured".into(),
+            ));
+        }
+        let base_form = || {
+            fields
+                .iter()
+                .fold(Form::new(), |f, (k, v)| f.text(k.to_string(), v.clone()))
+        };
+        let by_path = !sources.is_empty() && sources.iter().all(|s| s.gpu_path.is_some());
+        let mut uploads: Option<Vec<Vec<u8>>> = None;
+        let mut last_err = String::from("no GPU node accepted the request");
+        for node in &nodes {
+            let url = format!("{}{}", node.endpoint_url, path_and_query);
+            if by_path {
+                let paths: Vec<String> =
+                    sources.iter().filter_map(|s| s.gpu_path.clone()).collect();
+                let mut form = base_form().text("source_paths", json!(paths).to_string());
+                if paths.len() == 1 {
+                    form = form.text("source_path", paths[0].clone());
+                }
+                match self.send_form(&url, form).await {
+                    Ok(r) => return Ok(r),
+                    Err(e) => tracing::debug!("source_path request failed, uploading bytes: {e}"),
+                }
+            }
+            if uploads.is_none() {
+                let mut all = Vec::with_capacity(sources.len());
+                for s in sources {
+                    all.push(s.load().await?);
+                }
+                uploads = Some(all);
+            }
+            let mut form = base_form();
+            let part_name = if sources.len() == 1 { "file" } else { "files" };
+            for (s, bytes) in sources.iter().zip(uploads.as_ref().unwrap()) {
+                form = form.part(
+                    part_name,
+                    Part::bytes(bytes.clone()).file_name(s.filename.clone()),
+                );
+            }
+            match self.send_form(&url, form).await {
+                Ok(r) => return Ok(r),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(MoraError::BadRequest(last_err))
+    }
+
+    /// Forward a raw request (any body / content type) and pass the GPU status through.
+    pub async fn forward(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<GpuReply> {
+        let nodes = self.nodes()?;
+        let mut last_err = String::from("no GPU compute nodes configured");
+        for node in &nodes {
+            let url = format!("{}{}", node.endpoint_url, path_and_query);
+            let mut req = self.authed(self.http.request(method.clone(), &url));
+            if let Some(ct) = content_type {
+                req = req.header("content-type", ct);
+            }
+            if !body.is_empty() {
+                req = req.body(body.clone());
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let content_type = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    let bytes = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| MoraError::BadRequest(e.to_string()))?;
+                    return Ok(GpuReply {
+                        status,
+                        bytes: bytes.to_vec(),
+                        content_type,
+                        compute_node: node.name.clone(),
+                        compute_device: "GPU".into(),
+                        elapsed_ms: "0".into(),
+                    });
+                }
+                Err(e) => last_err = format!("{url} unreachable: {e}"),
+            }
+        }
+        Err(MoraError::BadRequest(last_err))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Files, MIME, metadata
+// ---------------------------------------------------------------------------
+
+fn ext_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
 }
 
 pub fn guess_mime_and_kind(path: &Path) -> (&'static str, &'static str) {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => ("image/jpeg", "image"),
-        Some("png") => ("image/png", "image"),
-        Some("webp") => ("image/webp", "image"),
-        Some("heic" | "heif") => ("image/heic", "image"),
-        Some("arw") => ("image/x-sony-arw", "image"),
-        Some("dng") => ("image/x-adobe-dng", "image"),
-        Some("cr2" | "cr3") => ("image/x-canon-cr2", "image"),
-        Some("nef") => ("image/x-nikon-nef", "image"),
-        Some("raf") => ("image/x-fuji-raf", "image"),
-        Some("mp4") => ("video/mp4", "video"),
-        Some("mov") => ("video/quicktime", "video"),
-        Some("m4v") => ("video/x-m4v", "video"),
-        Some("webm") => ("video/webm", "video"),
+    match ext_of(path).as_str() {
+        "jpg" | "jpeg" => ("image/jpeg", "image"),
+        "png" => ("image/png", "image"),
+        "webp" => ("image/webp", "image"),
+        "heic" => ("image/heic", "image"),
+        "heif" | "hif" => ("image/heif", "image"),
+        "arw" => ("image/x-sony-arw", "image"),
+        "dng" => ("image/x-adobe-dng", "image"),
+        "cr2" => ("image/x-canon-cr2", "image"),
+        "cr3" => ("image/x-canon-cr3", "image"),
+        "nef" => ("image/x-nikon-nef", "image"),
+        "raf" => ("image/x-fuji-raf", "image"),
+        "mp4" => ("video/mp4", "video"),
+        "mov" => ("video/quicktime", "video"),
         _ => ("application/octet-stream", "image"),
     }
 }
 
+fn is_media_ext(ext: &str) -> bool {
+    IMAGE_EXTENSIONS.contains(&ext)
+        || RAW_EXTENSIONS.contains(&ext)
+        || VIDEO_EXTENSIONS.contains(&ext)
+}
+
 pub fn resolve_asset_file_path(db: &MoraDb, asset: &Asset) -> Result<PathBuf> {
+    let asset = db.physical_asset(asset)?;
     let vault = db.get_vault(&asset.vault_id)?;
     let root = vault
         .root_path
         .ok_or_else(|| MoraError::BadRequest("vault has no root_path configured".to_string()))?;
-    let root_path = PathBuf::from(&root);
-    let candidate = root_path.join(&asset.rel_path);
+    let candidate = PathBuf::from(&root).join(&asset.rel_path);
     if !candidate.exists() {
         return Err(MoraError::NotFound(format!(
             "source file missing: {}",
@@ -83,18 +345,11 @@ pub fn resolve_asset_file_path(db: &MoraDb, asset: &Asset) -> Result<PathBuf> {
     Ok(candidate)
 }
 
-pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+/// Cheap deterministic identity used instead of a full-file SHA-256 during scans.
+pub fn fast_fingerprint(rel_path: &str, size: i64, mtime_ms: i64) -> String {
+    let h = Sha256::digest(rel_path.as_bytes());
+    let short: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("fast:{size}:{mtime_ms}:{short}")
 }
 
 fn parse_gps_coord(exif: &exif::Exif, tag: exif::Tag, ref_tag: exif::Tag) -> Option<f64> {
@@ -124,30 +379,57 @@ fn parse_gps_coord(exif: &exif::Exif, tag: exif::Tag, ref_tag: exif::Tag) -> Opt
     Some((val * 1_000_000.0).round() / 1_000_000.0)
 }
 
+#[derive(Default)]
 pub struct ExtractedMetadata {
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub taken_at: Option<DateTime<Utc>>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub orientation: u32,
     pub exif: Value,
 }
 
+/// Parse EXIF without reading whole RAW files over the NAS.
+fn read_exif(path: &Path, ext: &str) -> Option<exif::Exif> {
+    let mut reader = exif::Reader::new();
+    reader.continue_on_error(true);
+    let distill = |r: std::result::Result<exif::Exif, exif::Error>| {
+        r.or_else(|e| e.distill_partial_result(|_| {})).ok()
+    };
+    let mut file = File::open(path).ok()?;
+    match ext {
+        "dng" | "arw" | "nef" | "cr2" => {
+            let mut buf = Vec::new();
+            file.take(RAW_EXIF_PREFIX).read_to_end(&mut buf).ok()?;
+            distill(reader.read_raw(buf))
+        }
+        "raf" => {
+            // RAF header points at an embedded JPEG that carries the EXIF block.
+            let mut hdr = [0u8; 92];
+            file.read_exact(&mut hdr).ok()?;
+            let off = u32::from_be_bytes(hdr[84..88].try_into().ok()?) as u64;
+            let len = u32::from_be_bytes(hdr[88..92].try_into().ok()?) as u64;
+            file.seek(SeekFrom::Start(off)).ok()?;
+            let mut buf = Vec::new();
+            file.take(len.min(RAW_EXIF_PREFIX))
+                .read_to_end(&mut buf)
+                .ok()?;
+            distill(reader.read_from_container(&mut Cursor::new(buf)))
+        }
+        _ => distill(reader.read_from_container(&mut BufReader::new(file))),
+    }
+}
+
 pub fn extract_exif_metadata(path: &Path) -> ExtractedMetadata {
-    let empty = ExtractedMetadata {
-        camera_make: None,
-        camera_model: None,
-        taken_at: None,
-        latitude: None,
-        longitude: None,
-        exif: json!({}),
-    };
-    let Ok(file) = File::open(path) else {
-        return empty;
-    };
-    let mut bufreader = BufReader::new(file);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut bufreader) else {
-        return empty;
+    let ext = ext_of(path);
+    let Some(exif) = read_exif(path, &ext) else {
+        return ExtractedMetadata {
+            exif: json!({}),
+            ..Default::default()
+        };
     };
 
     let field_str = |tag: exif::Tag| -> Option<String> {
@@ -155,6 +437,10 @@ pub fn extract_exif_metadata(path: &Path) -> ExtractedMetadata {
             .map(|f| f.display_value().with_unit(&exif).to_string())
             .map(|s| s.trim_matches('"').trim().to_string())
             .filter(|s| !s.is_empty())
+    };
+    let field_u32 = |tag: exif::Tag| {
+        exif.get_field(tag, exif::In::PRIMARY)
+            .and_then(|f| f.value.get_uint(0))
     };
 
     let make = field_str(exif::Tag::Make);
@@ -173,15 +459,15 @@ pub fn extract_exif_metadata(path: &Path) -> ExtractedMetadata {
             .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
     });
 
-    let latitude = parse_gps_coord(&exif, exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef);
-    let longitude = parse_gps_coord(&exif, exif::Tag::GPSLongitude, exif::Tag::GPSLongitudeRef);
-
     ExtractedMetadata {
         camera_make: make,
         camera_model: model,
         taken_at,
-        latitude,
-        longitude,
+        latitude: parse_gps_coord(&exif, exif::Tag::GPSLatitude, exif::Tag::GPSLatitudeRef),
+        longitude: parse_gps_coord(&exif, exif::Tag::GPSLongitude, exif::Tag::GPSLongitudeRef),
+        width: field_u32(exif::Tag::PixelXDimension).map(i64::from),
+        height: field_u32(exif::Tag::PixelYDimension).map(i64::from),
+        orientation: field_u32(exif::Tag::Orientation).unwrap_or(1),
         exif: json!({
             "lens": lens,
             "focal_length": focal,
@@ -193,11 +479,229 @@ pub fn extract_exif_metadata(path: &Path) -> ExtractedMetadata {
     }
 }
 
-pub fn scan_vault_directory(
-    db: &MoraDb,
-    vault_id: &str,
-    actor_user_id: &str,
-) -> Result<ScanReport> {
+#[derive(Default, Debug)]
+pub struct VideoMeta {
+    pub duration_ms: Option<i64>,
+    pub created: Option<DateTime<Utc>>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+fn be_u32(b: &[u8], at: usize) -> Option<u64> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?) as u64)
+}
+
+fn be_u64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// Iterate ISO-BMFF child boxes inside an in-memory buffer: `(type, body)`.
+fn boxes(buf: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        let size = be_u32(buf, pos)? as usize;
+        let kind = buf.get(pos + 4..pos + 8)?;
+        let (hdr, size) = match size {
+            1 => (16, be_u64(buf, pos + 8)? as usize),
+            0 => (8, buf.len() - pos),
+            s => (8, s),
+        };
+        if size < hdr || pos + size > buf.len() {
+            return None;
+        }
+        let body = &buf[pos + hdr..pos + size];
+        pos += size;
+        Some((kind, body))
+    })
+}
+
+/// Duration, creation time and display size from an MP4/MOV `moov` box.
+pub fn video_metadata(path: &Path) -> VideoMeta {
+    let mut out = VideoMeta::default();
+    let Ok(mut f) = File::open(path) else {
+        return out;
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return out;
+    };
+    let mut pos = 0u64;
+    let mut moov = None;
+    while pos + 8 <= len {
+        let mut hdr = [0u8; 16];
+        if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut hdr[..8]).is_err() {
+            return out;
+        }
+        let mut size = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as u64;
+        let mut hdr_len = 8;
+        if size == 1 {
+            if f.read_exact(&mut hdr[8..16]).is_err() {
+                return out;
+            }
+            size = u64::from_be_bytes(hdr[8..16].try_into().unwrap());
+            hdr_len = 16;
+        } else if size == 0 {
+            size = len - pos;
+        }
+        if size < hdr_len {
+            return out;
+        }
+        if &hdr[4..8] == b"moov" {
+            let body_len = (size - hdr_len).min(64 * 1024 * 1024);
+            let mut buf = vec![0u8; body_len as usize];
+            if f.read_exact(&mut buf).is_ok() {
+                moov = Some(buf);
+            }
+            break;
+        }
+        pos += size;
+    }
+    let Some(moov) = moov else { return out };
+
+    for (kind, body) in boxes(&moov) {
+        match kind {
+            b"mvhd" => {
+                let v1 = body.first() == Some(&1);
+                let (created, timescale, duration) = if v1 {
+                    (be_u64(body, 4), be_u32(body, 20), be_u64(body, 24))
+                } else {
+                    (be_u32(body, 4), be_u32(body, 12), be_u32(body, 16))
+                };
+                if let (Some(ts), Some(d)) = (timescale, duration)
+                    && ts > 0
+                {
+                    out.duration_ms = Some((d as f64 * 1000.0 / ts as f64) as i64);
+                }
+                out.created = created
+                    .filter(|&c| c > 2_082_844_800)
+                    .and_then(|c| DateTime::from_timestamp((c - 2_082_844_800) as i64, 0));
+            }
+            b"trak" if out.width.is_none() => {
+                if let Some((_, tkhd)) = boxes(body).find(|(k, _)| *k == b"tkhd") {
+                    let m = if tkhd.first() == Some(&1) { 52 } else { 40 };
+                    let w = be_u32(tkhd, m + 36).map(|v| (v >> 16) as i64);
+                    let h = be_u32(tkhd, m + 40).map(|v| (v >> 16) as i64);
+                    let a = be_u32(tkhd, m).unwrap_or(0);
+                    let b = be_u32(tkhd, m + 4).unwrap_or(0);
+                    if let (Some(w), Some(h)) = (w, h)
+                        && w > 0
+                        && h > 0
+                    {
+                        let rotated = a == 0 && b != 0;
+                        out.width = Some(if rotated { h } else { w });
+                        out.height = Some(if rotated { w } else { h });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Build the DB row for one file on disk.
+pub fn scan_file(path: &Path, rel: &str, size: i64, mtime_ms: i64) -> ScannedFile {
+    let (mime, media_type) = guess_mime_and_kind(path);
+    let mut file = ScannedFile {
+        rel_path: rel.to_string(),
+        mime_type: mime.into(),
+        media_type: media_type.into(),
+        stack_role: stack::classify_role(rel).into(),
+        file_size: size,
+        file_mtime_ms: mtime_ms,
+        sha256: Some(fast_fingerprint(rel, size, mtime_ms)),
+        exif: json!({}),
+        ..Default::default()
+    };
+    if media_type == "video" {
+        let v = video_metadata(path);
+        file.duration_ms = v.duration_ms;
+        file.taken_at = v.created;
+        file.width = v.width;
+        file.height = v.height;
+        return file;
+    }
+    let meta = extract_exif_metadata(path);
+    let dims = image::image_dimensions(path)
+        .ok()
+        .map(|(w, h)| (w as i64, h as i64))
+        .or(meta.width.zip(meta.height));
+    if let Some((w, h)) = dims {
+        let swap = matches!(meta.orientation, 5..=8);
+        file.width = Some(if swap { h } else { w });
+        file.height = Some(if swap { w } else { h });
+    }
+    file.camera_make = meta.camera_make;
+    file.camera_model = meta.camera_model;
+    file.exif = meta.exif;
+    file.latitude = meta.latitude;
+    file.longitude = meta.longitude;
+    file.taken_at = meta.taken_at;
+    file
+}
+
+pub struct WalkedFile {
+    pub path: PathBuf,
+    pub rel: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+}
+
+/// Walk a vault root. If it is the archive root (has `Albums/` or `Edited_JPG/`),
+/// only those buckets are scanned.
+pub fn walk_media(root: &Path) -> Vec<WalkedFile> {
+    let buckets: Vec<PathBuf> = stack::BUCKETS
+        .iter()
+        .map(|b| root.join(b))
+        .filter(|p| p.is_dir())
+        .collect();
+    let starts = if buckets.is_empty() {
+        vec![root.to_path_buf()]
+    } else {
+        buckets
+    };
+    let mut out = Vec::new();
+    for start in starts {
+        let walker = WalkDir::new(&start).into_iter().filter_entry(|e| {
+            let name = e.file_name().to_str().unwrap_or("");
+            if e.depth() == 0 {
+                return true;
+            }
+            if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+                return false;
+            }
+            !(e.file_type().is_dir()
+                && e.path().parent() == Some(root)
+                && ARCHIVE_SKIP_DIRS.contains(&name))
+        });
+        for entry in walker.filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() || !is_media_ext(&ext_of(entry.path())) {
+                continue;
+            }
+            let Ok(md) = entry.metadata() else { continue };
+            let mtime_ms = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push(WalkedFile {
+                path: entry.path().to_path_buf(),
+                rel,
+                size: md.len() as i64,
+                mtime_ms,
+            });
+        }
+    }
+    out
+}
+
+fn vault_root(db: &MoraDb, vault_id: &str) -> Result<(String, PathBuf)> {
     let vault = db.get_vault(vault_id)?;
     let root_str = vault
         .root_path
@@ -208,87 +712,118 @@ pub fn scan_vault_directory(
             "vault root path does not exist: {root_str}"
         )));
     }
+    Ok((root_str, root))
+}
 
-    let mut scanned = 0usize;
-    let mut added = 0usize;
-    let mut updated = 0usize;
+/// Fast incremental scan: unchanged `(rel_path, size, mtime)` files are skipped
+/// entirely; changed/new files get EXIF/video metadata in parallel and are
+/// upserted in transactions, then the vault is restacked and trip albums synced.
+pub fn scan_vault_directory(
+    db: &MoraDb,
+    vault_id: &str,
+    actor_user_id: &str,
+) -> Result<ScanReport> {
+    let t0 = Instant::now();
+    let (root_str, root) = vault_root(db, vault_id)?;
+    let index = db.scan_index(vault_id)?;
+    let walked = walk_media(&root);
+    let scanned = walked.len();
+    let changed: Vec<&WalkedFile> = walked
+        .iter()
+        .filter(|w| index.get(&w.rel) != Some(&(w.size, w.mtime_ms)))
+        .collect();
+    let unchanged = scanned - changed.len();
 
-    for entry in WalkDir::new(&root).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with('.') {
-            continue;
-        }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !IMAGE_EXTENSIONS.contains(&ext.as_str()) && !VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-            continue;
-        }
-
-        let rel = path
-            .strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
-        let (mime, media_type) = guess_mime_and_kind(path);
-        let hash = sha256_file(path).ok();
-        let dims = if media_type == "image" {
-            image::image_dimensions(path).ok()
-        } else {
-            None
-        };
-        let meta = if media_type == "image" {
-            extract_exif_metadata(path)
-        } else {
-            ExtractedMetadata {
-                camera_make: None,
-                camera_model: None,
-                taken_at: None,
-                latitude: None,
-                longitude: None,
-                exif: json!({}),
-            }
-        };
-
-        let (_asset, inserted) = db.upsert_scanned_asset(
-            vault_id,
-            actor_user_id,
-            &rel,
-            mime,
-            media_type,
-            hash,
-            dims.map(|(w, _)| w as i64),
-            dims.map(|(_, h)| h as i64),
-            meta.camera_make,
-            meta.camera_model,
-            meta.exif,
-            meta.latitude,
-            meta.longitude,
-            meta.taken_at,
-        )?;
-        scanned += 1;
-        if inserted {
-            added += 1;
-        } else {
-            updated += 1;
-        }
+    let (mut added, mut updated) = (0, 0);
+    for chunk in changed.chunks(SCAN_CHUNK) {
+        let per = chunk.len().div_ceil(SCAN_THREADS).max(1);
+        let files: Vec<ScannedFile> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .chunks(per)
+                .map(|part| {
+                    s.spawn(move || {
+                        part.iter()
+                            .map(|w| scan_file(&w.path, &w.rel, w.size, w.mtime_ms))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let (a, u) = db.upsert_scanned_batch(vault_id, actor_user_id, &files)?;
+        added += a;
+        updated += u;
     }
 
+    let stack_stats = db.restack_vault(vault_id)?;
+    let albums = db.sync_folder_albums(actor_user_id)?.len();
     Ok(ScanReport {
         vault_id: vault_id.to_string(),
         root_path: root_str,
         scanned,
         added,
         updated,
+        unchanged,
+        elapsed_ms: t0.elapsed().as_millis(),
+        stack_stats,
+        albums,
     })
 }
+
+/// Walk + filename-only stacking preview. Writes nothing.
+pub fn scan_dry_run(db: &MoraDb, vault_id: &str) -> Result<Value> {
+    let t0 = Instant::now();
+    let (root_str, root) = vault_root(db, vault_id)?;
+    let walked = walk_media(&root);
+    let mut roles: HashMap<&'static str, usize> = HashMap::new();
+    let mut trips: HashMap<String, usize> = HashMap::new();
+    let mut total_bytes = 0i64;
+    let inputs: Vec<stack::StackInput> = walked
+        .iter()
+        .map(|w| {
+            let role = stack::classify_role(&w.rel);
+            *roles.entry(role).or_default() += 1;
+            *trips.entry(stack::trip_folder(&w.rel)).or_default() += 1;
+            total_bytes += w.size;
+            stack::StackInput {
+                id: w.rel.clone(),
+                rel_path: w.rel.clone(),
+                role: role.into(),
+                taken_at: None,
+                camera_model: None,
+            }
+        })
+        .collect();
+    let stacks = stack::compute_stacks(&inputs);
+    let mut groups: HashMap<&str, Vec<&str>> = HashMap::new();
+    for i in &inputs {
+        groups
+            .entry(stacks[&i.id].as_str())
+            .or_default()
+            .push(i.role.as_str());
+    }
+    Ok(json!({
+        "vault_id": vault_id,
+        "root_path": root_str,
+        "stack_stats": StackStats {
+            total_files: inputs.len(),
+            total_stacks: groups.len(),
+            multi_layer_stacks: groups.values().filter(|g| g.len() > 1).count(),
+            edit_orphans: groups.values().filter(|g| g.len() == 1 && g[0] == "edit").count(),
+        },
+        "roles": roles,
+        "trips": trips.len(),
+        "total_bytes": total_bytes,
+        "elapsed_ms": t0.elapsed().as_millis(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Disk cache
+// ---------------------------------------------------------------------------
 
 fn cache_paths(cache_dir: &Path, subdir: &str, key: &str, ext: &str) -> (PathBuf, PathBuf) {
     let dir = cache_dir.join(subdir);
@@ -307,10 +842,11 @@ fn read_cached(img_path: &Path, meta_path: &Path, content_type: &str) -> Option<
             compute_node: "cache".into(),
             compute_device: "disk-cache".into(),
             elapsed_ms: "0.0".into(),
+            content_type: None,
         });
     Some(RenderOutcome {
         bytes,
-        content_type: content_type.into(),
+        content_type: meta.content_type.unwrap_or_else(|| content_type.into()),
         compute_node: meta.compute_node,
         compute_device: meta.compute_device,
         elapsed_ms: meta.elapsed_ms,
@@ -327,95 +863,82 @@ fn write_cached(img_path: &Path, meta_path: &Path, outcome: &RenderOutcome) {
         compute_node: outcome.compute_node.clone(),
         compute_device: outcome.compute_device.clone(),
         elapsed_ms: outcome.elapsed_ms.clone(),
+        content_type: Some(outcome.content_type.clone()),
     };
     if let Ok(json_str) = serde_json::to_string(&meta) {
         let _ = std::fs::write(meta_path, json_str);
     }
 }
 
-fn header_str(resp: &reqwest::Response, name: &str, fallback: &str) -> String {
-    resp.headers()
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(fallback)
-        .to_string()
+/// Remove every cached derivative of the given assets (thumbs, darkroom renders).
+pub fn purge_cached_derivatives(cache_dir: &Path, asset_ids: &[String]) {
+    if let Ok(entries) = std::fs::read_dir(cache_dir.join("thumbs")) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if asset_ids
+                .iter()
+                .any(|id| name.starts_with(&format!("{id}_")))
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    for id in asset_ids {
+        let _ = std::fs::remove_dir_all(cache_dir.join("darkroom").join(id));
+    }
 }
 
+// ---------------------------------------------------------------------------
+// Thumbnails, crops, darkroom
+// ---------------------------------------------------------------------------
+
 pub async fn get_or_render_thumbnail(
-    db: &MoraDb,
-    http: &reqwest::Client,
-    cache_dir: &Path,
+    gpu: &Gpu,
     asset: &Asset,
     max_edge: u32,
     force: bool,
 ) -> Result<RenderOutcome> {
+    // Virtual copies show their developed look; fall back to the source thumbnail.
+    if asset.stack_role == "recipe" {
+        let req = PipelineRequest {
+            asset_id: asset.id.clone(),
+            mode: "preview".into(),
+            max_dim: Some(max_edge),
+            use_exact_asset: true,
+            ..Default::default()
+        };
+        if let Ok(out) = render_pipeline(gpu, &req).await {
+            return Ok(out);
+        }
+        let source = gpu.db.physical_asset(asset)?;
+        return Box::pin(get_or_render_thumbnail(gpu, &source, max_edge, force)).await;
+    }
+
     let key = format!("{}_{}", asset.id, max_edge);
-    let (img_cache, meta_cache) = cache_paths(cache_dir, "thumbs", &key, "webp");
+    let (img_cache, meta_cache) = cache_paths(&gpu.cache_dir, "thumbs", &key, "webp");
     if !force && let Some(hit) = read_cached(&img_cache, &meta_cache, "image/webp") {
         return Ok(hit);
     }
 
-    let source_path = resolve_asset_file_path(db, asset)?;
-    let filename = source_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("photo.jpg")
-        .to_string();
-    let raw_bytes = tokio::fs::read(&source_path)
+    let source = gpu.source_for(asset)?;
+    let path = format!("/v1/media/thumbnail?max_edge={max_edge}&quality=82");
+    match gpu
+        .multipart(&path, &[], std::slice::from_ref(&source))
         .await
-        .map_err(|e| MoraError::BadRequest(format!("cannot read source file: {e}")))?;
-
-    let nodes: Vec<ComputeNode> = db
-        .list_compute_nodes()?
-        .into_iter()
-        .filter(|n| n.enabled)
-        .collect();
-
-    for node in &nodes {
-        let url = format!(
-            "{}/v1/media/thumbnail?max_edge={}&quality=82",
-            node.endpoint_url, max_edge
-        );
-        let part = Part::bytes(raw_bytes.clone()).file_name(filename.clone());
-        let form = Form::new().part("file", part);
-        match http.post(&url).multipart(form).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let compute_node = header_str(&resp, "x-mora-compute-node", &node.name);
-                let compute_device = header_str(&resp, "x-mora-compute-device", "GPU");
-                let elapsed_ms = header_str(&resp, "x-mora-elapsed-ms", "0");
-                if let Ok(bytes) = resp.bytes().await {
-                    let outcome = RenderOutcome {
-                        bytes: bytes.to_vec(),
-                        content_type: "image/webp".into(),
-                        compute_node,
-                        compute_device,
-                        elapsed_ms,
-                        cache_status: "MISS".into(),
-                    };
-                    write_cached(&img_cache, &meta_cache, &outcome);
-                    return Ok(outcome);
-                }
-            }
-            Ok(resp) => {
-                tracing::warn!(
-                    "GPU node {} returned HTTP {} for thumbnail, trying fallback",
-                    node.endpoint_url,
-                    resp.status()
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "GPU node {} unreachable ({err}), trying fallback",
-                    node.endpoint_url
-                );
-            }
+    {
+        Ok(reply) => {
+            let mut outcome = reply.into_outcome("MISS");
+            outcome.content_type = "image/webp".into();
+            write_cached(&img_cache, &meta_cache, &outcome);
+            return Ok(outcome);
         }
+        Err(err) => tracing::debug!("GPU thumbnail failed, CPU fallback: {err}"),
     }
 
     let t0 = Instant::now();
-    let bytes_clone = raw_bytes;
+    let raw_bytes = source.load().await?;
     let encoded = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
-        let img = image::load_from_memory(&bytes_clone).map_err(|e| e.to_string())?;
+        let img = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
         let resized = img.thumbnail(max_edge, max_edge);
         let mut out = Cursor::new(Vec::new());
         resized
@@ -440,20 +963,14 @@ pub async fn get_or_render_thumbnail(
 }
 
 /// Crop a square 256x256 avatar around a face or pet detection bounding box.
-pub async fn get_or_render_detection_crop(
-    db: &MoraDb,
-    http: &reqwest::Client,
-    cache_dir: &Path,
-    det: &AssetDetection,
-) -> Result<Vec<u8>> {
-    let (img_cache, _meta) = cache_paths(cache_dir, "crops", &det.id, "webp");
+pub async fn get_or_render_detection_crop(gpu: &Gpu, det: &AssetDetection) -> Result<Vec<u8>> {
+    let (img_cache, _meta) = cache_paths(&gpu.cache_dir, "crops", &det.id, "webp");
     if let Ok(bytes) = std::fs::read(&img_cache) {
         return Ok(bytes);
     }
 
-    let asset = db.get_asset(&det.asset_id)?;
-    // Use 1080px GPU thumbnail as fast EXIF-oriented source for face/pet crop
-    let proxy = get_or_render_thumbnail(db, http, cache_dir, &asset, 1080, false).await?;
+    let asset = gpu.db.get_asset(&det.asset_id)?;
+    let proxy = get_or_render_thumbnail(gpu, &asset, 1080, false).await?;
     let bbox = det.bbox;
     let proxy_bytes = proxy.bytes;
 
@@ -494,10 +1011,18 @@ pub async fn get_or_render_detection_crop(
     Ok(cropped)
 }
 
+fn hash_key(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update(b"\x1f");
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// Legacy single-node SpektraFilm preview (`/v1/darkroom/preview`).
 pub async fn render_darkroom_preview(
-    db: &MoraDb,
-    http: &reqwest::Client,
-    cache_dir: &Path,
+    gpu: &Gpu,
     asset: &Asset,
     params: &Value,
     max_edge: u32,
@@ -513,86 +1038,303 @@ pub async fn render_darkroom_preview(
     } else {
         "image/webp"
     };
-
     let canonical = serde_json::to_string(params)?;
-    let mut hasher = Sha256::new();
-    hasher.update(asset.id.as_bytes());
-    hasher.update(b":");
-    hasher.update(canonical.as_bytes());
-    hasher.update(format!(":{max_edge}:{ext}").as_bytes());
-    let key = format!("{:x}", hasher.finalize());
-
-    let (img_cache, meta_cache) = cache_paths(cache_dir, "darkroom", &key, ext);
+    let key = hash_key(&[&canonical, &max_edge.to_string(), ext]);
+    let (img_cache, meta_cache) =
+        cache_paths(&gpu.cache_dir, &format!("darkroom/{}", asset.id), &key, ext);
     if let Some(hit) = read_cached(&img_cache, &meta_cache, content_type) {
         return Ok(hit);
     }
-
-    let source_path = resolve_asset_file_path(db, asset)?;
-    let filename = source_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("photo.jpg")
-        .to_string();
-    let raw_bytes = tokio::fs::read(&source_path)
+    let source = gpu.source_for(asset)?;
+    let path = format!("/v1/darkroom/preview?max_edge={max_edge}&quality=90&fmt={ext}");
+    let reply = gpu
+        .multipart(
+            &path,
+            &[("params", canonical)],
+            std::slice::from_ref(&source),
+        )
         .await
-        .map_err(|e| MoraError::BadRequest(format!("cannot read source file: {e}")))?;
+        .map_err(|e| {
+            MoraError::BadRequest(format!("darkroom preview failed on all GPU nodes ({e})"))
+        })?;
+    let mut outcome = reply.into_outcome("MISS");
+    outcome.content_type = content_type.into();
+    write_cached(&img_cache, &meta_cache, &outcome);
+    Ok(outcome)
+}
 
-    let nodes: Vec<ComputeNode> = db
-        .list_compute_nodes()?
-        .into_iter()
-        .filter(|n| n.enabled)
-        .collect();
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PipelineRequest {
+    pub asset_id: String,
+    /// Ordered stages; when omitted the asset's (virtual copy or active) recipe is used.
+    #[serde(default)]
+    pub stages: Option<Value>,
+    #[serde(default = "default_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub max_dim: Option<u32>,
+    #[serde(default)]
+    pub crop_x: Option<f64>,
+    #[serde(default)]
+    pub crop_y: Option<f64>,
+    #[serde(default)]
+    pub crop_size: Option<u32>,
+    #[serde(default)]
+    pub grain_seed: Option<i64>,
+    /// Render quality (`fast` | `full`), passed through to the GPU node.
+    #[serde(default)]
+    pub quality: Option<Value>,
+    /// Develop exactly this layer instead of the stack's darkroom source (RAW first).
+    #[serde(default)]
+    pub use_exact_asset: bool,
+    /// Other GPU options (`format`, `jpeg_quality`, `frame_number`, …) are passed through.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
 
-    if nodes.is_empty() {
-        return Err(MoraError::BadRequest(
-            "no GPU compute nodes configured for optical darkroom rendering".to_string(),
-        ));
-    }
+fn default_mode() -> String {
+    "preview".into()
+}
 
-    let mut last_err = String::from("no compute node accepted request");
-    for node in &nodes {
-        let url = format!(
-            "{}/v1/darkroom/preview?max_edge={}&quality=90&fmt={}",
-            node.endpoint_url, max_edge, ext
-        );
-        let part = Part::bytes(raw_bytes.clone()).file_name(filename.clone());
-        let form = Form::new()
-            .part("file", part)
-            .text("params", canonical.clone());
+/// EXIF block used by the `film_frame` stage.
+fn frame_metadata(asset: &Asset) -> Value {
+    let camera = match (&asset.camera_make, &asset.camera_model) {
+        (Some(make), Some(model)) if !model.starts_with(make.as_str()) => format!("{make} {model}"),
+        (_, Some(model)) => model.clone(),
+        (Some(make), None) => make.clone(),
+        _ => String::new(),
+    };
+    let e = &asset.exif;
+    json!({
+        "camera": camera,
+        "lens": e.get("lens"),
+        "focal_length": e.get("focal_length"),
+        "aperture": e.get("aperture"),
+        "shutter": e.get("shutter"),
+        "iso": e.get("iso"),
+        "date": asset.taken_at.map(|t| t.format("%Y-%m-%d").to_string()),
+    })
+}
 
-        match http.post(&url).multipart(form).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let compute_node = header_str(&resp, "x-mora-compute-node", &node.name);
-                let compute_device = header_str(&resp, "x-mora-compute-device", "GPU + SpektraFilm");
-                let elapsed_ms = header_str(&resp, "x-mora-elapsed-ms", "0");
-                if let Ok(bytes) = resp.bytes().await {
-                    let outcome = RenderOutcome {
-                        bytes: bytes.to_vec(),
-                        content_type: content_type.into(),
-                        compute_node,
-                        compute_device,
-                        elapsed_ms,
-                        cache_status: "MISS".into(),
-                    };
-                    write_cached(&img_cache, &meta_cache, &outcome);
-                    return Ok(outcome);
-                }
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                last_err = format!("{} returned HTTP {status}: {body}", node.endpoint_url);
-            }
-            Err(err) => {
-                last_err = format!("{} unreachable: {err}", node.endpoint_url);
-            }
+/// Resolve source layer, stages and EXIF; render on the GPU; cache by
+/// `(source_asset_id, recipe_hash, mode)`.
+pub async fn render_pipeline(gpu: &Gpu, req: &PipelineRequest) -> Result<RenderOutcome> {
+    let db = &gpu.db;
+    let asset = db.get_asset(&req.asset_id)?;
+    let recipe = match &asset.recipe_id {
+        Some(rid) => Some(db.get_recipe(rid)?),
+        None => db
+            .list_recipes_for_asset(&asset.id)?
+            .into_iter()
+            .find(|r| r.is_active),
+    };
+    let stages = req
+        .stages
+        .clone()
+        .or_else(|| recipe.as_ref().map(|r| r.stages.clone()))
+        .unwrap_or_else(|| json!([]));
+    let grain_seed = req
+        .grain_seed
+        .or(recipe.as_ref().map(|r| r.grain_seed))
+        .unwrap_or(42);
+    // Virtual copies always develop from their recorded source layer.
+    let source_asset = if req.use_exact_asset || asset.stack_role == "recipe" {
+        db.physical_asset(&asset)?
+    } else {
+        db.darkroom_source(&asset.stack_id)?
+    };
+    let meta_asset = if source_asset.camera_model.is_some() {
+        &source_asset
+    } else {
+        &asset
+    };
+    let metadata = frame_metadata(meta_asset);
+
+    let mut body = json!({
+        "stages": stages,
+        "mode": req.mode,
+        "max_dim": req.max_dim,
+        "crop_x": req.crop_x,
+        "crop_y": req.crop_y,
+        "crop_size": req.crop_size,
+        "grain_seed": grain_seed,
+        "quality": req.quality,
+        "exif": metadata,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        for (k, v) in &req.extra {
+            obj.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
+    let canonical = body.to_string();
+    let key = format!("{}_{}", hash_key(&[&canonical]), req.mode);
+    let (img_cache, meta_cache) = cache_paths(
+        &gpu.cache_dir,
+        &format!("darkroom/{}", source_asset.id),
+        &key,
+        "bin",
+    );
+    if let Some(hit) = read_cached(&img_cache, &meta_cache, "image/jpeg") {
+        return Ok(hit);
+    }
 
-    Err(MoraError::BadRequest(format!(
-        "darkroom preview failed on all GPU nodes ({last_err})"
-    )))
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    for (k, v) in body.as_object().into_iter().flatten() {
+        match v {
+            Value::Null => {}
+            Value::String(s) => fields.push((k.as_str(), s.clone())),
+            other => fields.push((k.as_str(), other.to_string())),
+        }
+    }
+    let source = gpu.source_for(&source_asset)?;
+    let reply = gpu
+        .multipart(
+            "/v1/darkroom/pipeline",
+            &fields,
+            std::slice::from_ref(&source),
+        )
+        .await?;
+    let outcome = reply.into_outcome("MISS");
+    write_cached(&img_cache, &meta_cache, &outcome);
+    Ok(outcome)
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ContactSheetRequest {
+    /// `stock_compare` (1 photo × N stocks) or `roll` (N photos × 1 recipe).
+    #[serde(default = "default_sheet_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub asset_ids: Vec<String>,
+    #[serde(default)]
+    pub album_id: Option<String>,
+    #[serde(default)]
+    pub trip_folder: Option<String>,
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    #[serde(default)]
+    pub stocks: Vec<Value>,
+    #[serde(default)]
+    pub stages: Option<Value>,
+    /// Anything else (`columns`, `title`, `max_dim`, …) is passed through.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, Value>,
+}
+
+fn default_sheet_mode() -> String {
+    "roll".into()
+}
+
+pub async fn render_contact_sheet(gpu: &Gpu, req: &ContactSheetRequest) -> Result<GpuReply> {
+    let db = &gpu.db;
+    let frame_ids: Vec<String> = if req.mode == "stock_compare" {
+        let id = req
+            .asset_id
+            .clone()
+            .or_else(|| req.asset_ids.first().cloned())
+            .ok_or_else(|| MoraError::BadRequest("stock_compare needs asset_id".into()))?;
+        vec![id]
+    } else if !req.asset_ids.is_empty() {
+        req.asset_ids.clone()
+    } else if let Some(album) = &req.album_id {
+        db.list_album_assets(album)?
+            .into_iter()
+            .map(|a| a.id)
+            .collect()
+    } else if let Some(trip) = &req.trip_folder {
+        db.trip_cover_ids(trip, req.vault_id.as_deref())?
+    } else {
+        return Err(MoraError::BadRequest(
+            "roll needs asset_ids, album_id or trip_folder".into(),
+        ));
+    };
+    if frame_ids.is_empty() {
+        return Err(MoraError::BadRequest("contact sheet has no frames".into()));
+    }
+
+    let mut sources = Vec::with_capacity(frame_ids.len());
+    let mut frames = Vec::with_capacity(frame_ids.len());
+    for id in &frame_ids {
+        let asset = db.get_asset(id)?;
+        let src = db.darkroom_source(&asset.stack_id)?;
+        frames.push(
+            json!({ "asset_id": id, "source_asset_id": src.id, "exif": frame_metadata(&src) }),
+        );
+        let mut s = gpu.source_for(&src)?;
+        if s.gpu_path.is_none() && frame_ids.len() > 1 {
+            // No shared mount: upload 1600px proxies instead of full originals.
+            s.bytes = Some(get_or_render_thumbnail(gpu, &src, 1600, false).await?.bytes);
+            s.filename = format!("{}.webp", src.id);
+        }
+        sources.push(s);
+    }
+
+    let mut fields: Vec<(&str, String)> = vec![
+        ("type", req.mode.clone()),
+        ("stocks", json!(req.stocks).to_string()),
+        ("frames", json!(frames).to_string()),
+    ];
+    if let Some(stages) = &req.stages {
+        fields.push(("stages", stages.to_string()));
+    }
+    for (k, v) in &req.extra {
+        let v = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        fields.push((k.as_str(), v));
+    }
+    gpu.multipart("/v1/darkroom/contact-sheet", &fields, &sources)
+        .await
+}
+
+/// GET a preset LUT strip from the GPU once, then serve it from disk.
+pub async fn preset_lut(gpu: &Gpu, stock: &str, query: &str) -> Result<RenderOutcome> {
+    let safe: String = stock
+        .chars()
+        .chain(query.chars())
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let (data, meta) = cache_paths(&gpu.cache_dir, "luts", &safe, "bin");
+    if let Some(hit) = read_cached(&data, &meta, "application/octet-stream") {
+        return Ok(hit);
+    }
+    let q = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    let reply = gpu
+        .forward(
+            reqwest::Method::GET,
+            &format!("/v1/darkroom/preset-luts/{stock}{q}"),
+            None,
+            vec![],
+        )
+        .await?;
+    if !(200..300).contains(&reply.status) {
+        return Err(MoraError::BadRequest(format!(
+            "GPU preset LUT {stock} returned HTTP {}: {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.bytes)
+        )));
+    }
+    let outcome = reply.into_outcome("MISS");
+    write_cached(&data, &meta, &outcome);
+    Ok(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Vision
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 struct GpuDetectionPayload {
@@ -633,78 +1375,51 @@ struct GpuVisionResponse {
     elapsed_ms: f64,
 }
 
-pub async fn analyze_asset_with_gpu(
-    db: &MoraDb,
-    http: &reqwest::Client,
-    cache_dir: &Path,
-    asset: &Asset,
-) -> Result<Value> {
-    let nodes: Vec<ComputeNode> = db
-        .list_compute_nodes()?
-        .into_iter()
-        .filter(|n| n.enabled)
-        .collect();
-    if nodes.is_empty() {
-        return Err(MoraError::BadRequest(
-            "no GPU compute nodes configured for Vision AI".into(),
-        ));
-    }
-
+pub async fn analyze_asset_with_gpu(gpu: &Gpu, asset: &Asset) -> Result<Value> {
     // Send a 1080px WebP proxy for fast LAN transfer to GPU Vision
-    let proxy = get_or_render_thumbnail(db, http, cache_dir, asset, 1080, false).await?;
-    let mut last_err = String::from("vision endpoint failed");
+    let proxy = get_or_render_thumbnail(gpu, asset, 1080, false).await?;
+    let source = Source {
+        filename: "proxy.webp".into(),
+        abs_path: None,
+        gpu_path: None,
+        bytes: Some(proxy.bytes),
+    };
+    let reply = gpu.multipart("/v1/vision/analyze", &[], &[source]).await?;
+    let parsed: GpuVisionResponse = serde_json::from_slice(&reply.bytes)
+        .map_err(|e| MoraError::BadRequest(format!("invalid vision JSON: {e}")))?;
 
-    for node in &nodes {
-        let url = format!("{}/v1/vision/analyze", node.endpoint_url);
-        let part = Part::bytes(proxy.bytes.clone()).file_name("proxy.webp");
-        let form = Form::new().part("file", part);
-        match http.post(&url).multipart(form).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let parsed: GpuVisionResponse = resp
-                    .json()
-                    .await
-                    .map_err(|e| MoraError::BadRequest(format!("invalid vision JSON: {e}")))?;
+    let auto_tags: Vec<String> = parsed.auto_tags.into_iter().map(|t| t.tag).collect();
+    let detections: Vec<_> = parsed
+        .faces
+        .into_iter()
+        .chain(parsed.pets)
+        .map(|d| (d.kind, d.label, d.bbox, d.confidence, d.embedding))
+        .collect();
 
-                let auto_tags: Vec<String> = parsed.auto_tags.into_iter().map(|t| t.tag).collect();
-                let mut detections = Vec::new();
-                for f in parsed.faces {
-                    detections.push((f.kind, f.label, f.bbox, f.confidence, f.embedding));
-                }
-                for p in parsed.pets {
-                    detections.push((p.kind, p.label, p.bbox, p.confidence, p.embedding));
-                }
+    let saved_dets = gpu.db.store_vision_result(
+        &asset.id,
+        "siglip2-base-384",
+        &parsed.embedding,
+        &parsed.ocr_text,
+        parsed.dominant_color.as_deref(),
+        parsed.quality.as_ref().map(|q| q.overall),
+        parsed
+            .quality
+            .as_ref()
+            .map(|q| q.is_blurry)
+            .unwrap_or(false),
+        &auto_tags,
+        &detections,
+    )?;
 
-                let saved_dets = db.store_vision_result(
-                    &asset.id,
-                    "siglip2-base-384",
-                    &parsed.embedding,
-                    &parsed.ocr_text,
-                    parsed.dominant_color.as_deref(),
-                    parsed.quality.as_ref().map(|q| q.overall),
-                    parsed.quality.as_ref().map(|q| q.is_blurry).unwrap_or(false),
-                    &auto_tags,
-                    &detections,
-                )?;
-
-                return Ok(json!({
-                    "asset_id": asset.id,
-                    "embedding_dim": parsed.embedding.len(),
-                    "auto_tags": auto_tags,
-                    "detections": saved_dets.len(),
-                    "ocr_chars": parsed.ocr_text.len(),
-                    "elapsed_ms": parsed.elapsed_ms,
-                }));
-            }
-            Ok(resp) => {
-                last_err = format!("{} returned HTTP {}", node.endpoint_url, resp.status());
-            }
-            Err(err) => {
-                last_err = format!("{} error: {err}", node.endpoint_url);
-            }
-        }
-    }
-
-    Err(MoraError::BadRequest(last_err))
+    Ok(json!({
+        "asset_id": asset.id,
+        "embedding_dim": parsed.embedding.len(),
+        "auto_tags": auto_tags,
+        "detections": saved_dets.len(),
+        "ocr_chars": parsed.ocr_text.len(),
+        "elapsed_ms": parsed.elapsed_ms,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -712,21 +1427,11 @@ struct EmbedTextResponse {
     embedding: Vec<f32>,
 }
 
-pub async fn embed_text_with_gpu(
-    db: &MoraDb,
-    http: &reqwest::Client,
-    query: &str,
-) -> Option<Vec<f32>> {
-    let nodes: Vec<ComputeNode> = db
-        .list_compute_nodes()
-        .ok()?
-        .into_iter()
-        .filter(|n| n.enabled)
-        .collect();
-    for node in &nodes {
+pub async fn embed_text_with_gpu(gpu: &Gpu, query: &str) -> Option<Vec<f32>> {
+    for node in gpu.nodes().ok()? {
         let url = format!("{}/v1/vision/embed-text", node.endpoint_url);
-        if let Ok(resp) = http
-            .post(&url)
+        if let Ok(resp) = gpu
+            .authed(gpu.http.post(&url))
             .json(&json!({ "query": query }))
             .timeout(std::time::Duration::from_secs(15))
             .send()
@@ -739,4 +1444,37 @@ pub async fn embed_text_with_gpu(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walk_skips_synology_junk_and_archive_siblings() {
+        let dir = std::env::temp_dir().join(format!("mora-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for p in [
+            "Albums/2024NZ/L1000310.DNG",
+            "Albums/2024NZ/@eaDir/L1000310.DNG/SYNOPHOTO_THUMB_M.jpg",
+            "Albums/2024NZ/._L1000310.DNG",
+            "Edited_JPG/2024NZ/L1000310_edited.jpg",
+            "RawDownload/x.dng",
+            "#recycle/y.jpg",
+        ] {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, b"x").unwrap();
+        }
+        let mut rels: Vec<String> = walk_media(&dir).into_iter().map(|w| w.rel).collect();
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec![
+                "Albums/2024NZ/L1000310.DNG",
+                "Edited_JPG/2024NZ/L1000310_edited.jpg"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

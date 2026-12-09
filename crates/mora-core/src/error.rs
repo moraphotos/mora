@@ -5,6 +5,9 @@ pub enum MoraError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
     #[error("forbidden: {0}")]
     Forbidden(String),
 

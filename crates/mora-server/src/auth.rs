@@ -1,0 +1,425 @@
+//! Household authentication: argon2 passwords, `mora_session` cookie sessions, invites.
+
+use argon2::Argon2;
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use axum::Json;
+use axum::extract::{FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use mora_core::{MoraDb, MoraError, User, VaultKind, VaultRole};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{ApiError, ApiResult, AppState};
+
+pub const SESSION_COOKIE: &str = "mora_session";
+const SESSION_DAYS: i64 = 365;
+const INVITE_DAYS: i64 = 7;
+
+pub fn hash_password(password: &str) -> Result<String, MoraError> {
+    let salt = SaltString::encode_b64(uuid::Uuid::new_v4().as_bytes())
+        .map_err(|e| MoraError::BadRequest(format!("salt: {e}")))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| MoraError::BadRequest(format!("password hashing failed: {e}")))
+}
+
+pub fn verify_password(password: &str, hash: &str) -> bool {
+    PasswordHash::new(hash)
+        .map(|h| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &h)
+                .is_ok()
+        })
+        .unwrap_or(false)
+}
+
+fn session_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == SESSION_COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+fn session_user(db: &MoraDb, headers: &HeaderMap) -> Option<User> {
+    session_token(headers).and_then(|t| db.session_user(&t).ok().flatten())
+}
+
+/// The acting household member, derived from the session cookie.
+/// With auth disabled (`--dev-no-auth` / `--demo-seed`) it falls back to the owner,
+/// and a client-supplied `actor_user_id` is honoured (demo user switcher).
+#[derive(Clone)]
+pub struct Actor {
+    pub user_id: String,
+    from_session: bool,
+    auth_disabled: bool,
+}
+
+impl Actor {
+    pub fn pick(&self, client: Option<String>) -> String {
+        match client.filter(|c| !c.trim().is_empty()) {
+            Some(c) if self.auth_disabled && !self.from_session => c,
+            _ => self.user_id.clone(),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Actor {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(user) = session_user(&state.db, &parts.headers) {
+            return Ok(Actor {
+                user_id: user.id,
+                from_session: true,
+                auth_disabled: state.auth_disabled,
+            });
+        }
+        if state.auth_disabled
+            && let Some(owner) = state.db.first_owner_user()?
+        {
+            return Ok(Actor {
+                user_id: owner.id,
+                from_session: false,
+                auth_disabled: true,
+            });
+        }
+        Err(MoraError::Unauthorized("sign in required".into()).into())
+    }
+}
+
+fn is_public(method: &Method, path: &str) -> bool {
+    let p = path.trim_start_matches("/api/v1");
+    p == "/health"
+        || p.starts_with("/auth/")
+        || p.starts_with("/public/")
+        // GPU / plugin workers (LAN, no browser session)
+        || p == "/plugins/register"
+        || p == "/jobs/claim"
+        || (p.starts_with("/jobs/")
+            && (p.ends_with("/heartbeat") || p.ends_with("/complete") || p.ends_with("/fail")))
+        || (method == Method::POST && p == "/reviews")
+}
+
+/// `GET /assets/{id}/(thumb|original|stream)?share=TOKEN` for public share pages.
+fn share_allows(db: &MoraDb, path: &str, query: &str) -> bool {
+    let Some(token) = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == "share")
+        .map(|(_, v)| v)
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = path
+        .trim_start_matches("/api/v1/assets/")
+        .split('/')
+        .collect();
+    let [asset_id, "thumb" | "original" | "stream"] = parts.as_slice() else {
+        return false;
+    };
+    let Ok(link) = db.get_shared_link_by_token(token) else {
+        return false;
+    };
+    if link.expires_at.is_some_and(|e| chrono::Utc::now() > e) {
+        return false;
+    }
+    if link.asset_id.as_deref() == Some(*asset_id) {
+        return true;
+    }
+    match (&link.album_id, db.get_asset(asset_id)) {
+        (Some(album), Ok(asset)) => db
+            .album_stack_ids(album)
+            .map(|s| s.contains(&asset.stack_id))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Gate every `/api/v1` route behind a session unless auth is disabled.
+pub async fn require_session(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if state.auth_disabled || !path.starts_with("/api/") || is_public(req.method(), &path) {
+        return next.run(req).await;
+    }
+    if session_user(&state.db, req.headers()).is_some()
+        || (req.method() == Method::GET
+            && share_allows(&state.db, &path, req.uri().query().unwrap_or("")))
+    {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized: sign in required" })),
+    )
+        .into_response()
+}
+
+fn with_cookie(body: Value, token: Option<&str>) -> Response {
+    let cookie = match token {
+        Some(t) => {
+            format!("{SESSION_COOKIE}={t}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000")
+        }
+        None => format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"),
+    };
+    let mut resp = Json(body).into_response();
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, v);
+    }
+    resp
+}
+
+fn start_session(state: &AppState, user: &User, headers: &HeaderMap) -> Result<Response, ApiError> {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    let token = state.db.create_session(&user.id, ua, SESSION_DAYS)?;
+    Ok(with_cookie(json!({ "user": user }), Some(&token)))
+}
+
+fn check_password(pw: &str) -> Result<(), ApiError> {
+    if pw.chars().count() < 8 {
+        return Err(MoraError::BadRequest("password must be at least 8 characters".into()).into());
+    }
+    Ok(())
+}
+
+pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
+    let session = session_user(&state.db, &headers);
+    let user = match (&session, state.auth_disabled) {
+        (Some(u), _) => Some(u.clone()),
+        (None, true) => state.db.first_owner_user()?,
+        _ => None,
+    };
+    Ok(Json(json!({
+        "setup_needed": !state.db.any_password_set()?,
+        "authenticated": session.is_some(),
+        "user": user,
+        "auth_disabled": state.auth_disabled,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SetupBody {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
+    password: String,
+}
+
+/// Create (or claim) the first `owner` account. Only allowed before any password exists.
+pub async fn setup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SetupBody>,
+) -> Result<Response, ApiError> {
+    if state.db.any_password_set()? {
+        return Err(
+            MoraError::Conflict("household is already set up; sign in instead".into()).into(),
+        );
+    }
+    check_password(&body.password)?;
+    let name = body
+        .display_name
+        .or(body.username.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Owner".into());
+    let email = body
+        .email
+        .or(body.username)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{}@mora.local", name.to_lowercase().replace(' ', "")));
+    let hash = hash_password(&body.password)?;
+
+    // Claim an existing (pre-auth) owner so their vaults and uploads stay theirs.
+    let existing = match state.db.find_login(&email)? {
+        Some((u, _)) => Some(u),
+        None => state.db.first_owner_user()?,
+    };
+    let user = match existing {
+        Some(u) => u,
+        None => state.db.create_user_with_role(&email, &name, "owner")?,
+    };
+    let user = state
+        .db
+        .set_user_credentials(&user.id, &email, &name, "owner", &hash)?;
+
+    let vaults = state.db.list_vaults()?;
+    if vaults.is_empty() {
+        let root = state
+            .scan_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string());
+        let vault = state.db.create_vault(
+            "Family Shared Archive",
+            VaultKind::Shared,
+            &user.id,
+            root.clone(),
+            false,
+        )?;
+        if root.is_some() {
+            crate::spawn_scan(state.db.clone(), vault.id, user.id.clone());
+        }
+    } else {
+        for v in vaults {
+            if !state
+                .db
+                .list_vault_members(&v.id)?
+                .iter()
+                .any(|m| m.user_id == user.id)
+            {
+                state
+                    .db
+                    .add_vault_member(&v.id, &user.id, VaultRole::Owner, true)?;
+            }
+        }
+    }
+    start_session(&state, &user, &headers)
+}
+
+#[derive(Deserialize)]
+pub struct LoginBody {
+    #[serde(alias = "email", alias = "username")]
+    login: String,
+    password: String,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LoginBody>,
+) -> Result<Response, ApiError> {
+    match state.db.find_login(&body.login)? {
+        Some((user, Some(hash))) if verify_password(&body.password, &hash) => {
+            start_session(&state, &user, &headers)
+        }
+        _ => Err(MoraError::Unauthorized("wrong username or password".into()).into()),
+    }
+}
+
+pub async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    if let Some(t) = session_token(&headers) {
+        state.db.delete_session(&t)?;
+    }
+    Ok(with_cookie(json!({ "ok": true }), None))
+}
+
+#[derive(Deserialize, Default)]
+pub struct InviteBody {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    display_hint: Option<String>,
+}
+
+pub async fn create_invite(
+    State(state): State<AppState>,
+    actor: Actor,
+    body: Option<Json<InviteBody>>,
+) -> ApiResult<Value> {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let can_manage = state.db.list_vaults()?.iter().any(|v| {
+        state
+            .db
+            .list_vault_members(&v.id)
+            .map(|ms| {
+                ms.iter()
+                    .any(|m| m.user_id == actor.user_id && m.role.can_manage_vault())
+            })
+            .unwrap_or(false)
+    });
+    if !can_manage {
+        return Err(MoraError::Forbidden("only owner or co_admin can invite".into()).into());
+    }
+    let role = body
+        .role
+        .as_deref()
+        .and_then(VaultRole::parse)
+        .filter(|r| *r != VaultRole::Owner)
+        .unwrap_or(VaultRole::CoAdmin);
+    let invite = state.db.create_invite(
+        role.as_str(),
+        &actor.user_id,
+        body.display_hint,
+        INVITE_DAYS,
+    )?;
+    Ok(Json(json!({
+        "token": invite.token,
+        "invite_path": format!("/invite/{}", invite.token),
+        "role": invite.role,
+        "expires_at": invite.expires_at,
+    })))
+}
+
+pub async fn get_invite(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> ApiResult<Value> {
+    let inv = state.db.get_open_invite(&token)?;
+    Ok(Json(json!({
+        "valid": true,
+        "role": inv.role,
+        "display_hint": inv.display_hint,
+        "expires_at": inv.expires_at,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct AcceptInviteBody {
+    token: String,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(alias = "username")]
+    display_name: String,
+    password: String,
+}
+
+pub async fn accept_invite(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<AcceptInviteBody>,
+) -> Result<Response, ApiError> {
+    check_password(&body.password)?;
+    let name = body.display_name.trim().to_string();
+    if name.is_empty() {
+        return Err(MoraError::BadRequest("display_name is required".into()).into());
+    }
+    let email = body
+        .email
+        .filter(|e| !e.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}-{}@mora.local",
+                name.to_lowercase().replace(' ', ""),
+                &body.token[..6]
+            )
+        });
+    let hash = hash_password(&body.password)?;
+    let user = state.db.accept_invite(&body.token, &email, &name, &hash)?;
+    start_session(&state, &user, &headers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_roundtrip() {
+        let h = hash_password("correct horse").unwrap();
+        assert!(verify_password("correct horse", &h));
+        assert!(!verify_password("wrong", &h));
+    }
+}

@@ -1,0 +1,27 @@
+# Mora Photos on lulucat (Synology DS920+)
+#   docker compose -f docker-compose.nas.yml up -d --build
+# First visit http://lulucat:2288 creates the owner account and scans /photos.
+services:
+  mora:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mora:0.4
+    platform: linux/amd64
+    container_name: mora
+    restart: unless-stopped
+    ports:
+      - "2288:2288"
+    volumes:
+      - /volume1/PhotosArchive:/photos:rw
+      - /volume1/docker/mora/data:/data:rw
+      - /volume1/docker/mora/cache:/cache:rw
+    environment:
+      MORA_BIND: 0.0.0.0:2288
+      MORA_DB: /data/mora.db
+      MORA_CACHE_DIR: /cache
+      MORA_SCAN_DIR: /photos
+      MORA_GPU_ENDPOINT: http://192.168.31.25:8120
+      # GPU node mounts /volume1/PhotosArchive here; RAWs are read in place, not uploaded
+      MORA_NAS_GPU_ROOT: /mnt/photos-archive
+      MORA_GPU_TOKEN: ${MORA_GPU_TOKEN:-}

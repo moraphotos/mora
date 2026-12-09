@@ -1,6 +1,7 @@
 pub mod db;
 pub mod error;
 pub mod models;
+pub mod stack;
 
 pub use db::MoraDb;
 pub use error::{MoraError, Result};

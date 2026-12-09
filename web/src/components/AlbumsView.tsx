@@ -11,6 +11,9 @@ import {
   Trash2,
 } from "lucide-react";
 import { Album, Asset, SharedLink } from "../types";
+import { api, media } from "../api";
+import { DarkroomCatalog } from "../darkroom";
+import { RollOfFilm } from "./RollOfFilm";
 
 interface AlbumsViewProps {
   albums: Album[];
@@ -19,6 +22,7 @@ interface AlbumsViewProps {
   onRefresh: () => Promise<void>;
   onOpenAsset: (asset: Asset, list: Asset[]) => void;
   onToast: (msg: string) => void;
+  catalog: DarkroomCatalog;
 }
 
 export function AlbumsView({
@@ -28,6 +32,7 @@ export function AlbumsView({
   onRefresh,
   onOpenAsset,
   onToast,
+  catalog,
 }: AlbumsViewProps) {
   const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null);
   const [albumAssets, setAlbumAssets] = useState<Asset[]>([]);
@@ -45,6 +50,8 @@ export function AlbumsView({
   useEffect(() => {
     if (activeAlbumId) {
       loadAlbumAssets(activeAlbumId).catch(() => setAlbumAssets([]));
+      // index follows your eyes: vision-index this album first
+      api("/vision/prioritize", { body: { album_id: activeAlbumId } }).catch(() => {});
     }
   }, [activeAlbumId, loadAlbumAssets]);
 
@@ -155,7 +162,17 @@ export function AlbumsView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <RollOfFilm
+              target={{ album_id: activeAlbum.id }}
+              title={activeAlbum.title}
+              catalog={catalog}
+              onToast={onToast}
+              onDone={() => {
+                loadAlbumAssets(activeAlbum.id).catch(() => {});
+                onRefresh();
+              }}
+            />
             <button
               onClick={() => handleShareAlbum(activeAlbum)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-[#4E60EC] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#3f4fd6]"
@@ -412,18 +429,25 @@ export function PublicSharePage({ token }: { token: string }) {
               key={a.id}
               className="overflow-hidden rounded-2xl border border-black/8 bg-white shadow-2xs"
             >
-              <a href={`/api/v1/assets/${a.id}/original`} target="_blank" rel="noreferrer">
-                <img
-                  src={`/api/v1/assets/${a.id}/thumb?size=480`}
-                  alt={a.rel_path}
-                  className="aspect-[4/3] w-full object-cover"
+              {a.media_type === "video" ? (
+                <video
+                  controls
+                  playsInline
+                  preload="none"
+                  poster={media.thumb(a.id, 480, token)}
+                  src={media.stream(a.id, token)}
+                  className="aspect-[4/3] w-full bg-black object-cover"
                 />
-              </a>
+              ) : (
+                <a href={media.original(a.id, token)} target="_blank" rel="noreferrer">
+                  <img src={media.thumb(a.id, 480, token)} alt={a.rel_path} loading="lazy" className="aspect-[4/3] w-full object-cover" />
+                </a>
+              )}
               <div className="flex items-center justify-between px-3 py-2 text-xs">
                 <span className="truncate font-medium">{a.rel_path.split("/").pop()}</span>
                 {data.link.allow_download && (
                   <a
-                    href={`/api/v1/assets/${a.id}/original`}
+                    href={media.original(a.id, token)}
                     download={a.rel_path.split("/").pop()}
                     className="text-neutral-500 hover:text-[#4E60EC]"
                   >

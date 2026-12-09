@@ -68,7 +68,82 @@ export interface Asset {
   trashed_at: string | null;
   trashed_by_user_id: string | null;
   trash_reason: string | null;
+  trash_expires_at?: string | null;
   created_at: string;
+  stack_id: string;
+  stack_role: StackRole;
+  stack_pinned?: boolean;
+  file_size?: number;
+  duration_ms?: number | null;
+  recipe_id?: string | null;
+  trip_folder?: string;
+  stack_count?: number;
+  has_raw?: boolean;
+  has_edit?: boolean;
+}
+
+export type StackRole = "negative" | "camera" | "edit" | "recipe";
+
+/** Ultra-light timeline row (one per stack cover). */
+export interface TimelineItem {
+  id: string;
+  stack_id: string;
+  stack_count: number;
+  stack_role: StackRole;
+  has_raw: boolean;
+  has_edit: boolean;
+  media_type: string;
+  duration_ms: number | null;
+  captured_at: string;
+  width: number | null;
+  height: number | null;
+  dominant_color: string | null;
+  camera_model: string | null;
+  has_gps: boolean;
+  has_recipe: boolean;
+  is_favorite: boolean;
+  trip_folder: string;
+  original_filename: string;
+}
+
+export interface StackLayer extends Asset {
+  recipe: Recipe | null;
+}
+
+export interface StackDetail {
+  stack_id: string;
+  cover_asset_id: string | null;
+  darkroom_source_asset_id: string | null;
+  layers: StackLayer[];
+}
+
+export interface TrashSummary {
+  count: number;
+  stack_count: number;
+  total_bytes: number;
+}
+
+export interface AuthStatus {
+  setup_needed: boolean;
+  authenticated: boolean;
+  user: User | null;
+  auth_disabled: boolean;
+}
+
+/** One darkroom pipeline stage, as stored in recipes and sent to `/darkroom/pipeline`. */
+export interface Stage {
+  plugin: string;
+  enabled: boolean;
+  params: Record<string, unknown>;
+}
+
+/** Schema of a stage (builtin or `@mora_filter` custom), from the GPU manifest. */
+export interface StageSpec {
+  id: string;
+  name: string;
+  kind?: "builtin" | "custom";
+  description?: string;
+  controls: UiControl[];
 }
 
 export interface Album {
@@ -144,12 +219,14 @@ export interface Recipe {
     enabled: boolean;
     params: Record<string, unknown>;
   }[];
+  stages?: Stage[];
+  grain_seed?: number;
   updated_at: string;
 }
 
 export interface UiControl {
   key: string;
-  type: "slider" | "select" | "toggle" | "text";
+  type: "slider" | "select" | "toggle" | "text" | "color";
   label: string;
   default?: string | number | boolean;
   min?: number;
@@ -172,7 +249,11 @@ export interface PluginRecord {
     slot?: string;
     title?: string;
     controls?: UiControl[];
+    config_controls?: UiControl[];
   };
+  enabled?: boolean;
+  config?: Record<string, unknown> | null;
+  last_seen_at?: string;
 }
 
 export interface ComputeNodeStatus {
@@ -185,6 +266,9 @@ export interface ComputeNodeStatus {
   latency_ms: number | null;
   health?: {
     node_name?: string;
+    version?: string;
+    nas_mount_root?: string | null;
+    caches?: Record<string, { entries?: number; bytes?: number; ram_bytes?: number; disk_bytes?: number; [k: string]: unknown }>;
     gpu?: {
       backend: string;
       device_name: string;
@@ -196,7 +280,15 @@ export interface ComputeNodeStatus {
     capabilities?: string[];
     engines?: {
       thumbnail?: string;
-      spektrafilm?: { available: boolean; version: string | null };
+      spektrafilm?: {
+        available: boolean;
+        version: string | null;
+        film_stocks?: number;
+        print_papers?: number;
+        grain?: string;
+      };
+      heif?: boolean;
+      ffmpeg?: boolean;
       vision?: { device: string; siglip_model: string; modules: Record<string, string> };
       rawpy?: boolean;
     };
@@ -214,11 +306,15 @@ export interface ComputeNodeStatus {
 
 export interface VisionIndexState {
   running: boolean;
+  paused?: boolean;
   total: number;
   completed: number;
   failed: number;
   last_error: string | null;
   elapsed_ms: number;
+  current_asset_id?: string | null;
+  priority_queue?: number;
+  recent_failures?: { asset_id: string; error: string; at: string }[];
 }
 
 export interface ReviewProposal {
@@ -272,4 +368,28 @@ export function formatCamera(asset: Asset): string {
       .trim();
   }
   return asset.camera_make?.trim() ?? "";
+}
+
+/** Full asset → the light timeline row shape (Explore / Trash reuse the virtual grid). */
+export function assetToItem(a: Asset): TimelineItem {
+  return {
+    id: a.id,
+    stack_id: a.stack_id ?? a.id,
+    stack_count: a.stack_count ?? 1,
+    stack_role: a.stack_role ?? "camera",
+    has_raw: a.has_raw ?? false,
+    has_edit: a.has_edit ?? false,
+    media_type: a.media_type,
+    duration_ms: a.duration_ms ?? null,
+    captured_at: a.taken_at ?? a.created_at,
+    width: a.width,
+    height: a.height,
+    dominant_color: a.dominant_color,
+    camera_model: a.camera_model,
+    has_gps: a.latitude !== null && a.longitude !== null,
+    has_recipe: a.has_recipe,
+    is_favorite: a.is_favorite,
+    trip_folder: a.trip_folder ?? "",
+    original_filename: a.rel_path.split("/").pop() ?? a.rel_path,
+  };
 }

@@ -1,30 +1,40 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  ArrowLeft,
   Bot,
+  ClipboardPaste,
   Cpu,
+  FolderPlus,
   Heart,
   Image as ImageIcon,
   Images,
+  LogOut,
   Map as MapIcon,
   Search,
   Trash2,
+  Upload,
   Users,
+  X,
 } from "lucide-react";
 import {
   Album,
   Asset,
+  AuthStatus,
   ComputeNodeStatus,
   NavSection,
   PluginRecord,
   ReviewProposal,
   SharedLink,
   SystemStats,
+  TimelineItem,
   User,
   Vault,
   VisionIndexState,
 } from "./types";
-import { TimelineView } from "./components/TimelineView";
+import { api, ApiError, isTyping } from "./api";
+import { DarkroomCatalog, extractRecipe, initialCatalog, loadCatalog, recipeClipboard, recipeOfStack, useRecipeClipboard } from "./darkroom";
+import { VirtualTimeline } from "./components/VirtualTimeline";
 import { LightboxDarkroom } from "./components/LightboxDarkroom";
 import { ExploreSearchView } from "./components/ExploreSearchView";
 import { PeoplePetsView } from "./components/PeoplePetsView";
@@ -32,268 +42,318 @@ import { MapView } from "./components/MapView";
 import { AlbumsView, PublicSharePage } from "./components/AlbumsView";
 import { ReviewInboxView } from "./components/ReviewInboxView";
 import { ComputePluginsView } from "./components/ComputePluginsView";
+import { TrashView } from "./components/TrashView";
+import { IndexingPill } from "./components/IndexingPill";
+import { RollOfFilm } from "./components/RollOfFilm";
+import { InviteScreen, LoginScreen, SetupScreen } from "./components/AuthScreens";
 
 export function App() {
-  // Handle standalone public share links `/share/<token>`
-  const shareMatch = window.location.pathname.match(/^\/share\/([^/]+)/);
-  if (shareMatch) {
-    return <PublicSharePage token={shareMatch[1]} />;
-  }
+  const share = window.location.pathname.match(/^\/share\/([^/]+)/);
+  if (share) return <PublicSharePage token={share[1]} />;
+  return <AuthGate />;
+}
 
+/* ------------------------------------------------------------------ auth gate */
+
+function AuthGate() {
+  const invite = window.location.pathname.match(/^\/invite\/([^/]+)/);
+  const [status, setStatus] = useState<AuthStatus | null>(null);
+
+  const refresh = useCallback(() => {
+    api<AuthStatus>("/auth/status")
+      .then(setStatus)
+      .catch(() => setStatus({ setup_needed: false, authenticated: false, user: null, auth_disabled: true }));
+  }, []);
+
+  useEffect(refresh, [refresh]);
+
+  if (invite && !status?.authenticated) return <InviteScreen token={invite[1]} onDone={refresh} />;
+  if (!status) return <div className="h-full bg-[#FDFBF8]" />;
+  if (status.auth_disabled || status.authenticated) return <Library auth={status} onAuthChanged={refresh} />;
+  if (status.setup_needed) return <SetupScreen onDone={refresh} />;
+  return <LoginScreen onDone={refresh} />;
+}
+
+/* ------------------------------------------------------------------ library */
+
+type Toast = { id: number; text: string };
+type Undo = { ids: string[]; count: number; until: number };
+const TIMELINE_SECTIONS: NavSection[] = ["photos", "favorites", "archive"];
+
+function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () => void }) {
   const [section, setSection] = useState<NavSection>("photos");
   const [stats, setStats] = useState<SystemStats | null>(null);
   const [users, setUsers] = useState<User[]>([]);
-  const [activeUserId, setActiveUserId] = useState<string>("");
+  const [switchUserId, setSwitchUserId] = useState("");
   const [vaults, setVaults] = useState<Vault[]>([]);
-  const [selectedVaultId, setSelectedVaultId] = useState<string>("all");
-  const [assets, setAssets] = useState<Asset[]>([]);
+  const [selectedVaultId, setSelectedVaultId] = useState("all");
+  const [items, setItems] = useState<TimelineItem[]>([]);
+  const [loadingItems, setLoadingItems] = useState(false);
+  const [trip, setTrip] = useState<string | null>(null);
   const [albums, setAlbums] = useState<Album[]>([]);
   const [sharedLinks, setSharedLinks] = useState<SharedLink[]>([]);
   const [plugins, setPlugins] = useState<PluginRecord[]>([]);
   const [computeNodes, setComputeNodes] = useState<ComputeNodeStatus[]>([]);
   const [reviews, setReviews] = useState<ReviewProposal[]>([]);
-  const [visionState, setVisionState] = useState<VisionIndexState | null>(null);
+  const [vision, setVision] = useState<VisionIndexState | null>(null);
+  const [catalog, setCatalog] = useState<DarkroomCatalog>(() => initialCatalog());
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
-  const [quickSearch, setQuickSearch] = useState<string>("");
-  const [exploreQuery, setExploreQuery] = useState<string>("");
-  const [toast, setToast] = useState<string | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [quickSearch, setQuickSearch] = useState("");
+  const [exploreQuery, setExploreQuery] = useState("");
+  const [toast, setToast] = useState<Toast | null>(null);
+  const [undo, setUndo] = useState<Undo | null>(null);
+  const [lightbox, setLightbox] = useState<{ ids: string[]; index: number; nonce: number } | null>(null);
+  const [trashKey, setTrashKey] = useState(0);
+  const [uploading, setUploading] = useState(false);
+  const clip = useRecipeClipboard();
+  const uploadRef = useRef<HTMLInputElement | null>(null);
 
-  // Lightbox state
-  const [lightboxAsset, setLightboxAsset] = useState<Asset | null>(null);
-  const [lightboxList, setLightboxList] = useState<Asset[]>([]);
+  const me = auth.user;
+  const activeUserId = auth.auth_disabled ? switchUserId || me?.id || users[0]?.id || "" : me?.id ?? "";
+  const notify = useCallback((text: string) => setToast({ id: Date.now(), text }), []);
 
-  const darkroomPlugin = useMemo(
-    () => plugins.find((p) => p.capabilities.includes("darkroom.pipeline")) ?? null,
-    [plugins]
-  );
+  const darkroomPlugin = useMemo(() => plugins.find((p) => p.capabilities.includes("darkroom.pipeline")) ?? null, [plugins]);
+  const onlineGpu = useMemo(() => computeNodes.find((n) => n.online) ?? null, [computeNodes]);
 
-  const onlineGpu = useMemo(
-    () => computeNodes.find((n) => n.online) ?? null,
-    [computeNodes]
-  );
-
-  const loadSectionAssets = useCallback(
-    async (sec: NavSection, vaultFilter: string) => {
-      const qs = new URLSearchParams();
-      if (sec === "photos" && vaultFilter !== "all") qs.set("vault_id", vaultFilter);
-      if (sec === "trash") qs.set("trashed", "true");
-      if (sec === "favorites") qs.set("favorites", "true");
-      if (sec === "archive") qs.set("archived", "true");
-      if (["photos", "favorites", "archive", "trash"].includes(sec)) {
-        const list: Asset[] = await fetch(`/api/v1/timeline?${qs.toString()}`).then((r) =>
-          r.json()
-        );
-        setAssets(list);
-      }
+  /* ---------------- data */
+  const handleError = useCallback(
+    (e: unknown) => {
+      if (e instanceof ApiError && e.status === 401) onAuthChanged();
+      else notify(`Cannot reach Mora Core: ${(e as Error).message}`);
     },
-    []
+    [notify, onAuthChanged]
   );
+
+  const refreshStats = useCallback(() => {
+    api<SystemStats>("/system/info").then(setStats).catch(() => {});
+  }, []);
 
   const refreshAll = useCallback(async () => {
-    const [s, u, v, al, sh, p, c, r, vs] = await Promise.all([
-      fetch("/api/v1/system/info").then((res) => res.json()),
-      fetch("/api/v1/users").then((res) => res.json()),
-      fetch("/api/v1/vaults").then((res) => res.json()),
-      fetch("/api/v1/albums").then((res) => res.json()),
-      fetch("/api/v1/share-links").then((res) => res.json()),
-      fetch("/api/v1/plugins").then((res) => res.json()),
-      fetch("/api/v1/compute/nodes").then((res) => res.json()),
-      fetch("/api/v1/reviews").then((res) => res.json()),
-      fetch("/api/v1/vision/status").then((res) => res.json()),
-    ]);
-    setStats(s);
-    setUsers(u);
-    setActiveUserId((prev) => prev || u[0]?.id || "");
-    setVaults(v);
-    setAlbums(al);
-    setSharedLinks(sh);
-    setPlugins(p);
-    setComputeNodes(c);
-    setReviews(r);
-    setVisionState(vs);
-    await loadSectionAssets(section, selectedVaultId);
-  }, [loadSectionAssets, section, selectedVaultId]);
+    try {
+      const [s, u, v, al, sh, p, c, r, vs] = await Promise.all([
+        api<SystemStats>("/system/info"),
+        api<User[]>("/users"),
+        api<Vault[]>("/vaults"),
+        api<Album[]>("/albums"),
+        api<SharedLink[]>("/share-links"),
+        api<PluginRecord[]>("/plugins"),
+        api<ComputeNodeStatus[]>("/compute/nodes"),
+        api<ReviewProposal[]>("/reviews"),
+        api<VisionIndexState>("/vision/status"),
+      ]);
+      setStats(s);
+      setUsers(u);
+      setVaults(v);
+      setAlbums(al);
+      setSharedLinks(sh);
+      setPlugins(p);
+      setComputeNodes(c);
+      setReviews(r);
+      setVision(vs);
+    } catch (e) {
+      handleError(e);
+    }
+  }, [handleError]);
 
   useEffect(() => {
-    refreshAll().catch(() => setToast("Cannot reach Mora Core API on :8080"));
+    refreshAll();
   }, [refreshAll]);
 
+  const loadTimeline = useCallback(async () => {
+    if (!TIMELINE_SECTIONS.includes(section) || vaults.length === 0) return;
+    const filter = section === "favorites" ? "favorites" : section === "archive" ? "archived" : "all";
+    const targets = selectedVaultId === "all" ? vaults : vaults.filter((v) => v.id === selectedVaultId);
+    setLoadingItems(true);
+    try {
+      const lists = await Promise.all(targets.map((v) => api<TimelineItem[]>(`/vaults/${v.id}/timeline?filter=${filter}`)));
+      const merged = lists.flat();
+      if (lists.length > 1) merged.sort((a, b) => (a.captured_at < b.captured_at ? 1 : a.captured_at > b.captured_at ? -1 : 0));
+      setItems(merged);
+    } catch (e) {
+      handleError(e);
+    } finally {
+      setLoadingItems(false);
+    }
+  }, [section, selectedVaultId, vaults, handleError]);
+
   useEffect(() => {
-    loadSectionAssets(section, selectedVaultId).catch(() => {});
-  }, [section, selectedVaultId, loadSectionAssets]);
+    loadTimeline();
+  }, [loadTimeline]);
 
-  // Poll vision progress cleanly while indexing is running
+  const refreshCatalog = useCallback(() => {
+    loadCatalog(darkroomPlugin, onlineGpu).then(setCatalog);
+  }, [darkroomPlugin, onlineGpu]);
+
+  useEffect(refreshCatalog, [refreshCatalog]);
+
+  // Vision progress: poll only while something is happening
+  const indexing = !!vision && (vision.running || !!vision.paused || !!vision.priority_queue);
   useEffect(() => {
-    if (!visionState?.running) return;
-    const timer = setInterval(async () => {
-      const vs: VisionIndexState = await fetch("/api/v1/vision/status").then((r) => r.json());
-      setVisionState(vs);
-      if (!vs.running) {
-        clearInterval(timer);
-        setToast(`GPU Vision indexing finished (${vs.completed}/${vs.total} photos)`);
-        await refreshAll();
-      }
-    }, 1500);
-    return () => clearInterval(timer);
-  }, [visionState?.running, refreshAll]);
+    if (!indexing) return;
+    const t = setInterval(() => {
+      api<VisionIndexState>("/vision/status")
+        .then((vs) => {
+          setVision(vs);
+          if (!vs.running && !vs.paused && !vs.priority_queue) refreshStats();
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(t);
+  }, [indexing, refreshStats]);
 
-  async function startVisionIndex(force: boolean) {
-    const res = await fetch(`/api/v1/vision/index?force=${force}`, { method: "POST" });
-    if (res.ok) {
-      const vs: VisionIndexState = await res.json();
-      setVisionState(vs);
-      if (vs.total === 0) {
-        setToast("All photos are already indexed with Vision AI!");
-      } else {
-        setToast(`Started GPU Vision indexing for ${vs.total} photo(s) on RTX 3080 Ti`);
-      }
-    }
-  }
+  // Toast lifetimes
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(t);
+  }, [toast]);
+  useEffect(() => {
+    if (!undo) return;
+    const t = setTimeout(() => setUndo(null), undo.until - Date.now());
+    return () => clearTimeout(t);
+  }, [undo]);
 
-  async function handleToggleFavorite(asset: Asset) {
-    if (!activeUserId) return;
-    const res = await fetch(`/api/v1/assets/${asset.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ actor_user_id: activeUserId, is_favorite: !asset.is_favorite }),
-    });
-    if (res.ok) {
-      const updated: Asset = await res.json();
-      setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
-      await refreshAll();
-    }
-  }
-
-  async function handleBatchAction(
-    action: string,
-    assetIds: string[],
-    extra?: { album_id?: string; recipe_params?: Record<string, unknown> }
-  ) {
-    if (!activeUserId) return;
-    const res = await fetch("/api/v1/assets/batch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        actor_user_id: activeUserId,
-        asset_ids: assetIds,
-        action,
-        ...extra,
-      }),
-    });
-    if (res.ok) {
-      const rep = await res.json();
-      setToast(`Applied "${action}" to ${rep.affected} photo(s)`);
-      await refreshAll();
-    }
-  }
-
-  async function handleTrashOrRestore(asset: Asset) {
-    if (!activeUserId) return;
-    const isTrashed = Boolean(asset.trashed_at);
-    const endpoint = isTrashed
-      ? `/api/v1/assets/${asset.id}/restore`
-      : `/api/v1/assets/${asset.id}/trash`;
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        actor_user_id: activeUserId,
-        reason: isTrashed ? undefined : "Removed from shared family vault",
-      }),
-    });
-    if (res.ok) {
-      const actor = users.find((u) => u.id === activeUserId)?.display_name ?? activeUserId;
-      setToast(
-        isTrashed
-          ? `${actor} restored ${asset.rel_path} from Shared Trash`
-          : `${actor} moved ${asset.rel_path} to Shared Trash`
+  /* ---------------- zero-friction shared trash + ⌘Z */
+  const trash = useCallback(
+    async (targets: { id: string; stack_id: string }[], scope: "stack" | "layer" = "stack") => {
+      const ids = new Set(targets.map((t) => t.id));
+      const stacks = new Set(targets.map((t) => t.stack_id));
+      setItems((prev) => prev.filter((i) => (scope === "stack" ? !stacks.has(i.stack_id) : !ids.has(i.id))));
+      const results = await Promise.all(
+        targets.map((t) =>
+          api<{ trashed: string[] }>(`/assets/${t.id}?scope=${scope}`, { method: "DELETE" }).catch((e: Error) => ({ trashed: [] as string[], error: e.message }))
+        )
       );
-      setLightboxAsset(null);
-      await refreshAll();
-    } else {
-      const err = await res.json().catch(() => ({ error: "Action forbidden" }));
-      setToast(`Denied: ${err.error}`);
-    }
-  }
+      const trashed = results.flatMap((r) => r.trashed);
+      const failed = results.find((r) => "error" in r) as { error: string } | undefined;
+      if (failed) {
+        notify(`部分照片无法删除：${failed.error}`);
+        loadTimeline();
+      }
+      if (scope === "layer") loadTimeline();
+      if (trashed.length) {
+        setUndo({ ids: trashed, count: targets.length, until: Date.now() + 10_000 });
+        setTrashKey((k) => k + 1);
+        refreshStats();
+      }
+      return trashed;
+    },
+    [notify, loadTimeline, refreshStats]
+  );
 
-  async function handlePurgeAsset(asset: Asset) {
-    if (!activeUserId) return;
-    const res = await fetch(
-      `/api/v1/assets/${asset.id}/purge?actor_user_id=${encodeURIComponent(activeUserId)}`,
-      { method: "DELETE" }
+  const doUndo = useCallback(async () => {
+    if (!undo) return;
+    setUndo(null);
+    try {
+      const r = await api<{ count: number }>("/trash/restore", { body: { asset_ids: undo.ids, scope: "layer" } });
+      notify(`已撤销 · 恢复 ${r.count} 个文件`);
+      loadTimeline();
+      setTrashKey((k) => k + 1);
+      refreshStats();
+    } catch (e) {
+      notify(`撤销失败：${(e as Error).message}`);
+    }
+  }, [undo, notify, loadTimeline, refreshStats]);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (isTyping(e)) return;
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z" && undo) {
+        e.preventDefault();
+        doUndo();
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, doUndo]);
+
+  /* ---------------- grid actions */
+  async function toggleFavorite(it: TimelineItem) {
+    const next = !it.is_favorite;
+    setItems((prev) =>
+      section === "favorites" && !next ? prev.filter((i) => i.id !== it.id) : prev.map((i) => (i.id === it.id ? { ...i, is_favorite: next } : i))
     );
-    if (res.ok) {
-      setToast(`Permanently purged ${asset.rel_path} from Mora index`);
-      await refreshAll();
+    await api(`/assets/${it.id}`, { method: "PATCH", body: { actor_user_id: activeUserId, is_favorite: next } }).catch(handleError);
+  }
+
+  async function batch(action: string, ids: string[], extra: Record<string, unknown> = {}) {
+    try {
+      const r = await api<{ affected: number }>("/assets/batch", { body: { actor_user_id: activeUserId, asset_ids: ids, action, ...extra } });
+      return r.affected;
+    } catch (e) {
+      notify((e as Error).message);
+      return 0;
     }
   }
 
-  async function handleUploadFiles(files: FileList | File[]) {
-    const targetVault =
-      selectedVaultId !== "all"
-        ? vaults.find((v) => v.id === selectedVaultId)
-        : vaults.find((v) => v.kind === "shared") ?? vaults[0];
-    if (!targetVault) return;
+  async function applyRecipe(targets: TimelineItem[], stages: unknown[], label: string) {
+    const n = await batch("apply_recipe", targets.map((t) => t.id), { stages, create_virtual_copy: true, name: label });
+    if (n) {
+      notify(`已将「${label}」应用到 ${n} 张照片 · 生成虚拟副本`);
+      loadTimeline();
+    }
+  }
 
-    setBusyAction("upload");
+  async function copyRecipe(it: TimelineItem) {
+    const r = await recipeOfStack(it.stack_id).catch(() => null);
+    if (!r) return notify("这张照片还没有胶片配方");
+    recipeClipboard.set(r.stages, r.name);
+    notify(`已复制配方「${r.name}」· 选中照片按 ⌘V 粘贴`);
+  }
+
+  function pasteRecipe(targets: TimelineItem[]) {
+    const c = recipeClipboard.get();
+    if (!c) return notify("先选中一张有配方的照片按 ⌘C");
+    applyRecipe(targets, c.stages, c.label);
+  }
+
+  async function stealRecipe(file: File, targets: TimelineItem[]) {
+    try {
+      const stages = await extractRecipe(file);
+      await applyRecipe(targets, stages, `From ${file.name.replace(/\.[^.]+$/, "")}`);
+    } catch (e) {
+      notify(`${file.name} 里没有 Mora 配方：${(e as Error).message}`);
+    }
+  }
+
+  async function upload(files: File[]) {
+    const target = selectedVaultId !== "all" ? vaults.find((v) => v.id === selectedVaultId) : vaults.find((v) => v.kind === "shared") ?? vaults[0];
+    if (!target || !files.length) return;
+    setUploading(true);
     try {
       const fd = new FormData();
       if (activeUserId) fd.append("actor_user_id", activeUserId);
-      for (const f of Array.from(files)) {
-        fd.append("file", f, f.name);
-      }
-      const res = await fetch(`/api/v1/vaults/${targetVault.id}/upload`, {
-        method: "POST",
-        body: fd,
-      });
-      if (res.ok) {
-        const uploaded: Asset[] = await res.json();
-        setToast(`Uploaded & AI-indexed ${uploaded.length} photo(s) into "${targetVault.name}"`);
-        await refreshAll();
-      } else {
-        setToast("Upload failed");
-      }
+      files.forEach((f) => fd.append("file", f, f.name));
+      const up = await api<Asset[]>(`/vaults/${target.id}/upload`, { method: "POST", body: fd });
+      notify(`Uploaded ${up.length} file(s) into “${target.name}”`);
+      loadTimeline();
+      refreshStats();
+    } catch (e) {
+      notify(`Upload failed: ${(e as Error).message}`);
     } finally {
-      setBusyAction(null);
+      setUploading(false);
     }
   }
 
-  async function handleBenchmarkThumbs() {
-    const targetVault =
-      selectedVaultId !== "all"
-        ? vaults.find((v) => v.id === selectedVaultId)
-        : vaults.find((v) => v.root_path);
-    if (!targetVault) return;
-    setBusyAction("prewarm");
-    try {
-      const res = await fetch(`/api/v1/compute/prewarm/${targetVault.id}?size=480&force=true`, {
-        method: "POST",
-      });
-      if (res.ok) {
-        const rep = await res.json();
-        setToast(
-          `RTX 3080 Ti rendered ${rep.gpu_rendered}/${rep.total_assets} WebP thumbnails in ${rep.total_elapsed_ms} ms (${rep.cpu_fallback} CPU fallback)`
-        );
-        await refreshAll();
-      }
-    } finally {
-      setBusyAction(null);
-    }
+  function openTrip(t: string) {
+    setTrip(t);
+    api<{ status: VisionIndexState }>("/vision/prioritize", { body: { trip_folder: t } })
+      .then((r) => r.status && setVision(r.status))
+      .catch(() => {});
   }
 
-  const navItems: {
-    id: NavSection;
-    label: string;
-    icon: React.ComponentType<{ className?: string }>;
-    badge?: number;
-    group: "library" | "system";
-  }[] = [
+  const openAssets = (a: Asset, list: Asset[]) =>
+    setLightbox({ ids: list.map((x) => x.id), index: Math.max(0, list.findIndex((x) => x.id === a.id)), nonce: 0 });
+
+  const visibleItems = useMemo(() => (trip ? items.filter((i) => i.trip_folder === trip) : items), [items, trip]);
+
+  /* ---------------- nav */
+  const nav: { id: NavSection; label: string; icon: typeof ImageIcon; badge?: number; group: "library" | "system" }[] = [
     { id: "photos", label: "Photos", icon: ImageIcon, badge: stats?.active_assets, group: "library" },
-    { id: "explore", label: "Explore & Search", icon: Search, group: "library" },
+    { id: "explore", label: "Explore", icon: Search, group: "library" },
     { id: "people", label: "People & Pets", icon: Users, badge: stats?.entities, group: "library" },
-    { id: "map", label: "Places Map", icon: MapIcon, badge: stats?.geotagged_assets, group: "library" },
-    { id: "albums", label: "Albums & Shares", icon: Images, badge: stats?.albums, group: "library" },
+    { id: "map", label: "Places", icon: MapIcon, badge: stats?.geotagged_assets, group: "library" },
+    { id: "albums", label: "Albums", icon: Images, badge: stats?.albums, group: "library" },
     { id: "favorites", label: "Favorites", icon: Heart, badge: stats?.favorites_assets, group: "library" },
     { id: "archive", label: "Archive", icon: Archive, badge: stats?.archived_assets, group: "library" },
     { id: "trash", label: "Shared Trash", icon: Trash2, badge: stats?.trashed_assets, group: "library" },
@@ -301,377 +361,452 @@ export function App() {
     { id: "compute", label: "GPU & Plugins", icon: Cpu, badge: stats?.plugins, group: "system" },
   ];
 
-  return (
-    <div className="flex min-h-screen bg-[#FDFBF8] text-[#171826]">
-      {/* Immich-Style Sleek Left Sidebar */}
-      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-black/8 bg-white/90 px-3 py-4 backdrop-blur md:flex">
-        <div
-          onClick={() => setSection("photos")}
-          className="flex cursor-pointer items-center gap-2.5 px-2.5 pb-4"
-        >
-          <img src="/mora-icon.svg" alt="Mora" className="h-8 w-8 rounded-xl shadow-xs" />
+  function go(s: NavSection) {
+    setSection(s);
+    setTrip(null);
+    if (s !== "people") setSelectedEntityId(null);
+  }
+
+  const isTimeline = TIMELINE_SECTIONS.includes(section);
+  const sectionTitle = section === "favorites" ? "Favorites" : section === "archive" ? "Archive" : "Photos";
+
+  const timelineHeader = (
+    <div className="space-y-3 pb-3">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="flex items-center gap-3">
+          {trip && (
+            <button onClick={() => setTrip(null)} className="rounded-xl border border-black/10 bg-white p-2 hover:bg-neutral-50" title="Back to timeline">
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+          )}
           <div>
-            <div className="text-sm font-semibold leading-tight tracking-tight">Mora Photos</div>
-            <div className="text-[10px] text-neutral-400">
-              v{stats?.version ?? "0.3.0"} · Co-Owned Library
-            </div>
+            <h1 className="text-xl font-semibold tracking-tight">{trip ?? sectionTitle}</h1>
+            <p className="mt-0.5 text-xs text-neutral-500">
+              {loadingItems && !items.length ? "Loading…" : `${visibleItems.length.toLocaleString()} ${visibleItems.length === 1 ? "photo" : "photos"}`}
+              {clip && <span className="ml-2 rounded-full bg-[#FFA563]/15 px-2 py-0.5 text-[10.5px] text-[#9C4A0B]">配方剪贴板 · {clip.label}</span>}
+            </p>
           </div>
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {trip && (
+            <RollOfFilm
+              target={{ trip_folder: trip, vault_id: selectedVaultId !== "all" ? selectedVaultId : undefined }}
+              title={trip}
+              catalog={catalog}
+              onToast={notify}
+              onDone={loadTimeline}
+            />
+          )}
+          {section === "photos" && !trip && (
+            <>
+              <input
+                ref={uploadRef}
+                type="file"
+                multiple
+                accept="image/*,video/*,.dng,.cr3,.nef,.arw,.raf,.rw2"
+                className="hidden"
+                onChange={(e) => {
+                  upload(Array.from(e.target.files ?? []));
+                  e.target.value = "";
+                }}
+              />
+              <button
+                disabled={uploading}
+                onClick={() => uploadRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#171826] px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {uploading ? "Uploading…" : "Upload"}
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+      {section === "photos" && !trip && vaults.length > 1 && (
+        <div className="flex flex-wrap gap-1.5">
+          {[{ id: "all", name: "Everything", kind: "" } as const, ...vaults].map((v) => (
+            <button
+              key={v.id}
+              onClick={() => setSelectedVaultId(v.id)}
+              className={`rounded-full px-3 py-1 text-xs font-medium transition ${
+                selectedVaultId === v.id ? "bg-[#171826] text-white" : "border border-black/8 bg-white text-neutral-600 hover:bg-neutral-50"
+              }`}
+            >
+              {v.name}
+              {v.kind === "shared" && <span className="ml-1 opacity-60">· shared</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 
-        <nav className="flex-1 space-y-5 overflow-y-auto px-1">
-          <div className="space-y-0.5">
-            {navItems
-              .filter((i) => i.group === "library")
-              .map((item) => {
-                const Icon = item.icon;
-                const active = section === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => {
-                      setSection(item.id);
-                      if (item.id !== "people") setSelectedEntityId(null);
-                    }}
-                    className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition ${
-                      active
-                        ? "bg-[#4E60EC]/10 text-[#3B4AD4]"
-                        : "text-neutral-600 hover:bg-black/[0.04] hover:text-[#171826]"
-                    }`}
-                  >
-                    <span className="flex items-center gap-2.5">
-                      <Icon className="h-4 w-4" />
-                      {item.label}
-                    </span>
-                    {typeof item.badge === "number" && item.badge > 0 && (
-                      <span
-                        className={`rounded-full px-1.5 py-0.5 text-[10px] ${
-                          active ? "bg-[#4E60EC]/15 text-[#3B4AD4]" : "text-neutral-400"
-                        }`}
-                      >
-                        {item.badge}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+  return (
+    <div className="flex h-full overflow-hidden bg-[#FDFBF8] text-[#171826]">
+      {/* Sidebar */}
+      <aside className="hidden h-full w-56 shrink-0 flex-col border-r border-black/6 bg-white/80 px-3 py-4 backdrop-blur md:flex">
+        <button onClick={() => go("photos")} className="flex items-center gap-2.5 px-2 pb-5 text-left">
+          <img src="/mora-icon.svg" alt="Mora" className="h-8 w-8 rounded-xl" />
+          <div>
+            <div className="text-sm font-semibold leading-tight tracking-tight">Mora Photos</div>
+            <div className="text-[10px] text-neutral-400">v{stats?.version ?? "0.4"}</div>
           </div>
-
-          <div className="border-t border-black/6 pt-4">
-            <div className="px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-              AI &amp; Engine
-            </div>
-            <div className="space-y-0.5">
-              {navItems
-                .filter((i) => i.group === "system")
-                .map((item) => {
-                  const Icon = item.icon;
-                  const active = section === item.id;
+        </button>
+        <nav className="mora-scroll flex-1 space-y-5 overflow-y-auto">
+          {(["library", "system"] as const).map((g) => (
+            <div key={g} className="space-y-0.5">
+              {g === "system" && <div className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-400">Engine</div>}
+              {nav
+                .filter((n) => n.group === g)
+                .map((n) => {
+                  const Icon = n.icon;
+                  const on = section === n.id;
                   return (
                     <button
-                      key={item.id}
-                      onClick={() => setSection(item.id)}
+                      key={n.id}
+                      onClick={() => go(n.id)}
                       className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition ${
-                        active
-                          ? "bg-[#8266FA]/12 text-[#5D3FD3]"
-                          : "text-neutral-600 hover:bg-black/[0.04] hover:text-[#171826]"
+                        on ? "bg-[#4E60EC]/10 text-[#3B4AD4]" : "text-neutral-600 hover:bg-black/[0.04] hover:text-[#171826]"
                       }`}
                     >
                       <span className="flex items-center gap-2.5">
                         <Icon className="h-4 w-4" />
-                        {item.label}
+                        {n.label}
                       </span>
-                      {typeof item.badge === "number" && item.badge > 0 && (
-                        <span className="rounded-full bg-[#FFA563]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[#9C4A0B]">
-                          {item.badge}
-                        </span>
-                      )}
+                      {!!n.badge && <span className="text-[10px] tabular-nums text-neutral-400">{n.badge.toLocaleString()}</span>}
                     </button>
                   );
                 })}
             </div>
-          </div>
+          ))}
         </nav>
-
-        {/* Bottom Live Storage & AI Progress Footer */}
-        <div className="mt-3 rounded-2xl border border-black/6 bg-[#FDFBF8] p-3 text-[11px]">
-          <div className="flex items-center justify-between text-neutral-500">
-            <span>AI Indexed</span>
-            <span className="font-semibold text-[#171826]">
-              {stats?.indexed_assets ?? 0} / {(stats?.active_assets ?? 0) + (stats?.archived_assets ?? 0)}
+        <div className="mt-3 rounded-2xl bg-[#F6F3EE] p-3 text-[11px]">
+          <div className="flex justify-between text-neutral-500">
+            <span>AI indexed</span>
+            <span className="tabular-nums font-semibold text-[#171826]">
+              {(stats?.indexed_assets ?? 0).toLocaleString()} / {((stats?.active_assets ?? 0) + (stats?.archived_assets ?? 0)).toLocaleString()}
             </span>
           </div>
-          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-black/8">
+          <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-black/8">
             <div
               className="h-full rounded-full bg-gradient-to-r from-[#FF6B63] via-[#8266FA] to-[#4E60EC]"
-              style={{
-                width: `${
-                  stats && stats.active_assets > 0
-                    ? Math.min(100, Math.round((stats.indexed_assets / stats.active_assets) * 100))
-                    : 0
-                }%`,
-              }}
+              style={{ width: `${stats?.active_assets ? Math.min(100, (stats.indexed_assets / stats.active_assets) * 100) : 0}%` }}
             />
           </div>
-          {visionState?.running && (
-            <div className="mt-1.5 text-[10px] font-medium text-[#5D3FD3]">
-              Indexing {visionState.completed}/{visionState.total} on RTX 3080 Ti…
-            </div>
-          )}
         </div>
       </aside>
 
-      {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Global Top Header (Search + Live GPU Pill + Household Member Switcher) */}
-        <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-3 border-b border-black/8 bg-[#FDFBF8]/90 px-5 py-3 backdrop-blur-md">
+        {/* Top bar */}
+        <header className="flex items-center justify-between gap-3 px-5 py-3">
           <form
             onSubmit={(e) => {
               e.preventDefault();
               setExploreQuery(quickSearch);
-              setSection("explore");
+              go("explore");
             }}
-            className="flex min-w-[220px] max-w-md flex-1 items-center gap-2 rounded-xl border border-black/10 bg-white px-3 py-1.5 text-xs focus-within:border-[#8266FA]"
+            className="flex max-w-md flex-1 items-center gap-2 rounded-xl border border-black/8 bg-white px-3 py-1.5 text-xs focus-within:border-[#8266FA]"
           >
             <Search className="h-3.5 w-3.5 text-neutral-400" />
             <input
               value={quickSearch}
               onChange={(e) => setQuickSearch(e.target.value)}
-              placeholder='Search your photos ("雪地教堂", "cat", "AFURI", "Leica Q3")…'
+              placeholder="Search photos — “雪地教堂”, “cat”, “Leica Q3”…"
               className="w-full bg-transparent outline-none"
             />
           </form>
-
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
+            <IndexingPill state={vision} onState={setVision} />
             <button
-              onClick={() => setSection("compute")}
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
-                onlineGpu
-                  ? "border-emerald-500/30 bg-emerald-500/8 text-emerald-800"
-                  : "border-amber-500/30 bg-amber-500/10 text-amber-800"
-              }`}
+              onClick={() => go("compute")}
+              title={onlineGpu ? `${onlineGpu.health?.gpu?.device_name ?? onlineGpu.name} · ${onlineGpu.latency_ms} ms` : "No GPU node online"}
+              className="inline-flex items-center gap-1.5 rounded-full border border-black/8 bg-white px-2.5 py-1 text-[11px] font-medium"
             >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  onlineGpu ? "bg-emerald-500" : "bg-amber-500"
-                }`}
-              />
-              {onlineGpu
-                ? `${onlineGpu.health?.gpu?.device_name?.replace("NVIDIA GeForce ", "") ?? onlineGpu.name} · ${onlineGpu.latency_ms ?? 1}ms`
-                : "CPU Fallback"}
+              <span className={`h-1.5 w-1.5 rounded-full ${onlineGpu ? "bg-emerald-500" : "bg-amber-500"}`} />
+              {onlineGpu ? onlineGpu.health?.gpu?.device_name?.replace("NVIDIA GeForce ", "") ?? onlineGpu.name : "CPU"}
             </button>
-
-            {users.length > 0 && (
-              <select
-                value={activeUserId}
-                onChange={(e) => setActiveUserId(e.target.value)}
-                className="rounded-xl border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-[#171826]"
-              >
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.display_name}
-                  </option>
-                ))}
-              </select>
+            {auth.auth_disabled ? (
+              users.length > 0 && (
+                <select
+                  value={activeUserId}
+                  onChange={(e) => setSwitchUserId(e.target.value)}
+                  className="rounded-xl border border-black/8 bg-white px-2.5 py-1.5 text-xs font-medium"
+                  title="Demo mode: act as household member"
+                >
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.display_name}
+                    </option>
+                  ))}
+                </select>
+              )
+            ) : (
+              <div className="flex items-center gap-1.5 rounded-full border border-black/8 bg-white py-0.5 pl-0.5 pr-1">
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#4E60EC] text-[10px] font-bold text-white">
+                  {(me?.display_name ?? "?").slice(0, 1).toUpperCase()}
+                </span>
+                <span className="text-xs font-medium">{me?.display_name}</span>
+                <button
+                  onClick={() => api("/auth/logout", { method: "POST" }).finally(onAuthChanged)}
+                  className="rounded-full p-1 text-neutral-400 hover:bg-black/5 hover:text-[#171826]"
+                  title="Sign out"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
             )}
           </div>
         </header>
 
-        {/* Mobile Nav Strip */}
-        <div className="flex gap-1 overflow-x-auto border-b border-black/6 bg-white px-4 py-2 text-xs md:hidden">
-          {navItems.map((i) => (
+        <div className="mora-scroll flex gap-1 overflow-x-auto px-4 pb-2 text-xs md:hidden">
+          {nav.map((n) => (
             <button
-              key={i.id}
-              onClick={() => setSection(i.id)}
-              className={`shrink-0 rounded-lg px-2.5 py-1 font-medium ${
-                section === i.id ? "bg-[#171826] text-white" : "text-neutral-600"
-              }`}
+              key={n.id}
+              onClick={() => go(n.id)}
+              className={`shrink-0 rounded-lg px-2.5 py-1 font-medium ${section === n.id ? "bg-[#171826] text-white" : "text-neutral-600"}`}
             >
-              {i.label}
+              {n.label}
             </button>
           ))}
         </div>
 
-        {/* Toast Notification */}
-        {toast && (
-          <div className="px-6 pt-4">
-            <div className="flex items-center justify-between rounded-xl border border-[#8266FA]/30 bg-[#8266FA]/8 px-4 py-2.5 text-xs text-[#312186]">
-              <span>{toast}</span>
-              <button onClick={() => setToast(null)} className="ml-4 font-semibold opacity-70">
-                ✕
-              </button>
+        {isTimeline || section === "trash" ? (
+          <main className="min-h-0 flex-1 pl-5 pr-1">
+            {section === "trash" ? (
+              <TrashView
+                vaults={vaults}
+                users={users}
+                active={!lightbox}
+                reloadKey={trashKey}
+                onOpen={(ids, index) => setLightbox({ ids, index, nonce: 0 })}
+                onChanged={refreshStats}
+                onToast={notify}
+              />
+            ) : (
+              <VirtualTimeline
+                items={visibleItems}
+                active={!lightbox}
+                header={timelineHeader}
+                emptyState={
+                  <div className="rounded-3xl border border-dashed border-black/10 bg-white py-20 text-center text-xs text-neutral-500">
+                    {loadingItems ? "Loading timeline…" : section === "photos" ? "No photos yet — drop files anywhere or rescan a vault." : "Nothing here yet."}
+                  </div>
+                }
+                onOpen={(_, i) => setLightbox({ ids: visibleItems.map((x) => x.id), index: i, nonce: 0 })}
+                onToggleFavorite={toggleFavorite}
+                onDelete={(sel) => trash(sel)}
+                onCopyRecipe={copyRecipe}
+                onPasteRecipe={pasteRecipe}
+                onDropRecipeFile={stealRecipe}
+                onUpload={section === "photos" ? upload : undefined}
+                onTripClick={openTrip}
+                renderBatchBar={(sel, clear) => (
+                  <BatchBar
+                    selected={sel}
+                    albums={albums}
+                    clipLabel={clip?.label}
+                    archived={section === "archive"}
+                    onClear={clear}
+                    onFavorite={async () => {
+                      const n = await batch("favorite", sel.map((s) => s.id));
+                      notify(`Favorited ${n}`);
+                      loadTimeline();
+                    }}
+                    onAlbum={async (album) => {
+                      const n = await batch("add_to_album", sel.map((s) => s.id), { album_id: album.id });
+                      notify(`Added ${n} to “${album.title}”`);
+                      refreshAll();
+                    }}
+                    onPaste={() => pasteRecipe(sel)}
+                    onArchive={async () => {
+                      await batch(section === "archive" ? "unarchive" : "archive", sel.map((s) => s.id));
+                      loadTimeline();
+                      refreshStats();
+                    }}
+                    onTrash={() => {
+                      trash(sel);
+                      clear();
+                    }}
+                  />
+                )}
+              />
+            )}
+          </main>
+        ) : (
+          <main className="mora-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-10 pt-2">
+            <div className="mx-auto max-w-7xl">
+              {section === "explore" && <ExploreSearchView initialQuery={exploreQuery} onOpenAsset={openAssets} />}
+              {section === "people" && (
+                <PeoplePetsView selectedEntityId={selectedEntityId} onSelectEntityId={setSelectedEntityId} onOpenAsset={openAssets} onToast={notify} />
+              )}
+              {section === "map" && <MapView onOpenAsset={openAssets} />}
+              {section === "albums" && (
+                <AlbumsView
+                  albums={albums}
+                  sharedLinks={sharedLinks}
+                  activeUserId={activeUserId}
+                  onRefresh={refreshAll}
+                  onOpenAsset={openAssets}
+                  onToast={notify}
+                  catalog={catalog}
+                />
+              )}
+              {section === "reviews" && <ReviewInboxView reviews={reviews} activeUserId={activeUserId} onRefresh={refreshAll} onToast={notify} />}
+              {section === "compute" && (
+                <ComputePluginsView
+                  computeNodes={computeNodes}
+                  plugins={plugins}
+                  vaults={vaults}
+                  visionState={vision}
+                  catalog={catalog}
+                  canInvite={auth.authenticated || auth.auth_disabled}
+                  onRefresh={refreshAll}
+                  onLutsChanged={refreshCatalog}
+                  onStartVisionIndex={async (force) => {
+                    const vs = await api<VisionIndexState>(`/vision/index?force=${force}`, { method: "POST" });
+                    setVision(vs);
+                    notify(vs.total ? `GPU indexing ${vs.total.toLocaleString()} photos` : "Everything is already indexed");
+                  }}
+                  onToast={notify}
+                />
+              )}
             </div>
-          </div>
+          </main>
         )}
-
-        {/* Active View */}
-        <main className="mx-auto w-full max-w-7xl flex-1 px-6 py-6">
-          {section === "photos" && (
-            <TimelineView
-              title="Photos"
-              subtitle="Unified household & personal timeline — click any photo to enter the SpektraFilm Optical Darkroom"
-              assets={assets}
-              vaults={vaults}
-              albums={albums}
-              selectedVaultId={selectedVaultId}
-              onSelectVault={setSelectedVaultId}
-              showVaultBar
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-              onToggleFavorite={handleToggleFavorite}
-              onBatchAction={handleBatchAction}
-              onUploadFiles={handleUploadFiles}
-              onBenchmarkThumbs={handleBenchmarkThumbs}
-              busyAction={busyAction}
-            />
-          )}
-
-          {section === "favorites" && (
-            <TimelineView
-              title="Favorites"
-              subtitle="Photos starred by household members"
-              assets={assets}
-              vaults={vaults}
-              albums={albums}
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-              onToggleFavorite={handleToggleFavorite}
-              onBatchAction={handleBatchAction}
-            />
-          )}
-
-          {section === "archive" && (
-            <TimelineView
-              title="Archive"
-              subtitle="Hidden from the main timeline without deleting"
-              assets={assets}
-              vaults={vaults}
-              albums={albums}
-              isArchiveView
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-              onToggleFavorite={handleToggleFavorite}
-              onBatchAction={handleBatchAction}
-            />
-          )}
-
-          {section === "trash" && (
-            <TimelineView
-              title="Shared Trash"
-              subtitle="Co-owned recovery bin — any Owner or Co-Admin can restore or permanently purge"
-              assets={assets}
-              vaults={vaults}
-              albums={albums}
-              isTrashView
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-              onToggleFavorite={handleToggleFavorite}
-              onBatchAction={handleBatchAction}
-              onPurgeAsset={handlePurgeAsset}
-            />
-          )}
-
-          {section === "explore" && (
-            <ExploreSearchView
-              initialQuery={exploreQuery}
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-            />
-          )}
-
-          {section === "people" && (
-            <PeoplePetsView
-              selectedEntityId={selectedEntityId}
-              onSelectEntityId={setSelectedEntityId}
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-              onToast={setToast}
-            />
-          )}
-
-          {section === "map" && (
-            <MapView
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-            />
-          )}
-
-          {section === "albums" && (
-            <AlbumsView
-              albums={albums}
-              sharedLinks={sharedLinks}
-              activeUserId={activeUserId}
-              onRefresh={refreshAll}
-              onOpenAsset={(a, list) => {
-                setLightboxAsset(a);
-                setLightboxList(list);
-              }}
-              onToast={setToast}
-            />
-          )}
-
-          {section === "reviews" && (
-            <ReviewInboxView
-              reviews={reviews}
-              activeUserId={activeUserId}
-              onRefresh={refreshAll}
-              onToast={setToast}
-            />
-          )}
-
-          {section === "compute" && (
-            <ComputePluginsView
-              computeNodes={computeNodes}
-              plugins={plugins}
-              vaults={vaults}
-              visionState={visionState}
-              activeUserId={activeUserId}
-              onRefresh={refreshAll}
-              onStartVisionIndex={startVisionIndex}
-              onToast={setToast}
-            />
-          )}
-        </main>
       </div>
 
-      {/* Full-Screen Studio Lightbox & SpektraFilm Optical Darkroom */}
-      {lightboxAsset && (
+      {lightbox && lightbox.ids.length > 0 && (
         <LightboxDarkroom
-          asset={lightboxAsset}
-          assetList={lightboxList}
+          key={lightbox.nonce}
+          ids={lightbox.ids}
+          index={lightbox.index}
+          onIndex={(index) => setLightbox((lb) => (lb ? { ...lb, index } : lb))}
           albums={albums}
           activeUserId={activeUserId}
-          darkroomPlugin={darkroomPlugin}
+          catalog={catalog}
           onlineGpu={onlineGpu}
-          onClose={() => setLightboxAsset(null)}
-          onSelectAsset={(next) => setLightboxAsset(next)}
-          onAssetUpdated={(updated) => {
-            setLightboxAsset(updated);
-            setAssets((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
-            setLightboxList((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
-            refreshAll().catch(() => {});
+          onClose={() => setLightbox(null)}
+          onChanged={() => {
+            loadTimeline();
+            refreshStats();
           }}
-          onTrashOrRestore={handleTrashOrRestore}
-          onJumpToEntity={(entityId) => {
-            setSelectedEntityId(entityId);
+          onDelete={async (asset, scope) => {
+            const trashed = new Set(await trash([{ id: asset.id, stack_id: asset.stack_id }], scope));
+            if (!trashed.size) return;
+            setLightbox((lb) => {
+              if (!lb) return lb;
+              const ids = lb.ids.filter((x) => !trashed.has(x));
+              if (!ids.length) return null;
+              return { ids, index: Math.min(lb.index, ids.length - 1), nonce: lb.nonce + 1 };
+            });
+          }}
+          onLutsChanged={refreshCatalog}
+          onJumpToEntity={(eid) => {
+            setSelectedEntityId(eid);
             setSection("people");
           }}
-          onToast={setToast}
+          onToast={notify}
         />
       )}
+
+      {/* Toasts */}
+      {undo && (
+        <div className="mora-toast fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-2xl bg-[#171826] py-2 pl-4 pr-2 text-xs text-white shadow-2xl">
+          <Trash2 className="h-3.5 w-3.5 text-white/60" />
+          <span>
+            已移入共享回收站{undo.count > 1 ? ` · ${undo.count} 张` : ""}
+          </span>
+          <button onClick={doUndo} className="rounded-lg bg-white/12 px-2.5 py-1 font-semibold hover:bg-white/20">
+            撤销 <span className="ml-1 font-normal text-white/50">⌘Z</span>
+          </button>
+          <button onClick={() => setUndo(null)} className="rounded-lg p-1 text-white/40 hover:text-white">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+      {toast && (
+        <div
+          key={toast.id}
+          className={`mora-toast fixed left-1/2 z-[70] max-w-[90vw] -translate-x-1/2 truncate rounded-2xl bg-white px-4 py-2.5 text-xs text-[#171826] shadow-xl ring-1 ring-black/8 ${
+            undo ? "bottom-20" : "bottom-6"
+          }`}
+        >
+          {toast.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ batch bar */
+
+function BatchBar({
+  selected,
+  albums,
+  clipLabel,
+  archived,
+  onClear,
+  onFavorite,
+  onAlbum,
+  onPaste,
+  onArchive,
+  onTrash,
+}: {
+  selected: TimelineItem[];
+  albums: Album[];
+  clipLabel?: string;
+  archived: boolean;
+  onClear: () => void;
+  onFavorite: () => void;
+  onAlbum: (a: Album) => void;
+  onPaste: () => void;
+  onArchive: () => void;
+  onTrash: () => void;
+}) {
+  const [albumsOpen, setAlbumsOpen] = useState(false);
+  const btn = "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 transition hover:bg-white/12";
+  return (
+    <div className="mora-toast absolute bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-2xl bg-[#141724]/95 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur-md">
+      <span className="mr-1 px-1 font-semibold tabular-nums text-[#FFA563]">{selected.length}</span>
+      <button onClick={onFavorite} className={btn}>
+        <Heart className="h-3.5 w-3.5" /> Favorite
+      </button>
+      <div className="relative">
+        <button onClick={() => setAlbumsOpen((v) => !v)} className={btn}>
+          <FolderPlus className="h-3.5 w-3.5" /> Album
+        </button>
+        {albumsOpen && (
+          <div className="absolute bottom-10 left-0 max-h-60 w-56 overflow-y-auto rounded-xl bg-[#1B1F30] p-1 shadow-xl">
+            {albums.length === 0 && <div className="px-2.5 py-2 text-white/45">No albums yet</div>}
+            {albums.map((a) => (
+              <button
+                key={a.id}
+                onClick={() => {
+                  setAlbumsOpen(false);
+                  onAlbum(a);
+                }}
+                className="block w-full truncate rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10"
+              >
+                {a.title}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+      {clipLabel && (
+        <button onClick={onPaste} className={`${btn} text-[#FFC9A0]`} title="Paste recipe as Virtual Copies (⌘V)">
+          <ClipboardPaste className="h-3.5 w-3.5" /> {clipLabel}
+        </button>
+      )}
+      <button onClick={onArchive} className={btn}>
+        <Archive className="h-3.5 w-3.5" /> {archived ? "Unarchive" : "Archive"}
+      </button>
+      <button onClick={onTrash} className={`${btn} text-[#FFA7A2]`} title="Move to Shared Trash (⌫)">
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+      <button onClick={onClear} className="ml-1 rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white">
+        <X className="h-4 w-4" />
+      </button>
     </div>
   );
 }

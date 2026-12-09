@@ -137,7 +137,110 @@ pub struct Asset {
     pub trashed_at: Option<DateTime<Utc>>,
     pub trashed_by_user_id: Option<String>,
     pub trash_reason: Option<String>,
+    pub trash_expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// Stack (RAW + camera JPEG + edits + virtual copies) this layer belongs to.
+    pub stack_id: String,
+    /// `negative` | `camera` | `edit` | `recipe`
+    pub stack_role: String,
+    pub stack_pinned: bool,
+    pub file_size: i64,
+    pub file_mtime_ms: i64,
+    pub duration_ms: Option<i64>,
+    /// Set for `stack_role = 'recipe'` virtual copies (no physical file).
+    pub recipe_id: Option<String>,
+    /// Trip folder derived from `rel_path` (`Albums/2024NZ/x.dng` -> `2024NZ`).
+    pub trip_folder: String,
+    // Stack aggregates (filled by list queries)
+    pub stack_count: i64,
+    pub has_raw: bool,
+    pub has_edit: bool,
+}
+
+/// One file discovered by the scanner, ready to upsert.
+#[derive(Debug, Clone, Default)]
+pub struct ScannedFile {
+    pub rel_path: String,
+    pub mime_type: String,
+    pub media_type: String,
+    pub stack_role: String,
+    pub file_size: i64,
+    pub file_mtime_ms: i64,
+    pub sha256: Option<String>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub exif: Value,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub taken_at: Option<DateTime<Utc>>,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StackStats {
+    pub total_files: usize,
+    pub total_stacks: usize,
+    pub multi_layer_stacks: usize,
+    pub edit_orphans: usize,
+}
+
+/// Ultra-light timeline row (one per stack cover).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelineItem {
+    pub id: String,
+    pub stack_id: String,
+    pub stack_count: i64,
+    pub stack_role: String,
+    pub has_raw: bool,
+    pub has_edit: bool,
+    pub media_type: String,
+    pub duration_ms: Option<i64>,
+    pub captured_at: String,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub dominant_color: Option<String>,
+    pub camera_model: Option<String>,
+    pub has_gps: bool,
+    pub has_recipe: bool,
+    pub is_favorite: bool,
+    pub trip_folder: String,
+    pub original_filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackLayer {
+    #[serde(flatten)]
+    pub asset: Asset,
+    pub recipe: Option<Recipe>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StackDetail {
+    pub stack_id: String,
+    pub cover_asset_id: Option<String>,
+    pub darkroom_source_asset_id: Option<String>,
+    pub layers: Vec<StackLayer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrashSummary {
+    pub count: i64,
+    pub stack_count: i64,
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Invite {
+    pub token: String,
+    pub role: String,
+    pub created_by: String,
+    pub display_hint: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub used_by: Option<String>,
+    pub used_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -247,6 +350,9 @@ pub struct Recipe {
     pub name: String,
     pub is_active: bool,
     pub nodes: Vec<RecipeNode>,
+    /// Ordered multi-stage darkroom pipeline.
+    pub stages: Value,
+    pub grain_seed: i64,
     pub created_by_user_id: String,
     pub updated_at: DateTime<Utc>,
 }
@@ -286,6 +392,7 @@ pub struct PluginRecord {
     #[serde(flatten)]
     pub manifest: PluginManifest,
     pub enabled: bool,
+    pub config: Value,
     pub registered_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }

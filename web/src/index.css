@@ -5,3 +5,69 @@
   font-family: inherit;
   z-index: 1;
 }
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+.mora-scroll {
+  scrollbar-width: none;
+}
+.mora-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* Darkroom sliders */
+.mora-range {
+  appearance: none;
+  height: 18px;
+  background: transparent;
+  cursor: pointer;
+}
+.mora-range::-webkit-slider-runnable-track {
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.18);
+}
+.mora-range::-moz-range-track {
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.18);
+}
+.mora-range::-webkit-slider-thumb {
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(255, 165, 99, 0.35);
+  transition: transform 0.12s;
+}
+.mora-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: 0;
+  border-radius: 9999px;
+  background: #fff;
+  box-shadow: 0 0 0 3px rgba(255, 165, 99, 0.35);
+}
+.mora-range:active::-webkit-slider-thumb {
+  transform: scale(1.25);
+}
+
+@keyframes mora-rise {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 12px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+.mora-toast {
+  animation: mora-rise 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}

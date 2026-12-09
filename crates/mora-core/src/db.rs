@@ -10,11 +10,16 @@ use uuid::Uuid;
 use crate::error::{MoraError, Result};
 use crate::models::{
     Album, Asset, AssetDetection, AssetPatch, AuditEntry, ClaimJobsRequest, ComputeNode,
-    EntityCluster, FORBIDDEN_PLUGIN_SCOPES, Job, JobStatus, NewJob, NewReviewProposal,
+    EntityCluster, FORBIDDEN_PLUGIN_SCOPES, Invite, Job, JobStatus, NewJob, NewReviewProposal,
     PLUGIN_PROTOCOL_VERSION, PluginManifest, PluginRecord, ProposalStatus, Recipe, RecipeNode,
-    ReviewProposal, SearchFacets, SharedLink, SystemStats, User, Vault, VaultKind, VaultMember,
-    VaultRole, WebhookEndpoint,
+    ReviewProposal, ScannedFile, SearchFacets, SharedLink, StackDetail, StackLayer, StackStats,
+    SystemStats, TimelineItem, TrashSummary, User, Vault, VaultKind, VaultMember, VaultRole,
+    WebhookEndpoint,
 };
+use crate::stack::{self, COVER_ORDER_SQL, SOURCE_ORDER_SQL, StackInput};
+
+pub const TRASH_RETENTION_DAYS: i64 = 30;
+pub const SYSTEM_ACTOR: &str = "system";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
@@ -249,6 +254,25 @@ CREATE TABLE IF NOT EXISTS webhooks (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user_agent TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS invites (
+    token TEXT PRIMARY KEY,
+    role TEXT NOT NULL DEFAULT 'co_admin',
+    created_by TEXT NOT NULL,
+    display_hint TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_by TEXT,
+    used_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
     actor_id TEXT NOT NULL,
@@ -267,8 +291,21 @@ const ASSET_SELECT_COLS: &str = "
     a.caption, a.ocr_text, a.dominant_color, a.quality_score, a.is_blurry,
     a.vision_indexed_at, a.taken_at, a.trashed_at, a.trashed_by_user_id,
     a.trash_reason, a.created_at,
-    EXISTS(SELECT 1 FROM recipes r WHERE r.asset_id = a.id) AS has_recipe
+    (a.recipe_id IS NOT NULL OR EXISTS(SELECT 1 FROM recipes r WHERE r.asset_id = a.id AND r.is_active = 1)) AS has_recipe,
+    a.stack_id, a.stack_role, a.stack_pinned, a.file_size, a.file_mtime_ms, a.duration_ms,
+    a.trash_expires_at, a.recipe_id
 ";
+
+/// `a` is the cover of its stack (among layers sharing its trash state).
+fn cover_clause() -> String {
+    format!(
+        "a.id = (SELECT b.id FROM assets b WHERE b.stack_id = a.stack_id
+                 AND ((b.trashed_at IS NULL) = (a.trashed_at IS NULL))
+                 ORDER BY {COVER_ORDER_SQL} LIMIT 1)"
+    )
+}
+
+const RECIPE_COLS: &str = "id, asset_id, name, is_active, nodes_json, created_by_user_id, updated_at, stages_json, grain_seed";
 
 pub fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(v.len() * 4);
@@ -280,7 +317,9 @@ pub fn f32_slice_to_bytes(v: &[f32]) -> Vec<u8> {
 
 pub fn bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }
@@ -349,12 +388,58 @@ impl MoraDb {
             "ALTER TABLE assets ADD COLUMN quality_score REAL",
             "ALTER TABLE assets ADD COLUMN is_blurry INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE assets ADD COLUMN vision_indexed_at TEXT",
+            // v0.4: stacks, fast scanner, video, shared trash expiry, virtual copies
+            "ALTER TABLE assets ADD COLUMN stack_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE assets ADD COLUMN stack_role TEXT NOT NULL DEFAULT 'camera'",
+            "ALTER TABLE assets ADD COLUMN stack_pinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE assets ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE assets ADD COLUMN file_mtime_ms INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE assets ADD COLUMN duration_ms INTEGER",
+            "ALTER TABLE assets ADD COLUMN trash_expires_at TEXT",
+            "ALTER TABLE assets ADD COLUMN recipe_id TEXT",
+            "ALTER TABLE users ADD COLUMN password_hash TEXT",
+            "ALTER TABLE recipes ADD COLUMN stages_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE recipes ADD COLUMN grain_seed INTEGER NOT NULL DEFAULT 42",
+            "ALTER TABLE plugins ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
         ] {
             let _ = conn.execute(stmt, []);
         }
-        Ok(Self {
+        let needs_restack: i64 =
+            conn.query_row("SELECT COUNT(*) FROM assets WHERE stack_id = ''", [], |r| {
+                r.get(0)
+            })?;
+        conn.execute_batch(
+            "UPDATE assets SET stack_id = id WHERE stack_id = '';
+             CREATE INDEX IF NOT EXISTS idx_assets_stack_id ON assets(stack_id);
+             CREATE INDEX IF NOT EXISTS idx_assets_captured_stack
+                ON assets(vault_id, trashed_at, taken_at DESC, stack_id);
+             CREATE INDEX IF NOT EXISTS idx_assets_trash_expiry ON assets(trash_expires_at);
+             CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+        )?;
+        // Backfill 30-day expiry for items trashed before v0.4
+        let pending: Vec<(String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, trashed_at FROM assets WHERE trashed_at IS NOT NULL AND trash_expires_at IS NULL",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?
+        };
+        for (id, trashed_at) in pending {
+            let exp = Self::parse_ts(&trashed_at) + Duration::days(TRASH_RETENTION_DAYS);
+            conn.execute(
+                "UPDATE assets SET trash_expires_at = ?1 WHERE id = ?2",
+                params![exp.to_rfc3339(), id],
+            )?;
+        }
+        let db = Self {
             conn: Arc::new(Mutex::new(conn)),
-        })
+        };
+        if needs_restack > 0 {
+            for v in db.list_vaults()? {
+                db.restack_vault(&v.id)?;
+            }
+        }
+        Ok(db)
     }
 
     fn new_id(prefix: &str) -> String {
@@ -401,7 +486,10 @@ impl MoraDb {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", params![asset_id])?;
+        conn.execute(
+            "DELETE FROM assets_fts WHERE asset_id = ?1",
+            params![asset_id],
+        )?;
         if let Some((rel_path, caption, ocr_text, camera_model)) = row {
             let tags = Self::get_tags_inner(conn, asset_id)?;
             let tags_text = tags.join(" ");
@@ -433,12 +521,51 @@ impl MoraDb {
             let (aid, tag) = row?;
             map.entry(aid).or_default().push(tag);
         }
+        let aggs = Self::stack_aggregates(conn)?;
         for a in &mut assets {
             if let Some(tags) = map.remove(&a.id) {
                 a.tags = tags;
             }
+            if let Some(&(count, raw, edit, recipe)) =
+                aggs.get(&(a.stack_id.clone(), a.trashed_at.is_none()))
+            {
+                a.stack_count = count;
+                a.has_raw = raw;
+                a.has_edit = edit;
+                a.has_recipe |= recipe;
+            }
         }
         Ok(assets)
+    }
+
+    /// `(stack_id, is_live) -> (count, has_raw, has_edit, has_recipe_layer)`
+    #[allow(clippy::type_complexity)]
+    fn stack_aggregates(
+        conn: &Connection,
+    ) -> Result<HashMap<(String, bool), (i64, bool, bool, bool)>> {
+        let mut stmt = conn.prepare(
+            "SELECT stack_id, trashed_at IS NULL, COUNT(*),
+                    MAX(stack_role = 'negative'),
+                    MAX(stack_role IN ('edit', 'recipe')),
+                    MAX(stack_role = 'recipe')
+             FROM assets GROUP BY stack_id, trashed_at IS NULL",
+        )?;
+        let mut out = HashMap::new();
+        for row in stmt.query_map([], |r| {
+            Ok((
+                (r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0),
+                (
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)? != 0,
+                ),
+            ))
+        })? {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -663,120 +790,491 @@ impl MoraDb {
         height: Option<i64>,
         taken_at: Option<DateTime<Utc>>,
     ) -> Result<Asset> {
-        self.upsert_scanned_asset(
-            vault_id,
-            uploaded_by_user_id,
-            rel_path,
-            mime_type,
-            "image",
+        let file = ScannedFile {
+            rel_path: rel_path.to_string(),
+            mime_type: mime_type.to_string(),
+            media_type: if mime_type.starts_with("video/") {
+                "video"
+            } else {
+                "image"
+            }
+            .into(),
+            stack_role: stack::classify_role(rel_path).into(),
             sha256,
             width,
             height,
-            None,
-            None,
-            json!({}),
-            None,
-            None,
+            exif: json!({}),
             taken_at,
-        )
-        .map(|(asset, _)| asset)
+            ..Default::default()
+        };
+        self.upsert_scanned_batch(vault_id, uploaded_by_user_id, &[file])?;
+        self.restack_vault(vault_id)?;
+        self.get_asset_by_path(vault_id, rel_path)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_scanned_asset(
-        &self,
-        vault_id: &str,
-        uploaded_by_user_id: &str,
-        rel_path: &str,
-        mime_type: &str,
-        media_type: &str,
-        sha256: Option<String>,
-        width: Option<i64>,
-        height: Option<i64>,
-        camera_make: Option<String>,
-        camera_model: Option<String>,
-        exif: Value,
-        latitude: Option<f64>,
-        longitude: Option<f64>,
-        taken_at: Option<DateTime<Utc>>,
-    ) -> Result<(Asset, bool)> {
+    pub fn get_asset_by_path(&self, vault_id: &str, rel_path: &str) -> Result<Asset> {
         let conn = self.conn.lock().unwrap();
-        let role = Self::get_member_role_inner(&conn, vault_id, uploaded_by_user_id)?.ok_or_else(
-            || MoraError::Forbidden("user is not a member of this vault".to_string()),
-        )?;
-        if !role.can_edit_metadata() {
-            return Err(MoraError::Forbidden(
-                "viewer role cannot add assets to vault".to_string(),
-            ));
-        }
-
-        let existing_id: Option<String> = conn
+        let id: String = conn
             .query_row(
                 "SELECT id FROM assets WHERE vault_id = ?1 AND rel_path = ?2",
                 params![vault_id, rel_path],
                 |r| r.get(0),
             )
-            .optional()?;
+            .optional()?
+            .ok_or_else(|| MoraError::NotFound(format!("asset {rel_path}")))?;
+        Self::get_asset_inner(&conn, &id)
+    }
 
-        if let Some(id) = existing_id {
-            conn.execute(
-                "UPDATE assets SET
-                    sha256 = COALESCE(?1, sha256),
-                    width = COALESCE(?2, width),
-                    height = COALESCE(?3, height),
-                    camera_make = COALESCE(?4, camera_make),
-                    camera_model = COALESCE(?5, camera_model),
-                    exif_json = ?6,
-                    latitude = COALESCE(?7, latitude),
-                    longitude = COALESCE(?8, longitude),
-                    taken_at = COALESCE(?9, taken_at)
-                 WHERE id = ?10",
-                params![
-                    sha256,
-                    width,
-                    height,
-                    camera_make,
-                    camera_model,
-                    serde_json::to_string(&exif)?,
-                    latitude,
-                    longitude,
-                    taken_at.map(|t| t.to_rfc3339()),
-                    id
-                ],
-            )?;
-            Self::sync_asset_fts(&conn, &id)?;
-            return Ok((Self::get_asset_inner(&conn, &id)?, false));
+    /// `rel_path -> (file_size, file_mtime_ms)` for change detection during scans.
+    pub fn scan_index(&self, vault_id: &str) -> Result<HashMap<String, (i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT rel_path, file_size, file_mtime_ms FROM assets
+             WHERE vault_id = ?1 AND stack_role != 'recipe'",
+        )?;
+        let mut out = HashMap::new();
+        for row in stmt.query_map(params![vault_id], |r| {
+            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
+        })? {
+            let (k, v) = row?;
+            out.insert(k, v);
         }
+        Ok(out)
+    }
 
-        let now = Utc::now();
+    /// Insert or refresh scanned files in one transaction. Returns `(added, updated)`.
+    pub fn upsert_scanned_batch(
+        &self,
+        vault_id: &str,
+        actor_user_id: &str,
+        files: &[ScannedFile],
+    ) -> Result<(usize, usize)> {
+        let mut conn = self.conn.lock().unwrap();
+        let role =
+            Self::get_member_role_inner(&conn, vault_id, actor_user_id)?.ok_or_else(|| {
+                MoraError::Forbidden("user is not a member of this vault".to_string())
+            })?;
+        if !role.can_edit_metadata() {
+            return Err(MoraError::Forbidden(
+                "viewer role cannot add assets to vault".to_string(),
+            ));
+        }
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let (mut added, mut updated) = (0, 0);
+        for f in files {
+            let exif = serde_json::to_string(&f.exif)?;
+            let taken = f.taken_at.map(|t| t.to_rfc3339());
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM assets WHERE vault_id = ?1 AND rel_path = ?2",
+                    params![vault_id, f.rel_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let id = if let Some(id) = existing {
+                tx.execute(
+                    "UPDATE assets SET
+                        sha256 = COALESCE(?1, sha256), mime_type = ?2, media_type = ?3,
+                        width = COALESCE(?4, width), height = COALESCE(?5, height),
+                        camera_make = COALESCE(?6, camera_make),
+                        camera_model = COALESCE(?7, camera_model), exif_json = ?8,
+                        latitude = COALESCE(?9, latitude), longitude = COALESCE(?10, longitude),
+                        taken_at = COALESCE(?11, taken_at), stack_role = ?12,
+                        file_size = ?13, file_mtime_ms = ?14,
+                        duration_ms = COALESCE(?15, duration_ms)
+                     WHERE id = ?16",
+                    params![
+                        f.sha256,
+                        f.mime_type,
+                        f.media_type,
+                        f.width,
+                        f.height,
+                        f.camera_make,
+                        f.camera_model,
+                        exif,
+                        f.latitude,
+                        f.longitude,
+                        taken,
+                        f.stack_role,
+                        f.file_size,
+                        f.file_mtime_ms,
+                        f.duration_ms,
+                        id
+                    ],
+                )?;
+                updated += 1;
+                id
+            } else {
+                let id = Self::new_id("ast");
+                tx.execute(
+                    "INSERT INTO assets (
+                        id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type, media_type,
+                        width, height, camera_make, camera_model, exif_json, latitude, longitude,
+                        taken_at, created_at, stack_id, stack_role, file_size, file_mtime_ms,
+                        duration_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                               ?16, ?1, ?17, ?18, ?19, ?20)",
+                    params![
+                        id,
+                        vault_id,
+                        actor_user_id,
+                        f.rel_path,
+                        f.sha256,
+                        f.mime_type,
+                        f.media_type,
+                        f.width,
+                        f.height,
+                        f.camera_make,
+                        f.camera_model,
+                        exif,
+                        f.latitude,
+                        f.longitude,
+                        taken,
+                        now,
+                        f.stack_role,
+                        f.file_size,
+                        f.file_mtime_ms,
+                        f.duration_ms
+                    ],
+                )?;
+                added += 1;
+                id
+            };
+            Self::sync_asset_fts(&tx, &id)?;
+        }
+        tx.commit()?;
+        Ok((added, updated))
+    }
+
+    // -----------------------------------------------------------------------
+    // Stacks (RAW + camera + edits + virtual copies)
+    // -----------------------------------------------------------------------
+
+    /// Re-derive roles + stack ids for every physical file in a vault.
+    pub fn restack_vault(&self, vault_id: &str) -> Result<StackStats> {
+        let mut conn = self.conn.lock().unwrap();
+        let items: Vec<(StackInput, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, rel_path, taken_at, camera_model, stack_id FROM assets
+                 WHERE vault_id = ?1 AND stack_role != 'recipe'",
+            )?;
+            stmt.query_map(params![vault_id], |r| {
+                let rel: String = r.get(1)?;
+                Ok((
+                    StackInput {
+                        id: r.get(0)?,
+                        role: stack::classify_role(&rel).to_string(),
+                        rel_path: rel,
+                        taken_at: r.get(2)?,
+                        camera_model: r.get(3)?,
+                    },
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?
+        };
+        let inputs: Vec<StackInput> = items
+            .iter()
+            .map(|(i, _)| StackInput {
+                id: i.id.clone(),
+                rel_path: i.rel_path.clone(),
+                role: i.role.clone(),
+                taken_at: i.taken_at.clone(),
+                camera_model: i.camera_model.clone(),
+            })
+            .collect();
+        let stacks = stack::compute_stacks(&inputs);
+
+        let tx = conn.transaction()?;
+        for (it, old_stack) in &items {
+            let new_stack = &stacks[&it.id];
+            if new_stack != old_stack {
+                tx.execute(
+                    "UPDATE assets SET stack_id = ?1, stack_role = ?2 WHERE id = ?3",
+                    params![new_stack, it.role, it.id],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE assets SET stack_role = ?1 WHERE id = ?2 AND stack_role != ?1",
+                    params![it.role, it.id],
+                )?;
+            }
+        }
+        // Virtual copies follow their source layer
+        tx.execute(
+            "UPDATE assets SET stack_id = COALESCE((SELECT s.stack_id FROM recipes r
+                 JOIN assets s ON s.id = r.asset_id WHERE r.id = assets.recipe_id), stack_id)
+             WHERE vault_id = ?1 AND stack_role = 'recipe' AND recipe_id IS NOT NULL",
+            params![vault_id],
+        )?;
+        tx.commit()?;
+
+        let mut sizes: HashMap<&str, Vec<&str>> = HashMap::new();
+        for it in &inputs {
+            sizes
+                .entry(stacks[&it.id].as_str())
+                .or_default()
+                .push(it.role.as_str());
+        }
+        Ok(StackStats {
+            total_files: inputs.len(),
+            total_stacks: sizes.len(),
+            multi_layer_stacks: sizes.values().filter(|v| v.len() > 1).count(),
+            edit_orphans: sizes
+                .values()
+                .filter(|v| v.len() == 1 && v[0] == "edit")
+                .count(),
+        })
+    }
+
+    pub fn get_stack(&self, stack_id: &str) -> Result<StackDetail> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT {ASSET_SELECT_COLS} FROM assets a WHERE a.stack_id = ?1
+             ORDER BY CASE a.stack_role WHEN 'negative' THEN 1 WHEN 'camera' THEN 2
+                      WHEN 'edit' THEN 3 ELSE 4 END, a.created_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let assets = stmt
+            .query_map(params![stack_id], Self::row_to_asset)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if assets.is_empty() {
+            return Err(MoraError::NotFound(format!("stack {stack_id}")));
+        }
+        let assets = Self::hydrate_assets(&conn, assets)?;
+        let mut layers = Vec::with_capacity(assets.len());
+        for asset in assets {
+            let recipe = match &asset.recipe_id {
+                Some(rid) => Self::get_recipe_inner(&conn, rid).ok(),
+                None => None,
+            };
+            layers.push(StackLayer { asset, recipe });
+        }
+        Ok(StackDetail {
+            stack_id: stack_id.to_string(),
+            cover_asset_id: Self::stack_pick_inner(&conn, stack_id, COVER_ORDER_SQL, true)?,
+            darkroom_source_asset_id: Self::stack_pick_inner(
+                &conn,
+                stack_id,
+                SOURCE_ORDER_SQL,
+                false,
+            )?,
+            layers,
+        })
+    }
+
+    fn stack_pick_inner(
+        conn: &Connection,
+        stack_id: &str,
+        order: &str,
+        allow_recipe: bool,
+    ) -> Result<Option<String>> {
+        let filter = if allow_recipe {
+            ""
+        } else {
+            "AND b.stack_role != 'recipe'"
+        };
+        let sql = format!(
+            "SELECT b.id FROM assets b WHERE b.stack_id = ?1 {filter}
+             ORDER BY (b.trashed_at IS NULL) DESC, {order} LIMIT 1"
+        );
+        Ok(conn
+            .query_row(&sql, params![stack_id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Best physical layer to develop in the darkroom (negative > camera > edit).
+    pub fn darkroom_source(&self, stack_id: &str) -> Result<Asset> {
+        let conn = self.conn.lock().unwrap();
+        let id = Self::stack_pick_inner(&conn, stack_id, SOURCE_ORDER_SQL, false)?
+            .ok_or_else(|| MoraError::NotFound(format!("no physical layer in stack {stack_id}")))?;
+        Self::get_asset_inner(&conn, &id)
+    }
+
+    pub fn pin_stack_layer(
+        &self,
+        stack_id: &str,
+        asset_id: &str,
+        actor_user_id: &str,
+    ) -> Result<StackDetail> {
+        {
+            let conn = self.conn.lock().unwrap();
+            let asset = Self::get_asset_inner(&conn, asset_id)?;
+            if asset.stack_id != stack_id {
+                return Err(MoraError::BadRequest(
+                    "asset is not a layer of this stack".into(),
+                ));
+            }
+            Self::require_role(&conn, &asset.vault_id, actor_user_id, |r| {
+                r.can_edit_metadata()
+            })?;
+            conn.execute(
+                "UPDATE assets SET stack_pinned = (id = ?2) WHERE stack_id = ?1",
+                params![stack_id, asset_id],
+            )?;
+        }
+        self.get_stack(stack_id)
+    }
+
+    fn require_role(
+        conn: &Connection,
+        vault_id: &str,
+        actor_user_id: &str,
+        ok: impl Fn(&VaultRole) -> bool,
+    ) -> Result<()> {
+        if actor_user_id == SYSTEM_ACTOR {
+            return Ok(());
+        }
+        let role = Self::get_member_role_inner(conn, vault_id, actor_user_id)?
+            .ok_or_else(|| MoraError::Forbidden("actor is not a member of vault".to_string()))?;
+        if !ok(&role) {
+            return Err(MoraError::Forbidden(format!(
+                "role '{}' is not allowed to do this",
+                role.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Create a `stack_role = 'recipe'` virtual copy inside the source's stack.
+    pub fn create_virtual_copy(
+        &self,
+        source_asset_id: &str,
+        name: &str,
+        stages: Value,
+        grain_seed: i64,
+        actor_user_id: &str,
+    ) -> Result<Asset> {
+        let conn = self.conn.lock().unwrap();
+        let mut source = Self::get_asset_inner(&conn, source_asset_id)?;
+        if source.stack_role == "recipe" {
+            // Copy of a copy: develop from the same physical source
+            let rid = source.recipe_id.clone().unwrap_or_default();
+            let src_id = Self::get_recipe_inner(&conn, &rid)?.asset_id;
+            source = Self::get_asset_inner(&conn, &src_id)?;
+        }
+        Self::require_role(&conn, &source.vault_id, actor_user_id, |r| {
+            r.can_edit_metadata()
+        })?;
+        let now = Utc::now().to_rfc3339();
+        let recipe_id = Self::new_id("rcp");
+        conn.execute(
+            "INSERT INTO recipes (id, asset_id, name, is_active, nodes_json, created_by_user_id,
+                                  updated_at, stages_json, grain_seed)
+             VALUES (?1, ?2, ?3, 0, '[]', ?4, ?5, ?6, ?7)",
+            params![
+                recipe_id,
+                source.id,
+                name,
+                actor_user_id,
+                now,
+                serde_json::to_string(&stages)?,
+                grain_seed
+            ],
+        )?;
         let id = Self::new_id("ast");
         conn.execute(
             "INSERT INTO assets (
                 id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type, media_type,
                 width, height, camera_make, camera_model, exif_json, latitude, longitude,
-                taken_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![
-                id,
-                vault_id,
-                uploaded_by_user_id,
-                rel_path,
-                sha256,
-                mime_type,
-                media_type,
-                width,
-                height,
-                camera_make,
-                camera_model,
-                serde_json::to_string(&exif)?,
-                latitude,
-                longitude,
-                taken_at.map(|t| t.to_rfc3339()),
-                now.to_rfc3339()
-            ],
+                taken_at, created_at, stack_id, stack_role, recipe_id, caption
+             ) SELECT ?1, vault_id, ?2, rel_path || '#vc-' || ?1, NULL, mime_type, media_type,
+                      width, height, camera_make, camera_model, exif_json, latitude, longitude,
+                      taken_at, ?3, stack_id, 'recipe', ?4, ?5
+               FROM assets WHERE id = ?6",
+            params![id, actor_user_id, now, recipe_id, name, source.id],
         )?;
         Self::sync_asset_fts(&conn, &id)?;
-        Ok((Self::get_asset_inner(&conn, &id)?, true))
+        Self::write_audit(
+            &conn,
+            actor_user_id,
+            "asset.virtual_copy",
+            "asset",
+            &id,
+            json!({ "source_asset_id": source.id, "recipe_id": recipe_id, "name": name }),
+        )?;
+        let asset = Self::get_asset_inner(&conn, &id)?;
+        Ok(Self::hydrate_assets(&conn, vec![asset])?.remove(0))
+    }
+
+    /// Resolve the physical asset behind a layer (virtual copies -> their source).
+    pub fn physical_asset(&self, asset: &Asset) -> Result<Asset> {
+        match &asset.recipe_id {
+            Some(rid) if asset.stack_role == "recipe" => {
+                let conn = self.conn.lock().unwrap();
+                let src = Self::get_recipe_inner(&conn, rid)?.asset_id;
+                Self::get_asset_inner(&conn, &src)
+            }
+            _ => Ok(asset.clone()),
+        }
+    }
+
+    /// Ultra-light stack-cover timeline. `filter`: all | favorites | archived | trash
+    pub fn vault_timeline(&self, vault_id: &str, filter: &str) -> Result<Vec<TimelineItem>> {
+        let conn = self.conn.lock().unwrap();
+        let where_filter = match filter {
+            "trash" => "a.trashed_at IS NOT NULL",
+            "favorites" => "a.trashed_at IS NULL AND a.is_favorite = 1",
+            "archived" => "a.trashed_at IS NULL AND a.is_archived = 1",
+            _ => "a.trashed_at IS NULL AND a.is_archived = 0",
+        };
+        let sql = format!(
+            "SELECT a.id, a.stack_id, a.stack_role, a.media_type, a.duration_ms,
+                    COALESCE(a.taken_at, a.created_at), a.width, a.height, a.dominant_color,
+                    a.camera_model, (a.latitude IS NOT NULL AND a.longitude IS NOT NULL),
+                    (a.recipe_id IS NOT NULL OR EXISTS(SELECT 1 FROM recipes r WHERE r.asset_id = a.id AND r.is_active = 1)),
+                    a.is_favorite, a.rel_path, a.trashed_at IS NULL
+             FROM assets a
+             WHERE a.vault_id = ?1 AND {where_filter} AND {}
+             ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.stack_id ASC",
+            cover_clause()
+        );
+        let aggs = Self::stack_aggregates(&conn)?;
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![vault_id], |r| {
+                let rel: String = r.get(13)?;
+                let stack_id: String = r.get(1)?;
+                let role: String = r.get(2)?;
+                let live = r.get::<_, i64>(14)? != 0;
+                let (count, raw, edit, recipe) = aggs
+                    .get(&(stack_id.clone(), live))
+                    .copied()
+                    .unwrap_or((1, role == "negative", role == "edit", false));
+                Ok(TimelineItem {
+                    id: r.get(0)?,
+                    stack_count: count,
+                    has_raw: raw,
+                    has_edit: edit,
+                    stack_role: role,
+                    stack_id,
+                    media_type: r.get(3)?,
+                    duration_ms: r.get(4)?,
+                    captured_at: r.get(5)?,
+                    width: r.get(6)?,
+                    height: r.get(7)?,
+                    dominant_color: r.get(8)?,
+                    camera_model: r.get(9)?,
+                    has_gps: r.get::<_, i64>(10)? != 0,
+                    has_recipe: r.get::<_, i64>(11)? != 0 || recipe,
+                    is_favorite: r.get::<_, i64>(12)? != 0,
+                    trip_folder: stack::trip_folder(&rel),
+                    original_filename: stack::file_name(&rel).to_string(),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// `asset_id -> stack_id` for every asset (used to fold search scores onto covers).
+    pub fn stack_map(&self) -> Result<HashMap<String, String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, stack_id FROM assets")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
     }
 
     pub fn get_asset(&self, asset_id: &str) -> Result<Asset> {
@@ -784,20 +1282,28 @@ impl MoraDb {
         Self::get_asset_inner(&conn, asset_id)
     }
 
-    pub fn list_vault_assets(&self, vault_id: &str, include_trashed: bool) -> Result<Vec<Asset>> {
+    pub fn list_vault_assets(
+        &self,
+        vault_id: &str,
+        include_trashed: bool,
+        stacked: bool,
+    ) -> Result<Vec<Asset>> {
         let conn = self.conn.lock().unwrap();
-        let sql = if include_trashed {
-            format!(
-                "SELECT {ASSET_SELECT_COLS} FROM assets a WHERE a.vault_id = ?1
-                 ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC"
-            )
+        let trash = if include_trashed {
+            "1"
         } else {
-            format!(
-                "SELECT {ASSET_SELECT_COLS} FROM assets a
-                 WHERE a.vault_id = ?1 AND a.trashed_at IS NULL
-                 ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC"
-            )
+            "a.trashed_at IS NULL"
         };
+        let cover = if stacked {
+            cover_clause()
+        } else {
+            "1".to_string()
+        };
+        let sql = format!(
+            "SELECT {ASSET_SELECT_COLS} FROM assets a
+             WHERE a.vault_id = ?1 AND {trash} AND {cover}
+             ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.stack_id ASC, a.rel_path ASC"
+        );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map(params![vault_id], Self::row_to_asset)?
@@ -812,9 +1318,13 @@ impl MoraDb {
         only_favorites: bool,
         only_archived: bool,
         only_geotagged: bool,
+        stacked: bool,
     ) -> Result<Vec<Asset>> {
         let conn = self.conn.lock().unwrap();
         let mut clauses = Vec::new();
+        if stacked {
+            clauses.push(cover_clause());
+        }
         if only_trashed {
             clauses.push("a.trashed_at IS NOT NULL".to_string());
         } else {
@@ -899,7 +1409,10 @@ impl MoraDb {
             )?;
         }
         if let Some(tags) = patch.tags {
-            conn.execute("DELETE FROM asset_tags WHERE asset_id = ?1", params![asset_id])?;
+            conn.execute(
+                "DELETE FROM asset_tags WHERE asset_id = ?1",
+                params![asset_id],
+            )?;
             let now = Utc::now().to_rfc3339();
             for t in tags {
                 let clean = t.trim().trim_start_matches('#').to_lowercase();
@@ -967,14 +1480,40 @@ impl MoraDb {
             dominant_color: row.get(19)?,
             quality_score: row.get(20)?,
             is_blurry: row.get::<_, i64>(21)? != 0,
-            vision_indexed_at: row.get::<_, Option<String>>(22)?.map(|s| Self::parse_ts(&s)),
+            vision_indexed_at: row
+                .get::<_, Option<String>>(22)?
+                .map(|s| Self::parse_ts(&s)),
             tags: Vec::new(),
             has_recipe: row.get::<_, i64>(28)? != 0,
-            taken_at: row.get::<_, Option<String>>(23)?.map(|s| Self::parse_ts(&s)),
-            trashed_at: row.get::<_, Option<String>>(24)?.map(|s| Self::parse_ts(&s)),
+            taken_at: row
+                .get::<_, Option<String>>(23)?
+                .map(|s| Self::parse_ts(&s)),
+            trashed_at: row
+                .get::<_, Option<String>>(24)?
+                .map(|s| Self::parse_ts(&s)),
             trashed_by_user_id: row.get(25)?,
             trash_reason: row.get(26)?,
             created_at: Self::parse_ts(&row.get::<_, String>(27)?),
+            stack_id: row.get(29)?,
+            stack_role: row.get(30)?,
+            stack_pinned: row.get::<_, i64>(31)? != 0,
+            file_size: row.get(32)?,
+            file_mtime_ms: row.get(33)?,
+            duration_ms: row.get(34)?,
+            trash_expires_at: row
+                .get::<_, Option<String>>(35)?
+                .map(|s| Self::parse_ts(&s)),
+            recipe_id: row.get(36)?,
+            trip_folder: String::new(),
+            stack_count: 1,
+            has_raw: false,
+            has_edit: false,
+        })
+        .map(|mut a| {
+            a.trip_folder = stack::trip_folder(&a.rel_path);
+            a.has_raw = a.stack_role == "negative";
+            a.has_edit = a.stack_role == "edit" || a.stack_role == "recipe";
+            a
         })
     }
 
@@ -1018,10 +1557,18 @@ impl MoraDb {
         }
 
         let now = Utc::now();
+        let expires = now + Duration::days(TRASH_RETENTION_DAYS);
         conn.execute(
-            "UPDATE assets SET trashed_at = ?1, trashed_by_user_id = ?2, trash_reason = ?3
-             WHERE id = ?4",
-            params![now.to_rfc3339(), actor_user_id, reason, asset_id],
+            "UPDATE assets SET trashed_at = ?1, trashed_by_user_id = ?2, trash_reason = ?3,
+                    trash_expires_at = ?4
+             WHERE id = ?5 AND trashed_at IS NULL",
+            params![
+                now.to_rfc3339(),
+                actor_user_id,
+                reason,
+                expires.to_rfc3339(),
+                asset_id
+            ],
         )?;
         Self::write_audit(
             conn,
@@ -1034,36 +1581,155 @@ impl MoraDb {
         Self::get_asset_inner(conn, asset_id)
     }
 
-    pub fn restore_asset(&self, asset_id: &str, actor_user_id: &str) -> Result<Asset> {
-        let conn = self.conn.lock().unwrap();
-        let asset = Self::get_asset_inner(&conn, asset_id)?;
-        let role = Self::get_member_role_inner(&conn, &asset.vault_id, actor_user_id)?.ok_or_else(
-            || MoraError::Forbidden("actor is not a member of asset vault".to_string()),
-        )?;
-
-        if !role.can_trash_asset(&asset.uploaded_by_user_id, actor_user_id) {
-            return Err(MoraError::Forbidden(
-                "insufficient permissions to restore asset".to_string(),
-            ));
+    /// Expand ids to every layer of their stacks (`scope = "stack"`) or keep as-is (`"layer"`).
+    fn expand_scope(
+        conn: &Connection,
+        asset_ids: &[String],
+        stack_ids: &[String],
+        scope: &str,
+        trashed: bool,
+    ) -> Result<Vec<String>> {
+        let mut stacks: Vec<String> = stack_ids.to_vec();
+        let mut out: Vec<String> = Vec::new();
+        for id in asset_ids {
+            if scope == "layer" {
+                out.push(id.clone());
+            } else if let Some(sid) = conn
+                .query_row(
+                    "SELECT stack_id FROM assets WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                stacks.push(sid);
+            }
         }
-
-        conn.execute(
-            "UPDATE assets SET trashed_at = NULL, trashed_by_user_id = NULL, trash_reason = NULL
-             WHERE id = ?1",
-            params![asset_id],
-        )?;
-        Self::write_audit(
-            &conn,
-            actor_user_id,
-            "asset.restored",
-            "asset",
-            asset_id,
-            json!({ "vault_id": asset.vault_id }),
-        )?;
-        Self::get_asset_inner(&conn, asset_id)
+        stacks.sort();
+        stacks.dedup();
+        let cond = if trashed {
+            "trashed_at IS NOT NULL"
+        } else {
+            "trashed_at IS NULL"
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id FROM assets WHERE stack_id = ?1 AND {cond}"
+        ))?;
+        for sid in &stacks {
+            for row in stmt.query_map(params![sid], |r| r.get::<_, String>(0))? {
+                out.push(row?);
+            }
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
-    pub fn purge_trashed_asset(&self, asset_id: &str, actor_user_id: &str) -> Result<()> {
+    /// Move to Shared Trash (DB only, zero disk I/O). Returns trashed asset ids.
+    pub fn trash_assets(
+        &self,
+        asset_ids: &[String],
+        actor_user_id: &str,
+        scope: &str,
+        reason: Option<String>,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ids = Self::expand_scope(&tx, asset_ids, &[], scope, false)?;
+        for id in &ids {
+            Self::trash_asset_inner(&tx, id, actor_user_id, reason.clone())?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Restore from Shared Trash. Both `owner` and `co_admin` may restore anything.
+    pub fn restore_assets(
+        &self,
+        asset_ids: &[String],
+        stack_ids: &[String],
+        actor_user_id: &str,
+        scope: &str,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let ids = Self::expand_scope(&tx, asset_ids, stack_ids, scope, true)?;
+        for id in &ids {
+            let asset = Self::get_asset_inner(&tx, id)?;
+            let role = Self::get_member_role_inner(&tx, &asset.vault_id, actor_user_id)?
+                .ok_or_else(|| MoraError::Forbidden("actor is not a member of vault".into()))?;
+            if !role.can_trash_asset(&asset.uploaded_by_user_id, actor_user_id) {
+                return Err(MoraError::Forbidden(
+                    "insufficient permissions to restore asset".into(),
+                ));
+            }
+            tx.execute(
+                "UPDATE assets SET trashed_at = NULL, trashed_by_user_id = NULL, trash_reason = NULL,
+                        trash_expires_at = NULL WHERE id = ?1",
+                params![id],
+            )?;
+            Self::write_audit(
+                &tx,
+                actor_user_id,
+                "asset.restored",
+                "asset",
+                id,
+                json!({ "vault_id": asset.vault_id }),
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    pub fn restore_asset(&self, asset_id: &str, actor_user_id: &str) -> Result<Asset> {
+        self.restore_assets(&[asset_id.to_string()], &[], actor_user_id, "layer")?;
+        self.get_asset(asset_id)
+    }
+
+    pub fn trash_summary(&self, vault_id: &str) -> Result<TrashSummary> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT stack_id),
+                    COALESCE(SUM(CASE WHEN stack_role != 'recipe' THEN file_size ELSE 0 END), 0)
+             FROM assets WHERE vault_id = ?1 AND trashed_at IS NOT NULL",
+            params![vault_id],
+            |r| {
+                Ok(TrashSummary {
+                    count: r.get(0)?,
+                    stack_count: r.get(1)?,
+                    total_bytes: r.get(2)?,
+                })
+            },
+        )?)
+    }
+
+    /// Trashed asset ids (optionally limited to one vault), purge order: virtual copies first.
+    pub fn list_trashed_ids(&self, vault_id: Option<&str>) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM assets WHERE trashed_at IS NOT NULL AND (?1 IS NULL OR vault_id = ?1)
+             ORDER BY stack_role = 'recipe' DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![vault_id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_expired_trash_ids(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM assets WHERE trashed_at IS NOT NULL AND trash_expires_at IS NOT NULL
+               AND trash_expires_at < ?1 ORDER BY stack_role = 'recipe' DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![Utc::now().to_rfc3339()], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Permission + state check before a permanent purge. Returns the asset and its vault.
+    pub fn check_purge(&self, asset_id: &str, actor_user_id: &str) -> Result<(Asset, Vault)> {
         let conn = self.conn.lock().unwrap();
         let asset = Self::get_asset_inner(&conn, asset_id)?;
         if asset.trashed_at.is_none() {
@@ -1071,25 +1737,72 @@ impl MoraDb {
                 "asset must be moved to Shared Trash before permanent purge".to_string(),
             ));
         }
-        let role = Self::get_member_role_inner(&conn, &asset.vault_id, actor_user_id)?.ok_or_else(
-            || MoraError::Forbidden("actor is not a member of vault".to_string()),
+        Self::require_role(&conn, &asset.vault_id, actor_user_id, |r| {
+            r.can_manage_vault()
+        })
+        .map_err(|_| {
+            MoraError::Forbidden("only owner or co_admin can permanently purge Shared Trash".into())
+        })?;
+        let vault = conn.query_row(
+            "SELECT id, name, kind, root_path, read_only_fs, created_at FROM vaults WHERE id = ?1",
+            params![asset.vault_id],
+            Self::row_to_vault,
         )?;
-        if !role.can_manage_vault() {
-            return Err(MoraError::Forbidden(
-                "only owner or co_admin can permanently purge Shared Trash".to_string(),
-            ));
+        Ok((asset, vault))
+    }
+
+    /// Delete the DB row of a purged asset (the caller already unlinked the file).
+    pub fn delete_purged_asset(&self, asset_id: &str, actor_user_id: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let asset = Self::get_asset_inner(&tx, asset_id)?;
+        if asset.stack_role != "recipe" {
+            // Re-point virtual copies to another physical layer, or drop them with the source.
+            let other = Self::stack_pick_inner(&tx, &asset.stack_id, SOURCE_ORDER_SQL, false)?
+                .filter(|id| id != asset_id);
+            match other {
+                Some(new_src) => {
+                    tx.execute(
+                        "UPDATE recipes SET asset_id = ?1 WHERE asset_id = ?2
+                           AND id IN (SELECT recipe_id FROM assets WHERE recipe_id IS NOT NULL)",
+                        params![new_src, asset_id],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM assets WHERE recipe_id IN (SELECT id FROM recipes WHERE asset_id = ?1)",
+                        params![asset_id],
+                    )?;
+                }
+            }
         }
-        conn.execute("DELETE FROM assets_fts WHERE asset_id = ?1", params![asset_id])?;
-        conn.execute("DELETE FROM assets WHERE id = ?1", params![asset_id])?;
+        if let Some(rid) = &asset.recipe_id {
+            tx.execute("DELETE FROM recipes WHERE id = ?1", params![rid])?;
+        }
+        tx.execute(
+            "DELETE FROM assets_fts WHERE asset_id = ?1",
+            params![asset_id],
+        )?;
+        tx.execute("DELETE FROM assets WHERE id = ?1", params![asset_id])?;
         Self::write_audit(
-            &conn,
+            &tx,
             actor_user_id,
             "asset.purged",
             "asset",
             asset_id,
-            json!({ "vault_id": asset.vault_id, "rel_path": asset.rel_path }),
+            json!({ "vault_id": asset.vault_id, "rel_path": asset.rel_path, "bytes": asset.file_size }),
         )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Roots of every registered vault (purge safety check).
+    pub fn vault_roots(&self) -> Result<Vec<String>> {
+        Ok(self
+            .list_vaults()?
+            .into_iter()
+            .filter_map(|v| v.root_path)
+            .collect())
     }
 
     // -----------------------------------------------------------------------
@@ -1285,11 +1998,20 @@ impl MoraDb {
         Ok(rows)
     }
 
-    pub fn rename_entity(&self, entity_id: &str, name: Option<String>, hidden: Option<bool>) -> Result<()> {
+    pub fn rename_entity(
+        &self,
+        entity_id: &str,
+        name: Option<String>,
+        hidden: Option<bool>,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         if let Some(n) = name {
             let trimmed = n.trim().to_string();
-            let val = if trimmed.is_empty() { None } else { Some(trimmed) };
+            let val = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
             conn.execute(
                 "UPDATE entities SET name = ?1 WHERE id = ?2",
                 params![val, entity_id],
@@ -1306,7 +2028,9 @@ impl MoraDb {
 
     pub fn merge_entities(&self, source_id: &str, target_id: &str) -> Result<()> {
         if source_id == target_id {
-            return Err(MoraError::BadRequest("cannot merge entity into itself".into()));
+            return Err(MoraError::BadRequest(
+                "cannot merge entity into itself".into(),
+            ));
         }
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -1493,7 +2217,7 @@ impl MoraDb {
             |r| r.get(0),
         )?;
         let recipes_count: i64 = conn.query_row(
-            "SELECT COUNT(DISTINCT asset_id) FROM recipes",
+            "SELECT COUNT(DISTINCT asset_id) FROM recipes WHERE is_active = 1",
             [],
             |r| r.get(0),
         )?;
@@ -1561,7 +2285,7 @@ impl MoraDb {
         let mut stmt = conn.prepare(
             "SELECT al.id, al.vault_id, al.title, al.description,
                     COALESCE(al.cover_asset_id, (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL LIMIT 1)) AS cover_id,
-                    (SELECT COUNT(*) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
+                    (SELECT COUNT(DISTINCT a.stack_id) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
                     al.created_by_user_id, al.created_at, al.updated_at
              FROM albums al
              ORDER BY al.updated_at DESC, al.title ASC",
@@ -1581,7 +2305,7 @@ impl MoraDb {
         conn.query_row(
             "SELECT al.id, al.vault_id, al.title, al.description,
                     COALESCE(al.cover_asset_id, (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL LIMIT 1)) AS cover_id,
-                    (SELECT COUNT(*) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
+                    (SELECT COUNT(DISTINCT a.stack_id) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
                     al.created_by_user_id, al.created_at, al.updated_at
              FROM albums al WHERE al.id = ?1",
             params![album_id],
@@ -1636,14 +2360,18 @@ impl MoraDb {
         Ok(())
     }
 
+    /// Album contents as stack covers (a stack is in the album if any layer is).
     pub fn list_album_assets(&self, album_id: &str) -> Result<Vec<Asset>> {
         let conn = self.conn.lock().unwrap();
         let sql = format!(
             "SELECT {ASSET_SELECT_COLS}
              FROM assets a
-             JOIN album_assets aa ON aa.asset_id = a.id
-             WHERE aa.album_id = ?1 AND a.trashed_at IS NULL
-             ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC"
+             WHERE a.trashed_at IS NULL AND a.stack_id IN (
+                SELECT b.stack_id FROM album_assets aa JOIN assets b ON b.id = aa.asset_id
+                WHERE aa.album_id = ?1)
+               AND {}
+             ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC",
+            cover_clause()
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
@@ -1652,13 +2380,20 @@ impl MoraDb {
         Self::hydrate_assets(&conn, rows)
     }
 
-    /// Group assets by their top-level folder inside vaults and create albums cleanly.
+    /// Group assets by trip folder (`Albums/2024NZ` + `Edited_JPG/2024NZ` -> `2024NZ`).
     pub fn sync_folder_albums(&self, actor_user_id: &str) -> Result<Vec<Album>> {
         let conn = self.conn.lock().unwrap();
+        // Drop bucket-named albums created by pre-v0.4 top-folder grouping
+        conn.execute(
+            "DELETE FROM albums WHERE title IN ('Albums', 'Edited_JPG')
+               AND description = 'Auto-organized from vault folder'",
+            [],
+        )?;
         let mut groups: HashMap<(String, String), Vec<String>> = HashMap::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT id, vault_id, rel_path FROM assets WHERE trashed_at IS NULL",
+                "SELECT id, vault_id, rel_path FROM assets
+                 WHERE trashed_at IS NULL AND stack_role != 'recipe'",
             )?;
             for row in stmt.query_map([], |r| {
                 Ok((
@@ -1668,10 +2403,9 @@ impl MoraDb {
                 ))
             })? {
                 let (aid, vid, rel) = row?;
-                if let Some((folder, _rest)) = rel.split_once('/')
-                    && !folder.is_empty()
-                {
-                    groups.entry((vid, folder.to_string())).or_default().push(aid);
+                let trip = stack::trip_folder(&rel);
+                if !trip.is_empty() {
+                    groups.entry((vid, trip)).or_default().push(aid);
                 }
             }
         }
@@ -1814,15 +2548,49 @@ impl MoraDb {
         created_by_user_id: &str,
         is_active: bool,
     ) -> Result<Recipe> {
-        let conn = self.conn.lock().unwrap();
-        Self::save_recipe_inner(&conn, asset_id, name, nodes, created_by_user_id, is_active)
+        self.save_recipe_full(
+            asset_id,
+            name,
+            nodes,
+            json!([]),
+            42,
+            created_by_user_id,
+            is_active,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_recipe_full(
+        &self,
+        asset_id: &str,
+        name: &str,
+        nodes: Vec<RecipeNode>,
+        stages: Value,
+        grain_seed: i64,
+        created_by_user_id: &str,
+        is_active: bool,
+    ) -> Result<Recipe> {
+        let conn = self.conn.lock().unwrap();
+        Self::save_recipe_inner(
+            &conn,
+            asset_id,
+            name,
+            nodes,
+            stages,
+            grain_seed,
+            created_by_user_id,
+            is_active,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn save_recipe_inner(
         conn: &Connection,
         asset_id: &str,
         name: &str,
         nodes: Vec<RecipeNode>,
+        stages: Value,
+        grain_seed: i64,
         created_by_user_id: &str,
         is_active: bool,
     ) -> Result<Recipe> {
@@ -1835,9 +2603,31 @@ impl MoraDb {
             ));
         }
 
+        // A virtual copy's recipe is edited in place.
+        if let Some(rid) = asset
+            .recipe_id
+            .as_deref()
+            .filter(|_| asset.stack_role == "recipe")
+        {
+            conn.execute(
+                "UPDATE recipes SET name = ?1, nodes_json = ?2, stages_json = ?3, grain_seed = ?4,
+                        updated_at = ?5 WHERE id = ?6",
+                params![
+                    name,
+                    serde_json::to_string(&nodes)?,
+                    serde_json::to_string(&stages)?,
+                    grain_seed,
+                    Utc::now().to_rfc3339(),
+                    rid
+                ],
+            )?;
+            return Self::get_recipe_inner(conn, rid);
+        }
+
         if is_active {
             conn.execute(
-                "UPDATE recipes SET is_active = 0 WHERE asset_id = ?1",
+                "UPDATE recipes SET is_active = 0 WHERE asset_id = ?1
+                   AND id NOT IN (SELECT recipe_id FROM assets WHERE recipe_id IS NOT NULL)",
                 params![asset_id],
             )?;
         }
@@ -1849,12 +2639,15 @@ impl MoraDb {
             name: name.to_string(),
             is_active,
             nodes,
+            stages,
+            grain_seed,
             created_by_user_id: created_by_user_id.to_string(),
             updated_at: now,
         };
         conn.execute(
-            "INSERT INTO recipes (id, asset_id, name, is_active, nodes_json, created_by_user_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO recipes (id, asset_id, name, is_active, nodes_json, created_by_user_id,
+                                  updated_at, stages_json, grain_seed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 recipe.id,
                 recipe.asset_id,
@@ -1862,32 +2655,55 @@ impl MoraDb {
                 if recipe.is_active { 1 } else { 0 },
                 serde_json::to_string(&recipe.nodes)?,
                 recipe.created_by_user_id,
-                now.to_rfc3339()
+                now.to_rfc3339(),
+                serde_json::to_string(&recipe.stages)?,
+                recipe.grain_seed
             ],
         )?;
         Ok(recipe)
     }
 
+    fn row_to_recipe(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recipe> {
+        let nodes: Vec<RecipeNode> =
+            serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or_default();
+        let stages: Value = serde_json::from_str(&row.get::<_, String>(7)?).unwrap_or(json!([]));
+        Ok(Recipe {
+            id: row.get(0)?,
+            asset_id: row.get(1)?,
+            name: row.get(2)?,
+            is_active: row.get::<_, i64>(3)? != 0,
+            nodes,
+            stages,
+            grain_seed: row.get(8)?,
+            created_by_user_id: row.get(5)?,
+            updated_at: Self::parse_ts(&row.get::<_, String>(6)?),
+        })
+    }
+
+    fn get_recipe_inner(conn: &Connection, recipe_id: &str) -> Result<Recipe> {
+        conn.query_row(
+            &format!("SELECT {RECIPE_COLS} FROM recipes WHERE id = ?1"),
+            params![recipe_id],
+            Self::row_to_recipe,
+        )
+        .optional()?
+        .ok_or_else(|| MoraError::NotFound(format!("recipe {recipe_id}")))
+    }
+
+    pub fn get_recipe(&self, recipe_id: &str) -> Result<Recipe> {
+        let conn = self.conn.lock().unwrap();
+        Self::get_recipe_inner(&conn, recipe_id)
+    }
+
     pub fn list_recipes_for_asset(&self, asset_id: &str) -> Result<Vec<Recipe>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, asset_id, name, is_active, nodes_json, created_by_user_id, updated_at
-             FROM recipes WHERE asset_id = ?1 ORDER BY is_active DESC, updated_at DESC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RECIPE_COLS} FROM recipes WHERE asset_id = ?1
+               OR id = (SELECT recipe_id FROM assets WHERE id = ?1)
+             ORDER BY is_active DESC, updated_at DESC"
+        ))?;
         let rows = stmt
-            .query_map(params![asset_id], |row| {
-                let nodes_str: String = row.get(4)?;
-                let nodes: Vec<RecipeNode> = serde_json::from_str(&nodes_str).unwrap_or_default();
-                Ok(Recipe {
-                    id: row.get(0)?,
-                    asset_id: row.get(1)?,
-                    name: row.get(2)?,
-                    is_active: row.get::<_, i64>(3)? != 0,
-                    nodes,
-                    created_by_user_id: row.get(5)?,
-                    updated_at: Self::parse_ts(&row.get::<_, String>(6)?),
-                })
-            })?
+            .query_map(params![asset_id], Self::row_to_recipe)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2025,7 +2841,7 @@ impl MoraDb {
         conn.query_row(
             "SELECT id, name, version, protocol_version, license, author, homepage,
                     capabilities_json, execution_modes_json, endpoint_url,
-                    scopes_json, ui_schema_json, enabled, registered_at, last_seen_at
+                    scopes_json, ui_schema_json, enabled, registered_at, last_seen_at, config_json
              FROM plugins WHERE id = ?1",
             params![plugin_id],
             Self::row_to_plugin,
@@ -2034,12 +2850,35 @@ impl MoraDb {
         .ok_or_else(|| MoraError::NotFound(format!("plugin {plugin_id}")))
     }
 
+    pub fn update_plugin(
+        &self,
+        plugin_id: &str,
+        enabled: Option<bool>,
+        config: Option<Value>,
+    ) -> Result<PluginRecord> {
+        let conn = self.conn.lock().unwrap();
+        Self::get_plugin_inner(&conn, plugin_id)?;
+        if let Some(e) = enabled {
+            conn.execute(
+                "UPDATE plugins SET enabled = ?1 WHERE id = ?2",
+                params![e as i64, plugin_id],
+            )?;
+        }
+        if let Some(c) = config {
+            conn.execute(
+                "UPDATE plugins SET config_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&c)?, plugin_id],
+            )?;
+        }
+        Self::get_plugin_inner(&conn, plugin_id)
+    }
+
     pub fn list_plugins(&self) -> Result<Vec<PluginRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, name, version, protocol_version, license, author, homepage,
                     capabilities_json, execution_modes_json, endpoint_url,
-                    scopes_json, ui_schema_json, enabled, registered_at, last_seen_at
+                    scopes_json, ui_schema_json, enabled, registered_at, last_seen_at, config_json
              FROM plugins ORDER BY name ASC",
         )?;
         let rows = stmt
@@ -2073,6 +2912,7 @@ impl MoraDb {
                 ui_schema,
             },
             enabled: row.get::<_, i64>(12)? != 0,
+            config: serde_json::from_str(&row.get::<_, String>(15)?).unwrap_or_else(|_| json!({})),
             registered_at: Self::parse_ts(&row.get::<_, String>(13)?),
             last_seen_at: Self::parse_ts(&row.get::<_, String>(14)?),
         })
@@ -2188,12 +3028,7 @@ impl MoraDb {
         Ok(claimed)
     }
 
-    pub fn heartbeat_job(
-        &self,
-        job_id: &str,
-        worker_id: &str,
-        lease_seconds: i64,
-    ) -> Result<Job> {
+    pub fn heartbeat_job(&self, job_id: &str, worker_id: &str, lease_seconds: i64) -> Result<Job> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now();
         let expires = (now + Duration::seconds(lease_seconds.clamp(10, 3600))).to_rfc3339();
@@ -2240,8 +3075,7 @@ impl MoraDb {
     ) -> Result<Job> {
         let conn = self.conn.lock().unwrap();
         let job = Self::get_job_inner(&conn, job_id)?;
-        if job.status != JobStatus::Leased
-            || job.leased_by_worker_id.as_deref() != Some(worker_id)
+        if job.status != JobStatus::Leased || job.leased_by_worker_id.as_deref() != Some(worker_id)
         {
             return Err(MoraError::Conflict(format!(
                 "job {job_id} is not actively leased by worker {worker_id}"
@@ -2295,8 +3129,7 @@ impl MoraDb {
     }
 
     fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
-        let payload: Value =
-            serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or(Value::Null);
+        let payload: Value = serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or(Value::Null);
         let status = JobStatus::parse(&row.get::<_, String>(5)?).unwrap_or(JobStatus::Queued);
         let result: Option<Value> = row
             .get::<_, Option<String>>(11)?
@@ -2453,6 +3286,8 @@ impl MoraDb {
                             aid,
                             &name,
                             vec![node.clone()],
+                            json!([]),
+                            42,
                             actor_user_id,
                             true,
                         );
@@ -2532,8 +3367,7 @@ impl MoraDb {
     fn row_to_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewProposal> {
         let target_asset_ids: Vec<String> =
             serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default();
-        let payload: Value =
-            serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or(Value::Null);
+        let payload: Value = serde_json::from_str(&row.get::<_, String>(4)?).unwrap_or(Value::Null);
         let status =
             ProposalStatus::parse(&row.get::<_, String>(8)?).unwrap_or(ProposalStatus::Pending);
         Ok(ReviewProposal {
@@ -2643,6 +3477,294 @@ impl MoraDb {
     }
 
     // -----------------------------------------------------------------------
+    // Vision indexing targets (one physical layer per stack)
+    // -----------------------------------------------------------------------
+
+    /// Unindexed stack covers (physical layers only): `(asset_id, rel_path, stack_id)`.
+    pub fn vision_targets(&self, force: bool) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let unindexed = if force {
+            "1"
+        } else {
+            "NOT EXISTS(SELECT 1 FROM assets c WHERE c.stack_id = a.stack_id AND c.vision_indexed_at IS NOT NULL)"
+        };
+        let sql = format!(
+            "SELECT a.id, a.rel_path, a.stack_id FROM assets a
+             WHERE a.trashed_at IS NULL AND a.stack_role != 'recipe' AND a.media_type = 'image'
+               AND {unindexed}
+               AND a.id = (SELECT b.id FROM assets b WHERE b.stack_id = a.stack_id
+                           AND b.trashed_at IS NULL AND b.stack_role != 'recipe'
+                           ORDER BY {COVER_ORDER_SQL} LIMIT 1)
+             ORDER BY COALESCE(a.taken_at, a.created_at) DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Stack ids touched by an album.
+    pub fn album_stack_ids(&self, album_id: &str) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT b.stack_id FROM album_assets aa JOIN assets b ON b.id = aa.asset_id
+             WHERE aa.album_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![album_id], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Live stack-cover asset ids for a trip folder (optionally within one vault).
+    pub fn trip_cover_ids(&self, trip_folder: &str, vault_id: Option<&str>) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = format!(
+            "SELECT a.id, a.rel_path FROM assets a
+             WHERE a.trashed_at IS NULL AND (?1 IS NULL OR a.vault_id = ?1) AND {}
+             ORDER BY COALESCE(a.taken_at, a.created_at) ASC",
+            cover_clause()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![vault_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (id, rel) = row?;
+            if stack::trip_folder(&rel) == trip_folder {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    // -----------------------------------------------------------------------
+    // Household authentication: passwords, sessions, invites
+    // -----------------------------------------------------------------------
+
+    fn random_token() -> String {
+        format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    }
+
+    fn row_to_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
+        Ok(User {
+            id: row.get(0)?,
+            email: row.get(1)?,
+            display_name: row.get(2)?,
+            role_label: row.get(3)?,
+            created_at: Self::parse_ts(&row.get::<_, String>(4)?),
+        })
+    }
+
+    pub fn get_user(&self, user_id: &str) -> Result<User> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, email, display_name, role_label, created_at FROM users WHERE id = ?1",
+            params![user_id],
+            Self::row_to_user,
+        )
+        .optional()?
+        .ok_or_else(|| MoraError::NotFound(format!("user {user_id}")))
+    }
+
+    /// Owner account used when auth is disabled (`--dev-no-auth` / `--demo-seed`).
+    pub fn first_owner_user(&self) -> Result<Option<User>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, email, display_name, role_label, created_at FROM users
+                 ORDER BY role_label = 'owner' DESC, created_at ASC LIMIT 1",
+                [],
+                Self::row_to_user,
+            )
+            .optional()?)
+    }
+
+    pub fn any_password_set(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Look up by email or display name (case-insensitive) -> `(user, password_hash)`.
+    pub fn find_login(&self, login: &str) -> Result<Option<(User, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id, email, display_name, role_label, created_at, password_hash FROM users
+                 WHERE LOWER(email) = LOWER(?1) OR LOWER(display_name) = LOWER(?1)
+                 ORDER BY password_hash IS NOT NULL DESC LIMIT 1",
+                params![login.trim()],
+                |r| Ok((Self::row_to_user(r)?, r.get(5)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn set_user_credentials(
+        &self,
+        user_id: &str,
+        email: &str,
+        display_name: &str,
+        role_label: &str,
+        password_hash: &str,
+    ) -> Result<User> {
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE users SET email = ?1, display_name = ?2, role_label = ?3, password_hash = ?4
+                 WHERE id = ?5",
+                params![email, display_name, role_label, password_hash, user_id],
+            )?;
+        }
+        self.get_user(user_id)
+    }
+
+    pub fn create_session(
+        &self,
+        user_id: &str,
+        user_agent: Option<&str>,
+        days: i64,
+    ) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let token = Self::random_token();
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, user_agent, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                token,
+                user_id,
+                user_agent,
+                now.to_rfc3339(),
+                (now + Duration::days(days)).to_rfc3339()
+            ],
+        )?;
+        Ok(token)
+    }
+
+    pub fn session_user(&self, token: &str) -> Result<Option<User>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT u.id, u.email, u.display_name, u.role_label, u.created_at
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token = ?1 AND s.expires_at > ?2",
+                params![token, Utc::now().to_rfc3339()],
+                Self::row_to_user,
+            )
+            .optional()?)
+    }
+
+    pub fn delete_session(&self, token: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
+        Ok(())
+    }
+
+    pub fn create_invite(
+        &self,
+        role: &str,
+        created_by: &str,
+        display_hint: Option<String>,
+        days: i64,
+    ) -> Result<Invite> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now();
+        let invite = Invite {
+            token: Self::random_token(),
+            role: role.to_string(),
+            created_by: created_by.to_string(),
+            display_hint,
+            created_at: now,
+            expires_at: now + Duration::days(days),
+            used_by: None,
+            used_at: None,
+        };
+        conn.execute(
+            "INSERT INTO invites (token, role, created_by, display_hint, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                invite.token,
+                invite.role,
+                invite.created_by,
+                invite.display_hint,
+                now.to_rfc3339(),
+                invite.expires_at.to_rfc3339()
+            ],
+        )?;
+        Self::write_audit(
+            &conn,
+            created_by,
+            "invite.created",
+            "invite",
+            &invite.token[..8],
+            json!({ "role": role }),
+        )?;
+        Ok(invite)
+    }
+
+    /// Valid (unused, unexpired) invite.
+    pub fn get_open_invite(&self, token: &str) -> Result<Invite> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT token, role, created_by, display_hint, created_at, expires_at, used_by, used_at
+             FROM invites WHERE token = ?1 AND used_by IS NULL AND expires_at > ?2",
+            params![token, Utc::now().to_rfc3339()],
+            |r| {
+                Ok(Invite {
+                    token: r.get(0)?,
+                    role: r.get(1)?,
+                    created_by: r.get(2)?,
+                    display_hint: r.get(3)?,
+                    created_at: Self::parse_ts(&r.get::<_, String>(4)?),
+                    expires_at: Self::parse_ts(&r.get::<_, String>(5)?),
+                    used_by: r.get(6)?,
+                    used_at: r.get::<_, Option<String>>(7)?.map(|s| Self::parse_ts(&s)),
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| MoraError::NotFound("invite is invalid, used or expired".into()))
+    }
+
+    /// Create the invited member and add them to every shared vault with the invite role.
+    pub fn accept_invite(
+        &self,
+        token: &str,
+        email: &str,
+        display_name: &str,
+        password_hash: &str,
+    ) -> Result<User> {
+        let invite = self.get_open_invite(token)?;
+        let role = VaultRole::parse(&invite.role).unwrap_or(VaultRole::CoAdmin);
+        let user = self.create_user_with_role(email, display_name, role.as_str())?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+                params![password_hash, user.id],
+            )?;
+            conn.execute(
+                "UPDATE invites SET used_by = ?1, used_at = ?2 WHERE token = ?3",
+                params![user.id, Utc::now().to_rfc3339(), token],
+            )?;
+        }
+        for v in self
+            .list_vaults()?
+            .into_iter()
+            .filter(|v| v.kind == VaultKind::Shared)
+        {
+            self.add_vault_member(&v.id, &user.id, role, true)?;
+        }
+        Ok(user)
+    }
+
+    // -----------------------------------------------------------------------
     // System Stats
     // -----------------------------------------------------------------------
 
@@ -2726,7 +3848,10 @@ mod tests {
             .trash_asset(&asset.id, &partner.id, Some("blurry duplicate".into()))
             .unwrap();
         assert!(trashed.trashed_at.is_some());
-        assert_eq!(trashed.trashed_by_user_id.as_deref(), Some(partner.id.as_str()));
+        assert_eq!(
+            trashed.trashed_by_user_id.as_deref(),
+            Some(partner.id.as_str())
+        );
 
         let restored = db.restore_asset(&asset.id, &partner.id).unwrap();
         assert!(restored.trashed_at.is_none());
@@ -2741,10 +3866,28 @@ mod tests {
             .unwrap();
 
         let a1 = db
-            .insert_asset(&vault.id, &owner.id, "2024NZ/photo1.jpg", "image/jpeg", None, None, None, None)
+            .insert_asset(
+                &vault.id,
+                &owner.id,
+                "2024NZ/photo1.jpg",
+                "image/jpeg",
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let a2 = db
-            .insert_asset(&vault.id, &owner.id, "2024NZ/photo2.jpg", "image/jpeg", None, None, None, None)
+            .insert_asset(
+                &vault.id,
+                &owner.id,
+                "2024NZ/photo2.jpg",
+                "image/jpeg",
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
 
         // Store two matching face detections -> should cluster into ONE entity!
@@ -2758,7 +3901,13 @@ mod tests {
             Some(92.0),
             false,
             &["cat".into()],
-            &[("person".into(), "human".into(), [0.1, 0.1, 0.5, 0.5], 0.99, face_vec.clone())],
+            &[(
+                "person".into(),
+                "human".into(),
+                [0.1, 0.1, 0.5, 0.5],
+                0.99,
+                face_vec.clone(),
+            )],
         )
         .unwrap();
         db.store_vision_result(
@@ -2770,7 +3919,13 @@ mod tests {
             Some(88.0),
             false,
             &["snow".into()],
-            &[("person".into(), "human".into(), [0.2, 0.2, 0.6, 0.6], 0.98, face_vec)],
+            &[(
+                "person".into(),
+                "human".into(),
+                [0.2, 0.2, 0.6, 0.6],
+                0.98,
+                face_vec,
+            )],
         )
         .unwrap();
 
@@ -2800,5 +3955,126 @@ mod tests {
         let reloaded = db.get_asset(&a1.id).unwrap();
         assert!(reloaded.tags.contains(&"best-shot".to_string()));
         assert!(db.search_lexical_ids("CHUMS").unwrap().contains(&a1.id));
+    }
+
+    #[test]
+    fn stacks_virtual_copies_stack_trash_and_invites() {
+        let db = MoraDb::open_in_memory().unwrap();
+        let owner = db.create_user_with_role("o@x", "Owner", "owner").unwrap();
+        let v = db
+            .create_vault("Family", VaultKind::Shared, &owner.id, None, false)
+            .unwrap();
+        let raw = db
+            .insert_asset(
+                &v.id,
+                &owner.id,
+                "Albums/2024NZ/L1000310.DNG",
+                "image/x-adobe-dng",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let edit = db
+            .insert_asset(
+                &v.id,
+                &owner.id,
+                "Edited_JPG/2024NZ/L1000310_edited.jpg",
+                "image/jpeg",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        db.insert_asset(
+            &v.id,
+            &owner.id,
+            "Albums/2024NZ/L1000311.JPG",
+            "image/jpeg",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stats = db.restack_vault(&v.id).unwrap();
+        assert_eq!(
+            (
+                stats.total_files,
+                stats.total_stacks,
+                stats.multi_layer_stacks
+            ),
+            (3, 2, 1)
+        );
+        let edit = db.get_asset(&edit.id).unwrap();
+        assert_eq!(edit.stack_id, raw.id);
+        assert_eq!(edit.stack_role, "edit");
+
+        // Cover = edit, darkroom source = RAW negative; timeline shows 2 stacks
+        let stack = db.get_stack(&raw.id).unwrap();
+        assert_eq!(stack.cover_asset_id.as_deref(), Some(edit.id.as_str()));
+        assert_eq!(
+            stack.darkroom_source_asset_id.as_deref(),
+            Some(raw.id.as_str())
+        );
+        let tl = db.vault_timeline(&v.id, "all").unwrap();
+        assert_eq!(tl.len(), 2);
+        let item = tl.iter().find(|t| t.stack_id == raw.id).unwrap();
+        assert!(item.has_raw && item.has_edit && item.stack_count == 2);
+        assert_eq!(item.trip_folder, "2024NZ");
+
+        // Virtual copy becomes the cover; pin moves it back
+        let vc = db
+            .create_virtual_copy(&raw.id, "Portra", json!([{ "type": "film" }]), 7, &owner.id)
+            .unwrap();
+        assert_eq!(vc.stack_id, raw.id);
+        assert_eq!(
+            db.get_stack(&raw.id).unwrap().cover_asset_id.as_deref(),
+            Some(vc.id.as_str())
+        );
+        db.pin_stack_layer(&raw.id, &edit.id, &owner.id).unwrap();
+        assert_eq!(
+            db.get_stack(&raw.id).unwrap().cover_asset_id.as_deref(),
+            Some(edit.id.as_str())
+        );
+        assert_eq!(db.list_vault_assets(&v.id, false, true).unwrap().len(), 2);
+        assert_eq!(db.list_vault_assets(&v.id, false, false).unwrap().len(), 4);
+
+        // Stack-scope trash takes all 3 layers, restore brings them back
+        let trashed = db
+            .trash_assets(std::slice::from_ref(&edit.id), &owner.id, "stack", None)
+            .unwrap();
+        assert_eq!(trashed.len(), 3);
+        assert_eq!(db.trash_summary(&v.id).unwrap().stack_count, 1);
+        assert_eq!(db.vault_timeline(&v.id, "trash").unwrap().len(), 1);
+        db.restore_assets(std::slice::from_ref(&vc.id), &[], &owner.id, "stack")
+            .unwrap();
+        assert_eq!(db.trash_summary(&v.id).unwrap().count, 0);
+
+        // Purge the RAW layer: virtual copy re-points to the edit
+        db.trash_assets(std::slice::from_ref(&raw.id), &owner.id, "layer", None)
+            .unwrap();
+        db.check_purge(&raw.id, &owner.id).unwrap();
+        db.delete_purged_asset(&raw.id, &owner.id).unwrap();
+        let vc_src = db.physical_asset(&db.get_asset(&vc.id).unwrap()).unwrap();
+        assert_eq!(vc_src.id, edit.id);
+
+        // Invite flow
+        let inv = db.create_invite("co_admin", &owner.id, None, 7).unwrap();
+        let partner = db
+            .accept_invite(&inv.token, "p@x", "Partner", "hash")
+            .unwrap();
+        assert!(db.get_open_invite(&inv.token).is_err());
+        let members = db.list_vault_members(&v.id).unwrap();
+        assert!(
+            members
+                .iter()
+                .any(|m| m.user_id == partner.id && m.role == VaultRole::CoAdmin)
+        );
+        let tok = db.create_session(&partner.id, None, 1).unwrap();
+        assert_eq!(db.session_user(&tok).unwrap().unwrap().id, partner.id);
     }
 }

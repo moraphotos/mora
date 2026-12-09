@@ -1,0 +1,111 @@
+/** Thin fetch helpers for the Mora Core API (`/api/v1`). Session auth rides on the `mora_session` cookie. */
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+async function errorOf(res: Response): Promise<ApiError> {
+  const body = await res.json().catch(() => null);
+  return new ApiError(res.status, body?.error ?? body?.detail ?? res.statusText);
+}
+
+/** JSON request; throws `ApiError` on non-2xx. Plain objects are sent as JSON bodies. */
+export async function api<T = unknown>(
+  path: string,
+  init: Omit<RequestInit, "body"> & { body?: unknown } = {}
+): Promise<T> {
+  const { body, headers, ...rest } = init;
+  const isRaw = body instanceof FormData || body instanceof Blob || typeof body === "string";
+  const res = await fetch(`/api/v1${path}`, {
+    credentials: "same-origin",
+    ...rest,
+    method: rest.method ?? (body !== undefined ? "POST" : "GET"),
+    headers: body !== undefined && !isRaw ? { "Content-Type": "application/json", ...headers } : headers,
+    body: body === undefined ? undefined : isRaw ? (body as BodyInit) : JSON.stringify(body),
+  });
+  if (!res.ok) throw await errorOf(res);
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+export interface RenderResult {
+  blob: Blob;
+  url: string;
+  device: string;
+  ms: string;
+  cache: string;
+}
+
+/** POST that returns an image (darkroom renders, contact sheets, LUTs). Caller revokes `url`. */
+export async function apiBlob(path: string, body: unknown, signal?: AbortSignal): Promise<RenderResult> {
+  const isForm = body instanceof FormData;
+  const res = await fetch(`/api/v1${path}`, {
+    method: "POST",
+    credentials: "same-origin",
+    signal,
+    headers: isForm ? undefined : { "Content-Type": "application/json" },
+    body: isForm ? body : JSON.stringify(body),
+  });
+  if (!res.ok) throw await errorOf(res);
+  const blob = await res.blob();
+  return {
+    blob,
+    url: URL.createObjectURL(blob),
+    device: res.headers.get("x-mora-compute-device") ?? "GPU",
+    ms: res.headers.get("x-mora-elapsed-ms") ?? "?",
+    cache: res.headers.get("x-mora-cache") ?? "",
+  };
+}
+
+/** Media URLs; public share pages must append `?share=TOKEN` when auth is on. */
+export const media = {
+  thumb: (id: string, size = 480, share?: string) =>
+    `/api/v1/assets/${id}/thumb?size=${size}${share ? `&share=${encodeURIComponent(share)}` : ""}`,
+  original: (id: string, share?: string) =>
+    `/api/v1/assets/${id}/original${share ? `?share=${encodeURIComponent(share)}` : ""}`,
+  stream: (id: string, share?: string) =>
+    `/api/v1/assets/${id}/stream${share ? `?share=${encodeURIComponent(share)}` : ""}`,
+};
+
+export function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+export function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (!ms) return "0:00";
+  const s = Math.round(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
+export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
+/** True when a keyboard event happens inside a text field (shortcuts should stay out of the way). */
+export function isTyping(e: KeyboardEvent): boolean {
+  const t = e.target as HTMLElement | null;
+  return !!t && (["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName) || t.isContentEditable);
+}
