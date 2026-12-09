@@ -1,13 +1,33 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
   <rect width="200" height="200" fill="#FDFBF8"/>
-  <g style="isolation:isolate" transform="translate(3 0)">
-    <path d="M 108 110 C 138 100, 166 106, 168 124 C 170 142, 150 156, 126 148 C 114 144, 106 128, 108 110 Z"
-      fill="#3F52E6" opacity="0.88" style="mix-blend-mode:multiply"/>
-    <path d="M 108 112 C 104 72, 118 36, 146 30 C 162 27, 170 40, 166 58 C 161 82, 140 104, 108 112 Z"
-      fill="#FF9F5A" opacity="0.88" style="mix-blend-mode:multiply"/>
-    <path d="M 106 114 C 74 114, 48 126, 48 148 C 48 166, 68 174, 88 164 C 104 156, 110 136, 106 114 Z"
-      fill="#7A5CFA" opacity="0.88" style="mix-blend-mode:multiply"/>
-    <path d="M 106 116 C 94 74, 62 40, 34 44 C 20 46, 18 64, 28 84 C 42 108, 72 122, 106 116 Z"
-      fill="#FF5E57" opacity="0.88" style="mix-blend-mode:multiply"/>
+  <g transform="translate(2 -1)">
+    <!-- Top-Left Near Forewing (#FF6B63) -->
+    <path d="M 105 115
+             C 98 76, 65 40, 35 44
+             C 19 46, 18 66, 29 88
+             C 38 105, 51 114, 66 116
+             Q 86 117 105 115 Z"
+          fill="#FF6B63"/>
+    <!-- Bottom-Left Near Hindwing (#8266FA) — shares exact seam (105,115) Q(86,117) (66,116) -->
+    <path d="M 105 115
+             Q 86 117 66 116
+             C 51 122, 44 134, 46 149
+             C 48 167, 68 175, 87 165
+             C 101 157, 106 138, 105 115 Z"
+          fill="#8266FA"/>
+    <!-- Top-Right Far Forewing (#FFA563) — meets left exactly at (105,115) -->
+    <path d="M 105 115
+             C 103 74, 118 35, 146 29
+             C 163 26, 172 40, 167 60
+             C 162 80, 152 94, 138 104
+             Q 122 110 105 115 Z"
+          fill="#FFA563"/>
+    <!-- Bottom-Right Far Hindwing (#4E60EC) — shares exact seam (105,115) Q(122,110) (138,104) & meets bottom-left exactly at (105,115) -->
+    <path d="M 105 115
+             Q 122 110 138 104
+             C 155 103, 168 110, 170 125
+             C 172 144, 151 158, 127 150
+             C 112 145, 105 133, 105 115 Z"
+          fill="#4E60EC"/>
   </g>
 </svg>
