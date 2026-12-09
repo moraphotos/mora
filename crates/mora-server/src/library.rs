@@ -104,21 +104,48 @@ pub async fn create_virtual_copy(
     )?))
 }
 
-/// Original bytes with HTTP Range support (`206`, `Accept-Ranges`, `Content-Range`).
+/// Original bytes (or cached fast-start H.264 web proxy for videos) with HTTP Range support (`206`, `Accept-Ranges`, `Content-Range`).
 pub async fn stream_asset(
     State(state): State<AppState>,
     Path(asset_id): Path<String>,
     req: Request,
 ) -> Result<Response, ApiError> {
     let asset = state.db.physical_asset(&state.db.get_asset(&asset_id)?)?;
-    let path = media::resolve_asset_file_path(&state.db, &asset)?;
+    let query = req.uri().query().unwrap_or("");
+    let want_original = query.split('&').any(|kv| kv == "original=1" || kv == "original=true");
+    let want_transcode = query.split('&').any(|kv| kv == "transcode=1" || kv == "transcode=true");
+
+    let mut serve_mime = asset.mime_type.clone();
+    let mut proxy_tag: Option<&'static str> = None;
+    let path = if asset.media_type == "video" && !want_original {
+        let proxy = media::cached_video_proxy_path(&state.gpu.cache_dir, &asset.id);
+        if proxy.exists() && std::fs::metadata(&proxy).map(|m| m.len() > 1024).unwrap_or(false) {
+            serve_mime = "video/mp4".into();
+            proxy_tag = Some("hit");
+            proxy
+        } else if want_transcode {
+            let built = media::get_or_transcode_video_proxy(&state.gpu, &asset).await?;
+            serve_mime = "video/mp4".into();
+            proxy_tag = Some("transcoded");
+            built
+        } else {
+            media::resolve_asset_file_path(&state.db, &asset)?
+        }
+    } else {
+        media::resolve_asset_file_path(&state.db, &asset)?
+    };
+
     let resp = ServeFile::new(&path)
         .oneshot(req)
         .await
         .unwrap_or_else(|e| match e {});
     let mut resp = resp.map(Body::new);
-    if let Ok(v) = HeaderValue::from_str(&asset.mime_type) {
+    if let Ok(v) = HeaderValue::from_str(&serve_mime) {
         resp.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    if let Some(tag) = proxy_tag {
+        resp.headers_mut()
+            .insert("x-mora-video-proxy", HeaderValue::from_static(tag));
     }
     resp.headers_mut().insert(
         header::CACHE_CONTROL,

@@ -195,6 +195,44 @@ def video_poster(src: Source, max_edge: int) -> Image.Image:
             os.unlink(tmp.name)
 
 
+def transcode_video_proxy(src: Source, max_height: int = 1080) -> bytes:
+    """Transcode any MOV/MP4 (incl. 10-bit HEVC HDR, 4K DJI, PCM audio) into a fast-start
+    universal H.264 yuv420p + stereo AAC MP4 web proxy (moov atom at byte 0)."""
+    tmp_in = None
+    path = src.path
+    if path is None:
+        tmp_in = tempfile.NamedTemporaryFile(suffix=src.ext or ".mp4", delete=False)
+        tmp_in.write(src.data)
+        tmp_in.close()
+        path = tmp_in.name
+    tmp_out = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+    tmp_out.close()
+    try:
+        hdr = _hdr_filter(path)
+        scale = f"scale='min(1920,iw)':'min({max_height},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+        vf = hdr + scale
+        cmd = [
+            FFMPEG, "-y", "-v", "error",
+            "-i", path,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+            "-movflags", "+faststart",
+            tmp_out.name,
+        ]
+        out = subprocess.run(cmd, capture_output=True, timeout=600)
+        if out.returncode != 0 or not os.path.exists(tmp_out.name) or os.path.getsize(tmp_out.name) < 512:
+            raise SourceError(422, f"ffmpeg video proxy failed: {out.stderr.decode(errors='replace')[-400:]}")
+        return Path(tmp_out.name).read_bytes()
+    finally:
+        if tmp_in is not None and os.path.exists(tmp_in.name):
+            os.unlink(tmp_in.name)
+        if os.path.exists(tmp_out.name):
+            os.unlink(tmp_out.name)
+
+
 def decode_display(src: Source, max_edge: int) -> tuple[Image.Image, str]:
     """Fast display-referred RGB decode, resized to <= max_edge. Returns (image, decoder label)."""
     if src.kind == "raw":

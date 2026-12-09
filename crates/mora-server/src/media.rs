@@ -896,6 +896,83 @@ pub fn purge_cached_derivatives(cache_dir: &Path, asset_ids: &[String]) {
 // Thumbnails, crops, darkroom
 // ---------------------------------------------------------------------------
 
+fn exif_orientation(raw_bytes: &[u8]) -> u32 {
+    let mut cursor = Cursor::new(raw_bytes);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
+        return 1;
+    };
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(1)
+}
+
+fn apply_exif_orientation(img: image::DynamicImage, orientation: u32) -> image::DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+fn render_local_fast_thumbnail(raw_bytes: Vec<u8>, max_edge: u32) -> std::result::Result<Vec<u8>, String> {
+    let orient = exif_orientation(&raw_bytes);
+    let img = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
+    let (w, h) = (img.width(), img.height());
+    let resized = if w.max(h) > max_edge {
+        let scale = max_edge as f64 / w.max(h) as f64;
+        let nw = ((w as f64 * scale).round() as u32).max(1);
+        let nh = ((h as f64 * scale).round() as u32).max(1);
+        img.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let oriented = apply_exif_orientation(resized, orient).into_rgb8();
+    let mut out = Cursor::new(Vec::new());
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 82);
+    enc.encode_image(&oriented).map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
+}
+
+pub fn cached_video_proxy_path(cache_dir: &Path, asset_id: &str) -> PathBuf {
+    cache_dir.join("videos").join(format!("{asset_id}.mp4"))
+}
+
+/// Transcode a video into a universal fast-start H.264 1080p MP4 proxy via the GPU/worker node
+/// and cache it on disk so all browsers (Chrome/Safari/iOS) play instantaneously.
+pub async fn get_or_transcode_video_proxy(gpu: &Gpu, asset: &Asset) -> Result<PathBuf> {
+    let dst = cached_video_proxy_path(&gpu.cache_dir, &asset.id);
+    if dst.exists() && std::fs::metadata(&dst).map(|m| m.len() > 1024).unwrap_or(false) {
+        return Ok(dst);
+    }
+    if gpu.read_only {
+        return Err(MoraError::BadRequest("read-only demo cannot transcode video".into()));
+    }
+    let source = gpu.source_for(asset)?;
+    let reply = gpu
+        .multipart(
+            "/v1/media/video-proxy?max_height=1080",
+            &[],
+            std::slice::from_ref(&source),
+        )
+        .await?;
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dst.with_extension("mp4.tmp");
+    tokio::fs::write(&tmp, &reply.bytes)
+        .await
+        .map_err(|e| MoraError::BadRequest(format!("write video proxy cache failed: {e}")))?;
+    tokio::fs::rename(&tmp, &dst)
+        .await
+        .map_err(|e| MoraError::BadRequest(format!("commit video proxy cache failed: {e}")))?;
+    Ok(dst)
+}
+
 pub async fn get_or_render_thumbnail(
     gpu: &Gpu,
     asset: &Asset,
@@ -926,6 +1003,36 @@ pub async fn get_or_render_thumbnail(
     }
 
     let source = gpu.source_for(asset)?;
+    // Standard local JPEG/PNG/WebP thumbnails: decode locally on NAS disk (~150-300ms) instead of
+    // pulling 19 MB originals across an 11 MB/s SMB hop to the LAN GPU. RAW, HEIC/HIF and video
+    // still offload to the GPU workstation (rawpy / pillow-heif / ffmpeg).
+    let is_simple_local = matches!(
+        asset.mime_type.as_str(),
+        "image/jpeg" | "image/png" | "image/webp"
+    ) && max_edge <= 1440
+        && source.abs_path.is_some();
+    if is_simple_local && !force {
+        let t0 = Instant::now();
+        if let Ok(raw_bytes) = source.load().await {
+            let local_res = tokio::task::spawn_blocking(move || {
+                render_local_fast_thumbnail(raw_bytes, max_edge)
+            })
+            .await;
+            if let Ok(Ok(encoded)) = local_res {
+                let outcome = RenderOutcome {
+                    bytes: encoded,
+                    content_type: "image/jpeg".into(),
+                    compute_node: "local".into(),
+                    compute_device: "Local Fast (NAS Disk)".into(),
+                    elapsed_ms: format!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+                    cache_status: "MISS".into(),
+                };
+                write_cached(&img_cache, &meta_cache, &outcome);
+                return Ok(outcome);
+            }
+        }
+    }
+
     let path = format!("/v1/media/thumbnail?max_edge={max_edge}&quality=82");
     match gpu
         .multipart(&path, &[], std::slice::from_ref(&source))
@@ -942,22 +1049,14 @@ pub async fn get_or_render_thumbnail(
 
     let t0 = Instant::now();
     let raw_bytes = source.load().await?;
-    let encoded = tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
-        let img = image::load_from_memory(&raw_bytes).map_err(|e| e.to_string())?;
-        let resized = img.thumbnail(max_edge, max_edge);
-        let mut out = Cursor::new(Vec::new());
-        resized
-            .write_to(&mut out, ImageFormat::WebP)
-            .map_err(|e| e.to_string())?;
-        Ok(out.into_inner())
-    })
-    .await
-    .map_err(|e| MoraError::BadRequest(format!("cpu fallback join error: {e}")))?
-    .map_err(|e| MoraError::BadRequest(format!("cpu fallback encode error: {e}")))?;
+    let encoded = tokio::task::spawn_blocking(move || render_local_fast_thumbnail(raw_bytes, max_edge))
+        .await
+        .map_err(|e| MoraError::BadRequest(format!("cpu fallback join error: {e}")))?
+        .map_err(|e| MoraError::BadRequest(format!("cpu fallback encode error: {e}")))?;
 
     let outcome = RenderOutcome {
         bytes: encoded,
-        content_type: "image/webp".into(),
+        content_type: "image/jpeg".into(),
         compute_node: "local".into(),
         compute_device: "Local CPU (Rust Fallback)".into(),
         elapsed_ms: format!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),

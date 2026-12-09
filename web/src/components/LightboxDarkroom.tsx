@@ -239,12 +239,16 @@ export function LightboxDarkroom({
   const deepLinkRef = useRef(deepLink);
   const [developed, setDeveloped] = useState(0);
   const [detectionsKey, setDetectionsKey] = useState(0);
+  const [videoMode, setVideoMode] = useState<"direct" | "transcode" | "error">("direct");
+  const [videoReady, setVideoReady] = useState(false);
 
   /* ---------------- load asset + stack */
   useEffect(() => {
     let alive = true;
     setRender(null);
     setPatch(null);
+    setVideoMode("direct");
+    setVideoReady(false);
     api<Asset>(`/assets/${id}`)
       .then(async (a) => {
         if (!alive) return;
@@ -747,15 +751,45 @@ export function LightboxDarkroom({
           )}
 
           {isVideo ? (
-            <video
-              key={layer.id}
-              controls
-              playsInline
-              autoPlay
-              src={media.stream(layer.id)}
-              poster={media.thumb(layer.id, 1440)}
-              className="max-h-full max-w-full rounded-md bg-black"
-            />
+            <div className="relative flex max-h-full max-w-full items-center justify-center">
+              <video
+                key={`${layer.id}:${videoMode}`}
+                controls
+                playsInline
+                autoPlay
+                preload="auto"
+                src={videoMode === "transcode" ? `${media.stream(layer.id)}?transcode=1` : media.stream(layer.id)}
+                poster={media.thumb(layer.id, 480)}
+                onCanPlay={() => setVideoReady(true)}
+                onLoadedData={() => setVideoReady(true)}
+                onError={() => {
+                  if (videoMode === "direct") {
+                    setVideoReady(false);
+                    setVideoMode("transcode");
+                  } else {
+                    setVideoMode("error");
+                  }
+                }}
+                className="max-h-[calc(100vh-140px)] max-w-full rounded-md bg-black"
+              />
+              {!videoReady && videoMode !== "error" && (
+                <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs text-white/90 backdrop-blur">
+                  {videoMode === "transcode" ? "正在转码适配浏览器 (H.264)…" : "正在缓冲视频…"}
+                </div>
+              )}
+              {videoMode === "error" && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-md bg-black/80 p-6 text-center text-sm text-white/85">
+                  <p>当前浏览器无法直接解码该视频格式</p>
+                  <a
+                    href={media.original(layer.id)}
+                    download
+                    className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/25"
+                  >
+                    下载原始视频
+                  </a>
+                </div>
+              )}
+            </div>
           ) : (
             <div
               className={`relative overflow-hidden rounded-[3px] shadow-[0_20px_80px_rgba(0,0,0,0.6)] ${loupe && darkroomOn ? "cursor-crosshair" : ""}`}

@@ -343,6 +343,7 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
             state.clone(),
             auth::read_only_guard,
         ))
+        .layer(tower_http::compression::CompressionLayer::new())
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state);

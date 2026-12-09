@@ -259,6 +259,28 @@ async def render_thumbnail(request: Request) -> Response:
         "X-Mora-Source-Kind": src.kind}, ms))
 
 
+@app.post("/v1/media/video-proxy")
+async def render_video_proxy(request: Request) -> Response:
+    fields, uploads = await read_request(request)
+    src = one_source(fields, uploads)
+    max_height = int(fields.get("max_height") or 1080)
+    if not 360 <= max_height <= 2160:
+        raise HTTPException(400, "max_height must be 360..2160")
+
+    def work():
+        t0 = time.perf_counter()
+        data = media.transcode_video_proxy(src, max_height)
+        return data, round((time.perf_counter() - t0) * 1000, 1)
+
+    try:
+        data, ms = await run_in_threadpool(work)
+    except media.SourceError:
+        raise
+    except Exception as exc:
+        raise HTTPException(422, f"video proxy transcode failed: {exc}") from exc
+    return Response(data, media_type="video/mp4", headers=_headers({"X-Mora-Decoder": "ffmpeg-h264-faststart"}, ms))
+
+
 @app.post("/v1/vision/analyze")
 async def vision_analyze(request: Request) -> JSONResponse:
     fields, uploads = await read_request(request)

@@ -179,7 +179,7 @@ export function VirtualTimeline({
     });
   }, [items]);
 
-  const overscan = viewH;
+  const overscan = active ? Math.min(360, Math.round(viewH * 0.4)) : 0;
   const localTop = Math.max(0, scrollTop - headerH);
   const start = rows.length ? firstVisible(rows, localTop - overscan) : 0;
   const visible: Row[] = [];
