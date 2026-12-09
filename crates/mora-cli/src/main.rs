@@ -1,11 +1,13 @@
 use std::io::{self, Write};
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use mora_core::{MoraDb, VaultKind, VaultRole};
-use mora_server::media::{self, ContactSheetRequest, Gpu};
+use mora_server::crypto::Secrets;
+use mora_server::media::Gpu;
+use mora_server::tools::{self, ToolContext};
 use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt;
 use tracing_subscriber::EnvFilter;
@@ -69,6 +71,42 @@ enum Commands {
         /// Disable login; every request acts as the household owner
         #[arg(long, env = "MORA_DEV_NO_AUTH")]
         dev_no_auth: bool,
+
+        /// Public demo: open the DB read-only, no login, reject writes, serve cached renders
+        #[arg(long, env = "MORA_READ_ONLY_DEMO")]
+        read_only_demo: bool,
+    },
+
+    /// Fold the WAL into a snapshot DB so it can be mounted read-only (`serve --read-only-demo`)
+    DemoPrepare {
+        #[arg(long, env = "MORA_DB", default_value = "./data/mora.db")]
+        db: PathBuf,
+        #[arg(long, env = "MORA_CACHE_DIR", default_value = "./data/cache")]
+        cache_dir: PathBuf,
+    },
+
+    /// Rebuild a whole library from a Mora Vault bucket with only the Recovery Kit key
+    VaultRestore {
+        /// Recovery Kit key (base64)
+        #[arg(long, env = "MORA_VAULT_KEY")]
+        key: String,
+        /// S3-compatible endpoint, e.g. https://s3.us-east-1.amazonaws.com
+        #[arg(long)]
+        endpoint: String,
+        #[arg(long)]
+        bucket: String,
+        #[arg(long, default_value = "us-east-1")]
+        region: String,
+        #[arg(long, env = "AWS_ACCESS_KEY_ID")]
+        access_key_id: String,
+        #[arg(long, env = "AWS_SECRET_ACCESS_KEY")]
+        secret_access_key: String,
+        /// Object prefix inside the bucket, if the backup used one
+        #[arg(long, default_value = "")]
+        prefix: String,
+        /// Output directory (created if missing)
+        #[arg(long)]
+        out: PathBuf,
     },
 
     /// Inspect registered plugins in the local database
@@ -156,48 +194,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gpu_token,
             demo_seed,
             dev_no_auth,
+            read_only_demo,
         } => {
             let gpu_token = gpu_token.filter(|t| !t.trim().is_empty());
             let nas_gpu_root = nas_gpu_root.filter(|r| !r.trim().is_empty());
-            let store = MoraDb::open(&db)?;
-            if demo_seed {
-                mora_server::seed_demo_data(&store, scan_dir.as_ref())?;
-            }
+            let store = if read_only_demo {
+                MoraDb::open_readonly(&db)?
+            } else {
+                MoraDb::open(&db)?
+            };
 
-            let http = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(10))
-                .build()?;
-
-            for (idx, endpoint) in gpu_endpoints
-                .iter()
-                .filter(|e| !e.trim().is_empty())
-                .enumerate()
-            {
-                let label = format!("gpu-node-{}", idx + 1);
-                let node = store.upsert_compute_node(&label, endpoint, (idx as i64 + 1) * 10)?;
-                tracing::info!("Registered GPU compute endpoint: {}", node.endpoint_url);
-            }
-            for node in store.list_compute_nodes()? {
-                if node.enabled {
-                    mora_server::sync_compute_node_manifest(
-                        &store,
-                        &http,
-                        &node.endpoint_url,
-                        gpu_token.as_deref(),
-                    )
-                    .await;
+            if !read_only_demo {
+                if demo_seed {
+                    mora_server::seed_demo_data(&store, scan_dir.as_ref())?;
                 }
+                let http = reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(3))
+                    .timeout(Duration::from_secs(10))
+                    .build()?;
+                for (idx, endpoint) in gpu_endpoints
+                    .iter()
+                    .filter(|e| !e.trim().is_empty())
+                    .enumerate()
+                {
+                    let label = format!("gpu-node-{}", idx + 1);
+                    let node =
+                        store.upsert_compute_node(&label, endpoint, (idx as i64 + 1) * 10)?;
+                    tracing::info!("Registered GPU compute endpoint: {}", node.endpoint_url);
+                }
+                for node in store.list_compute_nodes()? {
+                    if node.enabled {
+                        mora_server::sync_compute_node_manifest(
+                            &store,
+                            &http,
+                            &node.endpoint_url,
+                            gpu_token.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                if let Some(dir) = scan_dir.as_ref().filter(|d| d.exists())
+                    && let Some((vault_id, actor)) = attach_scan_dir(&store, dir)?
+                {
+                    mora_server::spawn_scan(store.clone(), vault_id, actor);
+                }
+                mora_server::library::spawn_trash_autopurge(store.clone(), cache_dir.clone());
             }
 
-            if let Some(dir) = scan_dir.as_ref().filter(|d| d.exists())
-                && let Some((vault_id, actor)) = attach_scan_dir(&store, dir)?
-            {
-                mora_server::spawn_scan(store.clone(), vault_id, actor);
-            }
-            mora_server::library::spawn_trash_autopurge(store.clone(), cache_dir.clone());
-
-            let auth_disabled = dev_no_auth || demo_seed;
+            let auth_disabled = dev_no_auth || demo_seed || read_only_demo;
+            let local_ip = if bind.ip().is_unspecified() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                bind.ip()
+            };
             let app = mora_server::build_router(
                 store,
                 mora_server::ServerConfig {
@@ -207,19 +256,104 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     gpu_token,
                     auth_disabled,
                     scan_dir,
+                    data_dir: data_dir_of(&db),
+                    read_only_demo,
+                    local_base: format!("http://{}", SocketAddr::new(local_ip, bind.port())),
                 },
             );
             let listener = tokio::net::TcpListener::bind(bind).await?;
             tracing::info!(
-                "Mora Core listening on http://{bind} (db={}, auth={})",
+                "Mora Core listening on http://{bind} (db={}, mode={})",
                 db.display(),
-                if auth_disabled {
-                    "disabled"
+                if read_only_demo {
+                    "read-only demo"
+                } else if auth_disabled {
+                    "auth disabled"
                 } else {
                     "household"
                 }
             );
             axum::serve(listener, app).await?;
+        }
+
+        Commands::DemoPrepare { db, cache_dir } => {
+            // Open read-write once so the snapshot carries every migration.
+            let store = MoraDb::open(&db)?;
+            let covers = store.list_timeline_assets(None, false, false, false, false, true)?;
+            let ids: std::collections::HashSet<&str> =
+                covers.iter().map(|c| c.id.as_str()).collect();
+            let mut sizes: std::collections::BTreeMap<u32, usize> = Default::default();
+            for e in std::fs::read_dir(cache_dir.join("thumbs"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = e.file_name().to_string_lossy().to_string();
+                if let Some((id, size)) = name
+                    .strip_suffix(".webp")
+                    .and_then(|stem| stem.rsplit_once('_'))
+                    && ids.contains(id)
+                    && let Ok(size) = size.parse()
+                {
+                    *sizes.entry(size).or_default() += 1;
+                }
+            }
+            store.prepare_readonly_snapshot()?;
+            drop(store);
+            println!(
+                "{} is ready to mount read-only ({} stack covers).",
+                db.display(),
+                covers.len()
+            );
+            if sizes.is_empty() {
+                println!(
+                    "No cached thumbnails found in {}/thumbs.",
+                    cache_dir.display()
+                );
+            }
+            for (size, n) in sizes {
+                println!("  thumbnails {size}px: {n}/{} cached", covers.len());
+            }
+            println!(
+                "Serve with: mora serve --read-only-demo --db {} --cache-dir {}",
+                db.display(),
+                cache_dir.display()
+            );
+        }
+
+        Commands::VaultRestore {
+            key,
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            prefix,
+            out,
+        } => {
+            let master = mora_server::crypto::parse_key(&key)?;
+            let http = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .build()?;
+            let s3 = mora_server::s3::S3::new(
+                &endpoint,
+                &region,
+                &bucket,
+                &access_key_id,
+                &secret_access_key,
+                http,
+            )?;
+            std::fs::create_dir_all(&out)?;
+            let (files, bytes) =
+                mora_server::vault_backup::restore(&s3, &prefix, &master, &out, |m| {
+                    eprintln!("{m}")
+                })
+                .await?;
+            println!(
+                "Restored and verified {files} files ({:.2} GB) into {}",
+                bytes as f64 / 1e9,
+                out.display()
+            );
         }
 
         Commands::Plugin {
@@ -250,6 +384,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gpu_token,
         } => {
             let store = MoraDb::open(&db)?;
+            let actor = store
+                .first_owner_user()?
+                .map(|u| u.id)
+                .ok_or("no household owner yet: run `mora serve` and finish setup first")?;
             let gpu = Gpu {
                 db: store,
                 http: reqwest::Client::builder()
@@ -259,222 +397,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cache_dir,
                 nas_gpu_root: nas_gpu_root.filter(|r| !r.trim().is_empty()),
                 token: gpu_token.filter(|t| !t.trim().is_empty()),
+                secrets: Secrets::new(&data_dir_of(&db)),
+                read_only: false,
             };
-            run_mcp_stdio(gpu).await?;
+            run_mcp_stdio(ToolContext {
+                gpu,
+                actor_user_id: actor,
+                vault_id: None,
+                selected_asset_ids: vec![],
+                trip_folder: None,
+            })
+            .await?;
         }
     }
 
     Ok(())
 }
 
-fn tool(name: &str, description: &str, properties: Value) -> Value {
-    json!({
-        "name": name,
-        "description": description,
-        "inputSchema": { "type": "object", "properties": properties }
-    })
+fn data_dir_of(db: &Path) -> PathBuf {
+    db.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn tools_list() -> Value {
-    let target = json!({
-        "asset_id": { "type": "string" },
-        "asset_ids": { "type": "array", "items": { "type": "string" } },
-        "album_id": { "type": "string" },
-        "trip_folder": { "type": "string", "description": "Trip folder such as 2024NZ (Albums/ + Edited_JPG/ merged)" },
-        "vault_id": { "type": "string" }
-    });
-    let mut apply = target.clone();
-    let apply_props = apply.as_object_mut().unwrap();
-    apply_props.insert(
-        "stock".into(),
-        json!({ "type": "string", "description": "Film stock, e.g. kodak_portra_400" }),
-    );
-    apply_props.insert(
-        "stages".into(),
-        json!({ "type": "array", "description": "Full multi-stage pipeline (overrides stock)" }),
-    );
-    apply_props.insert("name".into(), json!({ "type": "string" }));
-    apply_props.insert("grain_seed".into(), json!({ "type": "integer" }));
-    apply_props.insert("create_virtual_copy".into(), json!({ "type": "boolean", "description": "Add a virtual copy per stack instead of replacing the active recipe" }));
-    let mut sheet = target;
-    let sheet_props = sheet.as_object_mut().unwrap();
-    sheet_props.insert(
-        "mode".into(),
-        json!({ "type": "string", "enum": ["roll", "stock_compare"] }),
-    );
-    sheet_props.insert("stocks".into(), json!({ "type": "array", "items": { "type": "string" }, "description": "stock_compare: stocks to compare" }));
-    sheet_props.insert(
-        "stock".into(),
-        json!({ "type": "string", "description": "roll: one shared film stock" }),
-    );
-    sheet_props.insert("stages".into(), json!({ "type": "array" }));
-    sheet_props.insert("columns".into(), json!({ "type": "integer" }));
-    sheet_props.insert("title".into(), json!({ "type": "string" }));
-    sheet_props.insert("output_path".into(), json!({ "type": "string" }));
-
-    json!([
-        tool(
-            "mora_system_info",
-            "Read Mora library stats, GPU compute nodes, plugins, and queue depth",
-            json!({})
-        ),
-        tool(
-            "mora_list_vaults",
-            "List personal and shared household photo vaults",
-            json!({})
-        ),
-        tool(
-            "mora_list_plugins",
-            "List registered Mora plugins and their declarative UI schemas",
-            json!({})
-        ),
-        tool(
-            "mora_list_reviews",
-            "List items in the Human Review Inbox",
-            json!({})
-        ),
-        tool(
-            "apply_film_recipe",
-            "Apply a named film stock or a multi-stage recipe to an asset, asset list, album or whole trip",
-            apply
-        ),
-        tool(
-            "render_contact_sheet",
-            "Render a 35mm contact sheet (a roll of photos × one recipe, or one photo × several stocks) and save it to disk",
-            sheet
-        ),
-    ])
-}
-
-fn stock_stages(stock: &str) -> Value {
-    json!([{ "plugin": "spektrafilm", "params": { "film_stock": stock } }])
-}
-
-fn mcp_targets(db: &MoraDb, args: &Value) -> mora_core::Result<Vec<String>> {
-    let s = |k: &str| args.get(k).and_then(|v| v.as_str());
-    if let Some(ids) = args.get("asset_ids").and_then(|v| v.as_array()) {
-        return Ok(ids
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect());
-    }
-    if let Some(id) = s("asset_id") {
-        return Ok(vec![id.to_string()]);
-    }
-    if let Some(album) = s("album_id") {
-        return Ok(db
-            .list_album_assets(album)?
-            .into_iter()
-            .map(|a| a.id)
-            .collect());
-    }
-    if let Some(trip) = s("trip_folder") {
-        return db.trip_cover_ids(trip, s("vault_id"));
-    }
-    Err(mora_core::MoraError::BadRequest(
-        "give asset_id, asset_ids, album_id or trip_folder".into(),
-    ))
-}
-
-fn apply_film_recipe(db: &MoraDb, args: &Value) -> mora_core::Result<Value> {
-    let owner = db
-        .first_owner_user()?
-        .ok_or_else(|| mora_core::MoraError::BadRequest("no household owner yet".into()))?;
-    let stock = args
-        .get("stock")
-        .and_then(|v| v.as_str())
-        .unwrap_or("kodak_portra_400");
-    let stages = args
-        .get("stages")
-        .cloned()
-        .unwrap_or_else(|| stock_stages(stock));
-    let name = args
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .unwrap_or_else(|| format!("Film · {stock}"));
-    let seed = args
-        .get("grain_seed")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(42);
-    let as_copy = args
-        .get("create_virtual_copy")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let targets = mcp_targets(db, args)?;
-    let mut applied = 0;
-    let mut copies = Vec::new();
-    let mut errors = Vec::new();
-    for id in &targets {
-        let res = if as_copy {
-            db.get_asset(id)
-                .and_then(|a| db.darkroom_source(&a.stack_id))
-                .and_then(|src| {
-                    db.create_virtual_copy(&src.id, &name, stages.clone(), seed, &owner.id)
-                })
-                .map(|a| copies.push(a.id))
-        } else {
-            db.save_recipe_full(id, &name, vec![], stages.clone(), seed, &owner.id, true)
-                .map(|_| ())
-        };
-        match res {
-            Ok(()) => applied += 1,
-            Err(e) => errors.push(json!({ "asset_id": id, "error": e.to_string() })),
-        }
-    }
-    Ok(
-        json!({ "targets": targets.len(), "applied": applied, "virtual_copies": copies, "errors": errors, "stages": stages }),
-    )
-}
-
-async fn render_contact_sheet(gpu: &Gpu, args: &Value) -> mora_core::Result<Value> {
-    let mut req: ContactSheetRequest = serde_json::from_value(args.clone())?;
-    if req.stages.is_none()
-        && let Some(stock) = args.get("stock").and_then(|v| v.as_str())
-    {
-        req.stages = Some(stock_stages(stock));
-    }
-    if req.mode != "stock_compare" && req.asset_ids.is_empty() {
-        req.asset_ids = mcp_targets(&gpu.db, args)?;
-    }
-    let reply = media::render_contact_sheet(gpu, &req).await?;
-    let ext = match reply.content_type.as_str() {
-        "image/png" => "png",
-        "image/webp" => "webp",
-        "application/pdf" => "pdf",
-        _ => "jpg",
-    };
-    let path = match args.get("output_path").and_then(|v| v.as_str()) {
-        Some(p) => PathBuf::from(p),
-        None => gpu
-            .cache_dir
-            .join("exports")
-            .join(format!("contact-sheet-{}.{ext}", chrono_stamp())),
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&path, &reply.bytes).map_err(|e| {
-        mora_core::MoraError::BadRequest(format!("cannot write {}: {e}", path.display()))
-    })?;
-    Ok(json!({
-        "path": path.display().to_string(),
-        "bytes": reply.bytes.len(),
-        "content_type": reply.content_type,
-        "frames": if req.mode == "stock_compare" { 1 } else { req.asset_ids.len() },
-    }))
-}
-
-fn chrono_stamp() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-async fn run_mcp_stdio(gpu: Gpu) -> io::Result<()> {
-    let db = gpu.db.clone();
+async fn run_mcp_stdio(ctx: ToolContext) -> io::Result<()> {
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = io::stdout();
 
@@ -500,7 +447,11 @@ async fn run_mcp_stdio(gpu: Gpu) -> io::Result<()> {
                 }
             }),
             "tools/list" => {
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools_list() } })
+                let list: Vec<Value> = tools::definitions()
+                    .into_iter()
+                    .map(|d| json!({ "name": d.name, "description": d.description, "inputSchema": d.schema }))
+                    .collect();
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": list } })
             }
             "tools/call" => {
                 let tool_name = req
@@ -511,17 +462,7 @@ async fn run_mcp_stdio(gpu: Gpu) -> io::Result<()> {
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let result: mora_core::Result<Value> = match tool_name {
-                    "mora_system_info" => db.system_stats().map(|v| json!(v)),
-                    "mora_list_vaults" => db.list_vaults().map(|v| json!(v)),
-                    "mora_list_plugins" => db.list_plugins().map(|v| json!(v)),
-                    "mora_list_reviews" => db.list_proposals(None).map(|v| json!(v)),
-                    "apply_film_recipe" => apply_film_recipe(&db, &args),
-                    "render_contact_sheet" => render_contact_sheet(&gpu, &args).await,
-                    other => Err(mora_core::MoraError::BadRequest(format!(
-                        "unknown tool: {other}"
-                    ))),
-                };
+                let result = tools::call(&ctx, tool_name, &args).await;
                 let (text, is_error) = match result {
                     Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                     Err(e) => (e.to_string(), true),

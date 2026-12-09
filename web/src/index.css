@@ -71,3 +71,34 @@ body,
 .mora-toast {
   animation: mora-rise 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.2);
 }
+
+/* Developing tray: the physical GPU render fades in over the instant WebGL LUT. */
+@keyframes mora-develop {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.mora-develop {
+  animation: mora-develop 900ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 900ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes mora-fade-out {
+  0%,
+  70% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+.mora-developed-label {
+  animation: mora-fade-out 1.5s ease-out forwards;
+}
+
+/* Read-only public demo: anything that writes is hidden. */
+[data-demo] .mora-mutate {
+  display: none !important;
+}

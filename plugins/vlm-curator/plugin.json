@@ -27,8 +27,7 @@
           { "value": "byok_anthropic", "label": "Claude (BYOK API Key)" },
           { "value": "byok_gemini", "label": "Gemini (BYOK API Key)" },
           { "value": "byok_openai", "label": "OpenAI (BYOK API Key)" },
-          { "value": "local_ollama", "label": "Local VLM (Ollama / vLLM)" },
-          { "value": "mora_cloud_compute", "label": "Mora Cloud Compute (Credits)" }
+          { "value": "local_ollama", "label": "Local VLM (Ollama / vLLM)" }
         ]
       },
       {

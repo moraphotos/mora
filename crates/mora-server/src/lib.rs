@@ -1,10 +1,16 @@
+pub mod ai;
 pub mod auth;
+pub mod cloud_client;
+pub mod crypto;
 pub mod darkroom;
 pub mod indexer;
 pub mod library;
+pub mod link;
 pub mod media;
+pub mod s3;
+pub mod tools;
+pub mod vault_backup;
 
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,8 +23,9 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router, middleware};
 use mora_core::{
     Album, Asset, AssetDetection, AssetPatch, AuditEntry, ClaimJobsRequest, ComputeNode,
-    EntityCluster, MoraDb, MoraError, NewJob, NewReviewProposal, PluginManifest, ProposalStatus,
-    RecipeNode, SearchFacets, SearchHit, SharedLink, VaultKind, VaultRole, WebhookEndpoint,
+    EntityCluster, MergeSuggestion, MoraDb, MoraError, NewJob, NewReviewProposal, PluginManifest,
+    ProposalStatus, RecipeNode, SearchFacets, SearchHit, SharedLink, VaultKind, VaultRole,
+    WebhookEndpoint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,6 +49,12 @@ pub struct ServerConfig {
     pub auth_disabled: bool,
     /// Archive root attached to the household vault on first-run setup.
     pub scan_dir: Option<PathBuf>,
+    /// Directory of the SQLite file: holds `.mora-master.key` and `.mora-vault.key`.
+    pub data_dir: PathBuf,
+    /// `--read-only-demo`: no login, no writes, cached renders only.
+    pub read_only_demo: bool,
+    /// How Mora Link reaches this server, e.g. `http://127.0.0.1:8080`.
+    pub local_base: String,
 }
 
 #[derive(Clone)]
@@ -53,6 +66,11 @@ pub struct AppState {
     pub indexer: Arc<VisionIndexer>,
     pub auth_disabled: bool,
     pub scan_dir: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub read_only_demo: bool,
+    pub local_base: String,
+    pub link: Arc<link::Link>,
+    pub backup: Arc<vault_backup::Backup>,
 }
 
 pub struct ApiError(pub MoraError);
@@ -60,6 +78,12 @@ pub struct ApiError(pub MoraError);
 impl From<MoraError> for ApiError {
     fn from(err: MoraError) -> Self {
         Self(err)
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(err: serde_json::Error) -> Self {
+        Self(err.into())
     }
 }
 
@@ -111,6 +135,8 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         cache_dir: cfg.cache_dir.clone(),
         nas_gpu_root: cfg.nas_gpu_root.clone(),
         token: cfg.gpu_token.clone(),
+        secrets: crypto::Secrets::new(&cfg.data_dir),
+        read_only: cfg.read_only_demo,
     };
     let state = AppState {
         db,
@@ -118,9 +144,17 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         http,
         gpu,
         indexer: Arc::new(VisionIndexer::default()),
-        auth_disabled: cfg.auth_disabled,
+        auth_disabled: cfg.auth_disabled || cfg.read_only_demo,
         scan_dir: cfg.scan_dir.clone(),
+        data_dir: cfg.data_dir.clone(),
+        read_only_demo: cfg.read_only_demo,
+        local_base: cfg.local_base.clone(),
+        link: Arc::new(link::Link::default()),
+        backup: Arc::new(vault_backup::Backup::default()),
     };
+    if !cfg.read_only_demo && tokio::runtime::Handle::try_current().is_ok() {
+        link::autostart(&state);
+    }
     let big_body = DefaultBodyLimit::max(200 * 1024 * 1024);
 
     let api = Router::new()
@@ -265,13 +299,49 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         .route("/reviews/{proposal_id}/resolve", post(resolve_review))
         .route("/webhooks", get(list_webhooks).post(create_webhook))
         .route("/webhooks/{id}", delete(delete_webhook))
-        .route("/audit", get(list_audit));
+        .route("/audit", get(list_audit))
+        .route("/cache/{file}", get(serve_cache_file))
+        .route("/entities/recluster", post(recluster_entities))
+        .route("/entities/merge-suggestions", get(merge_suggestions))
+        .route("/detections/{detection_id}", patch(patch_detection))
+        .route("/ai/config", get(ai::get_config).put(ai::put_config))
+        .route("/ai/curate/estimate", post(ai::curate_estimate))
+        .route("/ai/curate", post(ai::curate))
+        .route("/ai/assistant", post(ai::assistant))
+        .route("/ai/prompts", get(ai::prompts))
+        .route("/ai/tools", get(ai::list_tools))
+        .route("/ai/tools/{name}", post(ai::call_tool))
+        .route("/cloud/status", get(cloud_client::status))
+        .route("/cloud/device/start", post(cloud_client::device_start))
+        .route("/cloud/device/poll", post(cloud_client::device_poll))
+        .route("/cloud/connect-key", post(cloud_client::connect_key))
+        .route("/cloud/disconnect", delete(cloud_client::disconnect))
+        .route(
+            "/cloud/vault/provision",
+            post(cloud_client::vault_provision),
+        )
+        .route("/cloud/settings", patch(cloud_client::patch_settings))
+        .route("/cloud/link/status", get(link::status))
+        .route("/cloud/link/connect", post(link::connect))
+        .route("/cloud/link/disconnect", post(link::disconnect))
+        .route(
+            "/vault-backup/config",
+            get(vault_backup::get_config).put(vault_backup::put_config),
+        )
+        .route("/vault-backup/init-key", post(vault_backup::init_key))
+        .route("/vault-backup/sync", post(vault_backup::sync))
+        .route("/vault-backup/status", get(vault_backup::status))
+        .route("/vault-backup/drill", post(vault_backup::drill));
 
     let mut app = Router::new()
         .nest("/api/v1", api)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_session,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::read_only_guard,
         ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -937,139 +1007,11 @@ async fn save_recipe(
 // Hybrid Multilingual Semantic + Lexical + EXIF Search
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct SearchQuery {
-    #[serde(default)]
-    q: String,
-    camera: Option<String>,
-    tag: Option<String>,
-    vault_id: Option<String>,
-    year: Option<String>,
-    #[serde(default)]
-    favorite: bool,
-    #[serde(default)]
-    has_recipe: bool,
-    #[serde(default = "default_search_limit")]
-    limit: usize,
-}
-
-fn default_search_limit() -> usize {
-    60
-}
-
 async fn hybrid_search(
     State(state): State<AppState>,
-    Query(q): Query<SearchQuery>,
+    Query(q): Query<tools::SearchParams>,
 ) -> ApiResult<Vec<SearchHit>> {
-    let all_assets = state.db.list_timeline_assets(
-        q.vault_id.as_deref(),
-        false,
-        q.favorite,
-        false,
-        false,
-        true,
-    )?;
-
-    let query_str = q.q.trim();
-    // Scores are stored per layer; fold them onto stacks so covers match.
-    let stack_of = state.db.stack_map()?;
-    let lexical_hits: HashSet<String> = if !query_str.is_empty() {
-        state
-            .db
-            .search_lexical_ids(query_str)?
-            .into_iter()
-            .filter_map(|id| stack_of.get(&id).cloned())
-            .collect()
-    } else {
-        Default::default()
-    };
-
-    let mut semantic_scores: HashMap<String, f32> = HashMap::new();
-    if !query_str.is_empty()
-        && let Some(vec) = media::embed_text_with_gpu(&state.gpu, query_str).await
-    {
-        for (id, score) in state.db.score_semantic_embeddings(&vec)? {
-            if let Some(sid) = stack_of.get(&id) {
-                let e = semantic_scores.entry(sid.clone()).or_insert(score);
-                *e = e.max(score);
-            }
-        }
-    }
-
-    let max_sem = semantic_scores.values().copied().fold(0.0f32, f32::max);
-
-    let mut hits: Vec<SearchHit> = Vec::new();
-    for asset in all_assets {
-        if let Some(ref cam) = q.camera
-            && !cam.is_empty()
-            && asset.camera_model.as_deref() != Some(cam.as_str())
-        {
-            continue;
-        }
-        if let Some(ref tag) = q.tag
-            && !tag.is_empty()
-            && !asset.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
-        {
-            continue;
-        }
-        if let Some(ref yr) = q.year
-            && !yr.is_empty()
-        {
-            let ts = asset.taken_at.unwrap_or(asset.created_at).to_rfc3339();
-            if !ts.starts_with(yr.as_str()) {
-                continue;
-            }
-        }
-        if q.has_recipe && !asset.has_recipe {
-            continue;
-        }
-
-        if query_str.is_empty() {
-            hits.push(SearchHit {
-                asset,
-                score: 1.0,
-                match_reasons: vec!["filter".into()],
-            });
-            continue;
-        }
-
-        let is_lex = lexical_hits.contains(&asset.stack_id);
-        let sem = semantic_scores.get(&asset.stack_id).copied().unwrap_or(0.0);
-        let mut reasons = Vec::new();
-
-        let q_lower = query_str.to_lowercase();
-        if !asset.ocr_text.is_empty() && asset.ocr_text.to_lowercase().contains(&q_lower) {
-            reasons.push("ocr".into());
-        }
-        if asset.tags.iter().any(|t| t.contains(&q_lower)) {
-            reasons.push("tag".into());
-        }
-        if asset.rel_path.to_lowercase().contains(&q_lower)
-            || asset.caption.to_lowercase().contains(&q_lower)
-        {
-            reasons.push("metadata".into());
-        }
-        if sem >= (max_sem - 0.045).max(0.06) && sem > 0.05 {
-            reasons.push(format!("semantic {:.0}%", (sem * 100.0).clamp(0.0, 99.0)));
-        }
-
-        if is_lex || sem >= (max_sem - 0.05).max(0.065) {
-            let combined = (sem as f64) + if is_lex { 0.35 } else { 0.0 };
-            hits.push(SearchHit {
-                asset,
-                score: (combined * 1000.0).round() / 1000.0,
-                match_reasons: reasons,
-            });
-        }
-    }
-
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    hits.truncate(q.limit.clamp(1, 200));
-    Ok(Json(hits))
+    Ok(Json(tools::search_hits(&state.gpu, &q).await?))
 }
 
 async fn search_facets(State(state): State<AppState>) -> ApiResult<SearchFacets> {
@@ -1120,6 +1062,112 @@ async fn list_entity_assets(
     Path(entity_id): Path<String>,
 ) -> ApiResult<Vec<Asset>> {
     Ok(Json(state.db.list_entity_assets(&entity_id)?))
+}
+
+#[derive(Deserialize)]
+struct ReclusterBody {
+    kind: String,
+    #[serde(default)]
+    threshold: Option<f32>,
+}
+
+/// Re-cluster unlocked detections at a new cosine threshold (0.5–0.95).
+async fn recluster_entities(
+    State(state): State<AppState>,
+    Json(body): Json<ReclusterBody>,
+) -> ApiResult<Vec<EntityCluster>> {
+    let kind = match body.kind.as_str() {
+        k @ ("person" | "pet") => k.to_string(),
+        _ => return Err(MoraError::BadRequest("kind must be person or pet".into()).into()),
+    };
+    let default = if kind == "person" { 0.60 } else { 0.72 };
+    let threshold = body.threshold.unwrap_or(default).clamp(0.5, 0.95);
+    let db = state.db.clone();
+    let out = tokio::task::spawn_blocking(move || db.recluster_entities(&kind, threshold))
+        .await
+        .map_err(|e| MoraError::BadRequest(e.to_string()))??;
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct MergeSuggestionsQuery {
+    #[serde(default = "default_kind")]
+    kind: String,
+    #[serde(default = "default_suggestions")]
+    limit: usize,
+}
+
+fn default_kind() -> String {
+    "person".into()
+}
+
+fn default_suggestions() -> usize {
+    20
+}
+
+async fn merge_suggestions(
+    State(state): State<AppState>,
+    Query(q): Query<MergeSuggestionsQuery>,
+) -> ApiResult<Vec<MergeSuggestion>> {
+    Ok(Json(state.db.entity_merge_suggestions(
+        &q.kind,
+        0.45,
+        q.limit.clamp(1, 100),
+    )?))
+}
+
+#[derive(Deserialize)]
+struct PatchDetectionBody {
+    #[serde(default)]
+    entity_id: Option<String>,
+    #[serde(default)]
+    new_name: Option<String>,
+    #[serde(default)]
+    exclude_entity_id: Option<String>,
+}
+
+async fn patch_detection(
+    State(state): State<AppState>,
+    Path(detection_id): Path<String>,
+    Json(body): Json<PatchDetectionBody>,
+) -> ApiResult<AssetDetection> {
+    Ok(Json(state.db.patch_detection(
+        &detection_id,
+        body.entity_id,
+        body.new_name,
+        body.exclude_entity_id,
+    )?))
+}
+
+/// Rendered exports (contact sheets) saved by tools: `/api/v1/cache/{file}`.
+async fn serve_cache_file(
+    State(state): State<AppState>,
+    Path(file): Path<String>,
+) -> std::result::Result<Response, ApiError> {
+    let safe = !file.is_empty()
+        && !file.starts_with('.')
+        && file
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !safe {
+        return Err(MoraError::BadRequest("invalid file name".into()).into());
+    }
+    let bytes = tokio::fs::read(state.cache_dir.join("exports").join(&file))
+        .await
+        .map_err(|_| MoraError::NotFound(format!("cache file {file}")))?;
+    let ct = match file.rsplit('.').next().unwrap_or("") {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => "image/jpeg",
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
 }
 
 async fn list_asset_detections(

@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mora Photos</title>
+    <meta name="description" content="Mora Photos is an open-source family photo library with an optical film darkroom inside. AGPL-3.0, self-hosted, under active development." />
+    <meta name="theme-color" content="#0a0a0b" />
+    <link rel="icon" type="image/svg+xml" href="/mora-icon-dark.svg" />
+    <link rel="apple-touch-icon" href="/mora-icon.svg" />
+    <meta property="og:title" content="Mora Photos" />
+    <meta property="og:description" content="A family photo library with a darkroom inside. Open source, under active development." />
+    <meta property="og:image" content="https://moraphotos.com/demo/hero-1.jpg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&family=Inter+Tight:wght@400;500&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet" />
+    <link rel="preload" as="image" href="/demo/hero-1.jpg" />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <header class="bar wrap">
+      <a class="brand" href="/">
+        <img src="/mora-mark-transparent.svg" alt="" width="22" height="22" />
+        <span>Mora Photos</span>
+      </a>
+      <nav class="nav">
+        <a href="https://github.com/moraphotos/mora">GitHub</a>
+        <span class="lang" role="group" aria-label="Language">
+          <button type="button" data-lang="en" aria-pressed="true">EN</button>
+          <span aria-hidden="true">/</span>
+          <button type="button" data-lang="zh" aria-pressed="false">中文</button>
+        </span>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero wrap">
+        <p class="pill mono" data-i18n="pill">Open-source · In Active Development · AGPL-3.0</p>
+        <h1 data-i18n="headline">A family photo library with a darkroom inside.</h1>
+        <p class="sub" data-i18n="sub">Self-hosted in a single Rust + SQLite binary. Shared family ownership, physical 81-wavelength film simulation, local GPU vision, and an open plugin architecture.</p>
+        <p class="links">
+          <a class="link primary" href="https://github.com/moraphotos/mora">GitHub →</a>
+          <a class="link" id="demo" href="https://demo.moraphotos.com/?stock=kodak_portra_400" data-i18n="demo">Live Demo</a>
+        </p>
+      </section>
+
+      <section class="darkroom wrap" aria-label="Film darkroom preview">
+        <div class="frame" id="frame" tabindex="0" role="slider" aria-label="Before / after split" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+          <img class="base" id="base" src="/demo/hero-1.jpg" alt="Henningsvær, Lofoten, seen from above" />
+          <canvas class="layer" id="gl" hidden></canvas>
+          <canvas class="layer" id="cpu" hidden></canvas>
+          <div class="hairline" id="hairline" hidden></div>
+          <span class="tag mono left" data-i18n="digital">DIGITAL</span>
+          <span class="tag mono right" id="edge">KODAK PORTRA 400</span>
+          <div class="drop-veil mono" id="veil" data-i18n="dropHere">Release to develop locally</div>
+        </div>
+
+        <div class="stocks mono" id="stocks" role="radiogroup" aria-label="Film stock"></div>
+
+        <div class="meta mono">
+          <button type="button" class="drop" id="pick">
+            <span aria-hidden="true">↥</span> <span data-i18n="drop">Drop your own photo — processed locally in your browser, never uploaded</span>
+          </button>
+          <span class="frames">
+            <span id="caption">HENNINGSVÆR · LOFOTEN</span>
+            <button type="button" data-frame="0" aria-pressed="true">01</button>
+            <button type="button" data-frame="1" aria-pressed="false">02</button>
+          </span>
+          <input type="file" id="file" accept="image/*" hidden />
+        </div>
+      </section>
+
+      <section class="pillars wrap">
+        <ol>
+          <li><span class="num mono">01</span><h2 data-i18n="p1t">Co-Owned Family Library</h2><p data-i18n="p1d">Equal admin permissions, RAW + Edited stacking, zero-friction shared trash.</p></li>
+          <li><span class="num mono">02</span><h2 data-i18n="p2t">Optical Film Darkroom</h2><p data-i18n="p2d">16-bit linear RAW into 81-wavelength spectral film simulation (spektrafilm), 3D .cube LUTs, and contact sheets.</p></li>
+          <li><span class="num mono">03</span><h2 data-i18n="p3t">Local-First AI &amp; MCP</h2><p data-i18n="p3d">Multilingual semantic search, face &amp; pet clustering, BYOK vision curation, native MCP tools for your agents.</p></li>
+          <li><span class="num mono">04</span><h2 data-i18n="p4t">Open Plugin Protocol</h2><p data-i18n="p4d">Single 12 MB Rust + SQLite core with out-of-process GPU, filter, AI, and self-hosted S3 backup plugins (30-line Python SDK).</p></li>
+        </ol>
+      </section>
+
+      <section class="local wrap">
+        <div class="local-head">
+          <h2 class="mono" data-i18n="tryTitle">Try it locally</h2>
+          <p data-i18n="tryNote">Early preview under active development — expect rough edges and breaking changes.</p>
+        </div>
+        <div class="snippet">
+<pre id="snippet"><code>git clone https://github.com/moraphotos/mora
+cd mora &amp;&amp; docker build -t mora .
+docker run -p 2288:2288 -e MORA_SCAN_DIR=/photos \
+  -v ~/Pictures:/photos -v mora-data:/data mora
+# open http://localhost:2288</code></pre>
+          <button type="button" class="copy mono" id="copy" data-i18n="copy">Copy</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="wrap">
+      <div class="foot mono">
+      <span>Mora Photos</span>
+      <span>AGPL-3.0</span>
+      <a href="https://github.com/moraphotos/mora" data-i18n="repo">moraphotos/mora on GitHub</a>
+      <a href="https://plugins.moraphotos.com" data-i18n="plugins">Plugins Index</a>
+      <a href="mailto:lucas@moraphotos.com"><span data-i18n="contact">Contact</span>: lucas@moraphotos.com</a>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -9,11 +9,13 @@ interface Props {
   onPatch: (patch: Record<string, unknown>, message?: string) => Promise<void>;
   onJumpToEntity: (entityId: string) => void;
   onToast: (msg: string) => void;
+  /** Bumped when a face/pet box is reassigned in the photo overlay. */
+  detectionsKey?: number;
 }
 
 const SECTION = "text-[10px] font-semibold uppercase tracking-wider text-white/40";
 
-export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onToast }: Props) {
+export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onToast, detectionsKey }: Props) {
   const [caption, setCaption] = useState(asset.caption);
   const [newTag, setNewTag] = useState("");
   const [albumId, setAlbumId] = useState("");
@@ -22,7 +24,7 @@ export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onToast
   useEffect(() => {
     setCaption(asset.caption);
     api<AssetDetection[]>(`/assets/${asset.id}/detections`).then(setDetections).catch(() => setDetections([]));
-  }, [asset.id, asset.caption]);
+  }, [asset.id, asset.caption, detectionsKey]);
 
   async function addTag() {
     const clean = newTag.trim().replace(/^#/, "").toLowerCase();
@@ -59,11 +61,6 @@ export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onToast
               <Star className="h-4 w-4" fill={n <= asset.rating ? "currentColor" : "none"} />
             </button>
           ))}
-          {asset.quality_score !== null && (
-            <span className="ml-auto rounded-full bg-white/8 px-2 py-0.5 text-[10px] text-white/60">
-              AI clarity {asset.quality_score.toFixed(0)}
-            </span>
-          )}
         </div>
       </div>
 
@@ -103,7 +100,7 @@ export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onToast
           onChange={(e) => setNewTag(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && addTag()}
           placeholder="Add tag and press Enter…"
-          className="w-full rounded-lg border border-white/12 bg-black/30 px-2.5 py-1.5 text-xs outline-none focus:border-white/30"
+          className="mora-mutate w-full rounded-lg border border-white/12 bg-black/30 px-2.5 py-1.5 text-xs outline-none focus:border-white/30"
         />
       </div>
 
@@ -115,7 +112,7 @@ export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onToast
       )}
 
       {albums.length > 0 && (
-        <div className="space-y-1.5">
+        <div className="mora-mutate space-y-1.5">
           <div className={SECTION}>Add to Album</div>
           <div className="flex gap-1.5">
             <select

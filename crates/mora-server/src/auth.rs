@@ -162,6 +162,26 @@ pub async fn require_session(State(state): State<AppState>, req: Request, next: 
         .into_response()
 }
 
+/// Public demo: everything under `/api` is read-only, except cached darkroom renders.
+pub fn demo_blocks(method: &Method, path: &str) -> bool {
+    if !path.starts_with("/api/") || matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+    {
+        return false;
+    }
+    !(*method == Method::POST && path.trim_start_matches("/api/v1") == "/darkroom/pipeline")
+}
+
+pub async fn read_only_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if state.read_only_demo && demo_blocks(req.method(), req.uri().path()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "read-only demo mode" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 fn with_cookie(body: Value, token: Option<&str>) -> Response {
     let cookie = match token {
         Some(t) => {
@@ -203,6 +223,7 @@ pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
         "authenticated": session.is_some(),
         "user": user,
         "auth_disabled": state.auth_disabled,
+        "read_only_demo": state.read_only_demo,
     })))
 }
 
@@ -415,6 +436,29 @@ pub async fn accept_invite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_only_demo_guard_blocks_every_write_but_cached_pipeline() {
+        for (m, p) in [
+            (Method::POST, "/api/v1/auth/login"),
+            (Method::PATCH, "/api/v1/assets/a1"),
+            (Method::DELETE, "/api/v1/albums/x"),
+            (Method::PUT, "/api/v1/ai/config"),
+            (Method::POST, "/api/v1/ai/assistant"),
+            (Method::POST, "/api/v1/darkroom/pipeline/x"),
+        ] {
+            assert!(demo_blocks(&m, p), "{m} {p} must be blocked");
+        }
+        for (m, p) in [
+            (Method::GET, "/api/v1/timeline"),
+            (Method::GET, "/api/v1/assets/a1/thumb"),
+            (Method::HEAD, "/api/v1/assets/a1/original"),
+            (Method::POST, "/api/v1/darkroom/pipeline"),
+            (Method::POST, "/index.html"),
+        ] {
+            assert!(!demo_blocks(&m, p), "{m} {p} must pass");
+        }
+    }
 
     #[test]
     fn password_roundtrip() {

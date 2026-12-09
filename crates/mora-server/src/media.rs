@@ -70,6 +70,10 @@ pub struct Gpu {
     /// Where the GPU node sees the NAS archive (e.g. `/mnt/photos-archive`).
     pub nas_gpu_root: Option<String>,
     pub token: Option<String>,
+    /// Seals BYOK / cloud / S3 secrets at rest.
+    pub secrets: crate::crypto::Secrets,
+    /// Public read-only demo: serve from the disk cache, never re-render on demand.
+    pub read_only: bool,
 }
 
 /// One input image for a GPU call: a path the GPU can open directly, or bytes to upload.
@@ -81,7 +85,7 @@ pub struct Source {
 }
 
 impl Source {
-    async fn load(&self) -> Result<Vec<u8>> {
+    pub(crate) async fn load(&self) -> Result<Vec<u8>> {
         if let Some(b) = &self.bytes {
             return Ok(b.clone());
         }
@@ -914,6 +918,7 @@ pub async fn get_or_render_thumbnail(
         return Box::pin(get_or_render_thumbnail(gpu, &source, max_edge, force)).await;
     }
 
+    let force = force && !gpu.read_only;
     let key = format!("{}_{}", asset.id, max_edge);
     let (img_cache, meta_cache) = cache_paths(&gpu.cache_dir, "thumbs", &key, "webp");
     if !force && let Some(hit) = read_cached(&img_cache, &meta_cache, "image/webp") {
@@ -1177,6 +1182,11 @@ pub async fn render_pipeline(gpu: &Gpu, req: &PipelineRequest) -> Result<RenderO
     if let Some(hit) = read_cached(&img_cache, &meta_cache, "image/jpeg") {
         return Ok(hit);
     }
+    if gpu.read_only {
+        return Err(MoraError::Forbidden(
+            "read-only demo mode: this render is not in the cache".into(),
+        ));
+    }
 
     let mut fields: Vec<(&str, String)> = Vec::new();
     for (k, v) in body.as_object().into_iter().flatten() {
@@ -1187,13 +1197,21 @@ pub async fn render_pipeline(gpu: &Gpu, req: &PipelineRequest) -> Result<RenderO
         }
     }
     let source = gpu.source_for(&source_asset)?;
-    let reply = gpu
+    let reply = match gpu
         .multipart(
             "/v1/darkroom/pipeline",
             &fields,
             std::slice::from_ref(&source),
         )
-        .await?;
+        .await
+    {
+        Ok(r) => r,
+        // No local GPU answered: metered Mora Cloud Compute, when enabled.
+        Err(local) => match crate::cloud_client::cloud_render(gpu, &fields, &source).await {
+            Some(r) => r?,
+            None => return Err(local),
+        },
+    };
     let outcome = reply.into_outcome("MISS");
     write_cached(&img_cache, &meta_cache, &outcome);
     Ok(outcome)

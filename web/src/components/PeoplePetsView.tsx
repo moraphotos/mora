@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { ArrowLeft, Check, GitMerge, PawPrint, Pencil, Users } from "lucide-react";
-import { Asset, EntityCluster } from "../types";
+import { Asset, EntityCluster, MergeSuggestion } from "../types";
+import { api, isTyping } from "../api";
+
+/** Server defaults (`/entities/recluster`): faces 0.60, pets 0.72; allowed 0.50–0.95. */
+const DEFAULT_THRESHOLD = { person: 0.6, pet: 0.72 };
+
+const entityName = (e: EntityCluster) => e.name ?? (e.kind === "person" ? "Unnamed" : `Unnamed ${e.species}`);
 
 interface PeoplePetsViewProps {
   selectedEntityId: string | null;
@@ -21,6 +27,10 @@ export function PeoplePetsView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [mergeSourceId, setMergeSourceId] = useState<string | null>(null);
+  const [threshold, setThreshold] = useState(DEFAULT_THRESHOLD);
+  const [reclustering, setReclustering] = useState(false);
+  const [suggestions, setSuggestions] = useState<MergeSuggestion[]>([]);
+  const [skipped, setSkipped] = useState<Set<string>>(new Set());
 
   const loadEntities = useCallback(async () => {
     const qs = kindFilter === "all" ? "" : `?kind=${kindFilter}`;
@@ -31,6 +41,64 @@ export function PeoplePetsView({
   useEffect(() => {
     loadEntities().catch(() => {});
   }, [loadEntities]);
+
+  const loadSuggestions = useCallback(async () => {
+    const kinds = kindFilter === "all" ? (["person", "pet"] as const) : [kindFilter];
+    const lists = await Promise.all(kinds.map((k) => api<MergeSuggestion[]>(`/entities/merge-suggestions?kind=${k}`).catch(() => [])));
+    setSuggestions(lists.flat().sort((a, b) => b.similarity - a.similarity));
+  }, [kindFilter]);
+
+  useEffect(() => {
+    loadSuggestions();
+  }, [loadSuggestions]);
+
+  async function recluster(kind: "person" | "pet", value: number) {
+    setReclustering(true);
+    try {
+      const list = await api<EntityCluster[]>("/entities/recluster", { body: { kind, threshold: value } });
+      setEntities((prev) => [...prev.filter((e) => e.kind !== kind), ...list]);
+      setSkipped(new Set());
+      await loadSuggestions();
+    } catch (e) {
+      onToast((e as Error).message);
+    } finally {
+      setReclustering(false);
+    }
+  }
+
+  const pairKey = (s: MergeSuggestion) => `${s.entity_a.id}|${s.entity_b.id}`;
+  const pair = suggestions.find((s) => !skipped.has(pairKey(s)));
+
+  async function answerPair(same: boolean) {
+    if (!pair) return;
+    if (!same) return setSkipped((prev) => new Set(prev).add(pairKey(pair)));
+    // Keep the named (or larger) cluster; fold the other into it.
+    const { entity_a: a, entity_b: b } = pair;
+    const [target, source] = !!b.name && !a.name ? [b, a] : !!a.name && !b.name ? [a, b] : a.asset_count >= b.asset_count ? [a, b] : [b, a];
+    try {
+      await api(`/entities/${source.id}/merge/${target.id}`, { method: "POST" });
+      onToast(`已合并到「${entityName(target)}」`);
+      setSuggestions((prev) => prev.filter((s) => ![s.entity_a.id, s.entity_b.id].includes(source.id)));
+      await loadEntities();
+      await loadSuggestions();
+    } catch (e) {
+      onToast((e as Error).message);
+    }
+  }
+
+  useEffect(() => {
+    if (!pair || selectedEntityId) return;
+    function onKey(e: KeyboardEvent) {
+      if (isTyping(e) || e.metaKey || e.ctrlKey || e.altKey || document.documentElement.dataset.demo !== undefined) return;
+      const k = e.key.toLowerCase();
+      if (k === "y" || k === "n") {
+        e.preventDefault();
+        answerPair(k === "y");
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   useEffect(() => {
     if (!selectedEntityId) {
@@ -159,6 +227,50 @@ export function PeoplePetsView({
         </div>
       </div>
 
+      <div className="flex flex-wrap items-stretch gap-3">
+        {kindFilter !== "all" && (
+          <div className="mora-mutate flex min-w-[260px] flex-1 flex-col justify-center rounded-xl border border-black/8 bg-white px-4 py-2.5">
+            <div className="flex items-center justify-between text-[11px] text-neutral-500">
+              <span>{kindFilter === "person" ? "Face" : "Pet"} grouping</span>
+              <span>{reclustering ? "Regrouping…" : "Locked names & exclusions are kept"}</span>
+            </div>
+            <div className="mt-1 flex items-center gap-3 text-[11px] text-neutral-400">
+              <span>Merge more</span>
+              <input
+                type="range"
+                min={0.5}
+                max={0.95}
+                step={0.01}
+                value={threshold[kindFilter]}
+                onChange={(e) => setThreshold((t) => ({ ...t, [kindFilter]: Number(e.target.value) }))}
+                onPointerUp={() => recluster(kindFilter, threshold[kindFilter])}
+                onKeyUp={() => recluster(kindFilter, threshold[kindFilter])}
+                className="flex-1 accent-[#4E60EC]"
+              />
+              <span>Split more</span>
+            </div>
+          </div>
+        )}
+        {pair && (
+          <div className="mora-mutate flex flex-1 items-center justify-between gap-3 rounded-xl border border-black/8 bg-white px-4 py-2.5">
+            <div className="flex items-center gap-2">
+              <PairAvatar e={pair.entity_a} />
+              <span className="text-neutral-300">↔</span>
+              <PairAvatar e={pair.entity_b} />
+              <span className="ml-1 text-xs font-medium">{pair.entity_a.kind === "pet" ? "Same pet?" : "Same person?"}</span>
+            </div>
+            <div className="flex gap-1.5 text-xs">
+              <button onClick={() => answerPair(true)} className="rounded-lg bg-[#171826] px-3 py-1.5 font-medium text-white hover:bg-neutral-800">
+                Y 合并
+              </button>
+              <button onClick={() => answerPair(false)} className="rounded-lg border border-black/10 px-3 py-1.5 hover:bg-neutral-50">
+                N 跳过
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {mergeSourceId && (
         <div className="flex items-center justify-between rounded-xl border border-[#4E60EC]/30 bg-[#4E60EC]/8 px-4 py-2.5 text-xs text-[#2B37A3]">
           <span>Select another cluster to merge into it, or cancel.</span>
@@ -284,5 +396,16 @@ export function PeoplePetsView({
         </div>
       )}
     </div>
+  );
+}
+
+function PairAvatar({ e }: { e: EntityCluster }) {
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className="h-9 w-9 overflow-hidden rounded-full bg-neutral-100 ring-1 ring-black/8">
+        {e.cover_detection_id && <img src={`/api/v1/detections/${e.cover_detection_id}/crop`} alt="" className="h-full w-full object-cover" />}
+      </span>
+      <span className="max-w-[90px] truncate text-[11px] text-neutral-600">{entityName(e)}</span>
+    </span>
   );
 }

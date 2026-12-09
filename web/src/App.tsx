@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
-  Bot,
   ClipboardPaste,
+  Command,
   Cpu,
   FolderPlus,
   Heart,
   Image as ImageIcon,
   Images,
+  Inbox,
   LogOut,
   Map as MapIcon,
   Search,
@@ -32,8 +33,18 @@ import {
   Vault,
   VisionIndexState,
 } from "./types";
-import { api, ApiError, isTyping } from "./api";
-import { DarkroomCatalog, extractRecipe, initialCatalog, loadCatalog, recipeClipboard, recipeOfStack, useRecipeClipboard } from "./darkroom";
+import { api, ApiError, isMac, isTyping } from "./api";
+import {
+  DarkroomCatalog,
+  DeepLink,
+  extractRecipe,
+  initialCatalog,
+  loadCatalog,
+  readDeepLink,
+  recipeClipboard,
+  recipeOfStack,
+  useRecipeClipboard,
+} from "./darkroom";
 import { VirtualTimeline } from "./components/VirtualTimeline";
 import { LightboxDarkroom } from "./components/LightboxDarkroom";
 import { ExploreSearchView } from "./components/ExploreSearchView";
@@ -46,6 +57,8 @@ import { TrashView } from "./components/TrashView";
 import { IndexingPill } from "./components/IndexingPill";
 import { RollOfFilm } from "./components/RollOfFilm";
 import { InviteScreen, LoginScreen, SetupScreen } from "./components/AuthScreens";
+import { CommandAssistant } from "./components/CommandAssistant";
+import { CurateWithAI } from "./components/CurateWithAI";
 
 export function App() {
   const share = window.location.pathname.match(/^\/share\/([^/]+)/);
@@ -102,7 +115,11 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const [exploreQuery, setExploreQuery] = useState("");
   const [toast, setToast] = useState<Toast | null>(null);
   const [undo, setUndo] = useState<Undo | null>(null);
-  const [lightbox, setLightbox] = useState<{ ids: string[]; index: number; nonce: number } | null>(null);
+  const [lightbox, setLightbox] = useState<{ ids: string[]; index: number; nonce: number; deepLink?: DeepLink } | null>(null);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [selection, setSelection] = useState<TimelineItem[]>([]);
+  const deepLinkRef = useRef<DeepLink | null>(readDeepLink());
+  const readOnly = !!auth.read_only_demo;
   const [trashKey, setTrashKey] = useState(0);
   const [uploading, setUploading] = useState(false);
   const clip = useRecipeClipboard();
@@ -165,7 +182,9 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     const targets = selectedVaultId === "all" ? vaults : vaults.filter((v) => v.id === selectedVaultId);
     setLoadingItems(true);
     try {
-      const lists = await Promise.all(targets.map((v) => api<TimelineItem[]>(`/vaults/${v.id}/timeline?filter=${filter}`)));
+      const lists = await Promise.all(
+        targets.map((v) => api<TimelineItem[]>(`/vaults/${v.id}/timeline?filter=${filter}`).then((l) => l.map((it) => ({ ...it, vault_id: v.id }))))
+      );
       const merged = lists.flat();
       if (lists.length > 1) merged.sort((a, b) => (a.captured_at < b.captured_at ? 1 : a.captured_at > b.captured_at ? -1 : 0));
       setItems(merged);
@@ -267,6 +286,37 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     return () => window.removeEventListener("keydown", onKey);
   }, [undo, doUndo]);
 
+  // ⌘K / Ctrl+K: the command bar, from anywhere (even inside a text field).
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setAssistantOpen((v) => !v);
+      }
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  // Read-only public demo: `.mora-mutate` controls disappear everywhere (see index.css).
+  useEffect(() => {
+    if (!readOnly) return;
+    document.documentElement.dataset.demo = "";
+    return () => {
+      delete document.documentElement.dataset.demo;
+    };
+  }, [readOnly]);
+
+  // `?stock=` / `#recipe=` deep link: open the darkroom once, on the linked photo or the first photo.
+  useEffect(() => {
+    const link = deepLinkRef.current;
+    if (!link) return;
+    const photo = link.photo ?? items.find((i) => i.media_type === "image")?.id;
+    if (!photo) return;
+    deepLinkRef.current = null;
+    setLightbox({ ids: [photo], index: 0, nonce: 0, deepLink: link });
+  }, [items]);
+
   /* ---------------- grid actions */
   async function toggleFavorite(it: TimelineItem) {
     const next = !it.is_favorite;
@@ -357,7 +407,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     { id: "favorites", label: "Favorites", icon: Heart, badge: stats?.favorites_assets, group: "library" },
     { id: "archive", label: "Archive", icon: Archive, badge: stats?.archived_assets, group: "library" },
     { id: "trash", label: "Shared Trash", icon: Trash2, badge: stats?.trashed_assets, group: "library" },
-    { id: "reviews", label: "Review Inbox", icon: Bot, badge: stats?.pending_reviews, group: "system" },
+    { id: "reviews", label: "Review Inbox", icon: Inbox, badge: stats?.pending_reviews, group: "system" },
     { id: "compute", label: "GPU & Plugins", icon: Cpu, badge: stats?.plugins, group: "system" },
   ];
 
@@ -389,6 +439,17 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {trip && (
+            <CurateWithAI
+              scope={(() => {
+                const vault_id = visibleItems[0]?.vault_id ?? (selectedVaultId !== "all" ? selectedVaultId : vaults[0]?.id);
+                return vault_id ? { vault_id, trip_folder: trip } : null;
+              })()}
+              onToast={notify}
+              onOpenInbox={() => go("reviews")}
+              onOpenSettings={() => go("compute")}
+            />
+          )}
+          {trip && (
             <RollOfFilm
               target={{ trip_folder: trip, vault_id: selectedVaultId !== "all" ? selectedVaultId : undefined }}
               title={trip}
@@ -413,7 +474,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
               <button
                 disabled={uploading}
                 onClick={() => uploadRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[#171826] px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
+                className="mora-mutate inline-flex items-center gap-1.5 rounded-xl bg-[#171826] px-3.5 py-2 text-xs font-medium text-white hover:bg-neutral-800 disabled:opacity-50"
               >
                 <Upload className="h-3.5 w-3.5" />
                 {uploading ? "Uploading…" : "Upload"}
@@ -442,7 +503,13 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   );
 
   return (
-    <div className="flex h-full overflow-hidden bg-[#FDFBF8] text-[#171826]">
+    <div className="flex h-full flex-col overflow-hidden bg-[#FDFBF8] text-[#171826]">
+      {readOnly && (
+        <div className="shrink-0 truncate bg-[#171826] px-4 py-1 text-center text-[11px] tracking-wide text-white/75">
+          Read-Only Live Demo · Explore 60fps WebGL Darkroom, Stacks &amp; Search (edits disabled)
+        </div>
+      )}
+    <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Sidebar */}
       <aside className="hidden h-full w-56 shrink-0 flex-col border-r border-black/6 bg-white/80 px-3 py-4 backdrop-blur md:flex">
         <button onClick={() => go("photos")} className="flex items-center gap-2.5 px-2 pb-5 text-left">
@@ -511,9 +578,17 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             <input
               value={quickSearch}
               onChange={(e) => setQuickSearch(e.target.value)}
-              placeholder="Search photos — “雪地教堂”, “cat”, “Leica Q3”…"
+              placeholder="Search photos — “雪地教堂”, “dog”, “Leica Q3”…"
               className="w-full bg-transparent outline-none"
             />
+            <button
+              type="button"
+              onClick={() => setAssistantOpen(true)}
+              title="Command bar"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-black/8 px-1.5 py-0.5 text-[10.5px] text-neutral-500 hover:border-black/20 hover:text-[#171826]"
+            >
+              {isMac ? <Command className="h-3 w-3" /> : "Ctrl "}K
+            </button>
           </form>
           <div className="flex items-center gap-2">
             <IndexingPill state={vision} onState={setVision} />
@@ -593,13 +668,14 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                   </div>
                 }
                 onOpen={(_, i) => setLightbox({ ids: visibleItems.map((x) => x.id), index: i, nonce: 0 })}
-                onToggleFavorite={toggleFavorite}
-                onDelete={(sel) => trash(sel)}
+                onToggleFavorite={readOnly ? undefined : toggleFavorite}
+                onDelete={readOnly ? undefined : (sel) => trash(sel)}
                 onCopyRecipe={copyRecipe}
-                onPasteRecipe={pasteRecipe}
-                onDropRecipeFile={stealRecipe}
-                onUpload={section === "photos" ? upload : undefined}
+                onPasteRecipe={readOnly ? undefined : pasteRecipe}
+                onDropRecipeFile={readOnly ? undefined : stealRecipe}
+                onUpload={section === "photos" && !readOnly ? upload : undefined}
                 onTripClick={openTrip}
+                onSelectionChange={setSelection}
                 renderBatchBar={(sel, clear) => (
                   <BatchBar
                     selected={sel}
@@ -607,6 +683,15 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                     clipLabel={clip?.label}
                     archived={section === "archive"}
                     onClear={clear}
+                    curate={
+                      <CurateWithAI
+                        dark
+                        scope={sel[0]?.vault_id ? { vault_id: sel[0].vault_id, asset_ids: sel.map((s) => s.id) } : null}
+                        onToast={notify}
+                        onOpenInbox={() => go("reviews")}
+                        onOpenSettings={() => go("compute")}
+                      />
+                    }
                     onFavorite={async () => {
                       const n = await batch("favorite", sel.map((s) => s.id));
                       notify(`Favorited ${n}`);
@@ -649,9 +734,14 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                   onOpenAsset={openAssets}
                   onToast={notify}
                   catalog={catalog}
+                  vaults={vaults}
+                  onOpenInbox={() => go("reviews")}
+                  onOpenSettings={() => go("compute")}
                 />
               )}
-              {section === "reviews" && <ReviewInboxView reviews={reviews} activeUserId={activeUserId} onRefresh={refreshAll} onToast={notify} />}
+              {section === "reviews" && (
+                <ReviewInboxView reviews={reviews} activeUserId={activeUserId} active={!lightbox && !assistantOpen} onRefresh={refreshAll} onToast={notify} />
+              )}
               {section === "compute" && (
                 <ComputePluginsView
                   computeNodes={computeNodes}
@@ -706,8 +796,26 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             setSection("people");
           }}
           onToast={notify}
+          readOnly={readOnly}
+          deepLink={lightbox.deepLink}
         />
       )}
+
+      <CommandAssistant
+        open={assistantOpen}
+        onClose={() => setAssistantOpen(false)}
+        vaultId={selectedVaultId !== "all" ? selectedVaultId : undefined}
+        selectedAssetIds={lightbox ? [lightbox.ids[lightbox.index]] : selection.map((s) => s.id)}
+        tripFolder={trip ?? undefined}
+        readOnly={readOnly}
+        onOpenAssets={(ids, index) => {
+          setAssistantOpen(false);
+          setLightbox({ ids, index, nonce: (lightbox?.nonce ?? 0) + 1 });
+        }}
+        onToast={notify}
+      />
+
+    </div>
 
       {/* Toasts */}
       {undo && (
@@ -745,6 +853,7 @@ function BatchBar({
   albums,
   clipLabel,
   archived,
+  curate,
   onClear,
   onFavorite,
   onAlbum,
@@ -756,6 +865,7 @@ function BatchBar({
   albums: Album[];
   clipLabel?: string;
   archived: boolean;
+  curate: React.ReactNode;
   onClear: () => void;
   onFavorite: () => void;
   onAlbum: (a: Album) => void;
@@ -768,10 +878,11 @@ function BatchBar({
   return (
     <div className="mora-toast absolute bottom-5 left-1/2 z-40 flex -translate-x-1/2 items-center gap-1 rounded-2xl bg-[#141724]/95 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur-md">
       <span className="mr-1 px-1 font-semibold tabular-nums text-[#FFA563]">{selected.length}</span>
-      <button onClick={onFavorite} className={btn}>
+      {curate}
+      <button onClick={onFavorite} className={`mora-mutate ${btn}`}>
         <Heart className="h-3.5 w-3.5" /> Favorite
       </button>
-      <div className="relative">
+      <div className="mora-mutate relative">
         <button onClick={() => setAlbumsOpen((v) => !v)} className={btn}>
           <FolderPlus className="h-3.5 w-3.5" /> Album
         </button>
@@ -794,14 +905,14 @@ function BatchBar({
         )}
       </div>
       {clipLabel && (
-        <button onClick={onPaste} className={`${btn} text-[#FFC9A0]`} title="Paste recipe as Virtual Copies (⌘V)">
+        <button onClick={onPaste} className={`mora-mutate ${btn} text-[#FFC9A0]`} title="Paste recipe as Virtual Copies (⌘V)">
           <ClipboardPaste className="h-3.5 w-3.5" /> {clipLabel}
         </button>
       )}
-      <button onClick={onArchive} className={btn}>
+      <button onClick={onArchive} className={`mora-mutate ${btn}`}>
         <Archive className="h-3.5 w-3.5" /> {archived ? "Unarchive" : "Archive"}
       </button>
-      <button onClick={onTrash} className={`${btn} text-[#FFA7A2]`} title="Move to Shared Trash (⌫)">
+      <button onClick={onTrash} className={`mora-mutate ${btn} text-[#FFA7A2]`} title="Move to Shared Trash (⌫)">
         <Trash2 className="h-3.5 w-3.5" />
       </button>
       <button onClick={onClear} className="ml-1 rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white">

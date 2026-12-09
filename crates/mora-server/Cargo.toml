@@ -7,17 +7,24 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 argon2.workspace = true
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
 image.workspace = true
 kamadak-exif.workspace = true
 mora-core = { path = "../mora-core" }
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true

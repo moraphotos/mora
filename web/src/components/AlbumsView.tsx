@@ -10,10 +10,11 @@ import {
   Share2,
   Trash2,
 } from "lucide-react";
-import { Album, Asset, SharedLink } from "../types";
+import { Album, Asset, SharedLink, Vault } from "../types";
 import { api, media } from "../api";
 import { DarkroomCatalog } from "../darkroom";
 import { RollOfFilm } from "./RollOfFilm";
+import { CurateWithAI } from "./CurateWithAI";
 
 interface AlbumsViewProps {
   albums: Album[];
@@ -23,6 +24,9 @@ interface AlbumsViewProps {
   onOpenAsset: (asset: Asset, list: Asset[]) => void;
   onToast: (msg: string) => void;
   catalog: DarkroomCatalog;
+  vaults: Vault[];
+  onOpenInbox: () => void;
+  onOpenSettings: () => void;
 }
 
 export function AlbumsView({
@@ -33,6 +37,9 @@ export function AlbumsView({
   onOpenAsset,
   onToast,
   catalog,
+  vaults,
+  onOpenInbox,
+  onOpenSettings,
 }: AlbumsViewProps) {
   const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null);
   const [albumAssets, setAlbumAssets] = useState<Asset[]>([]);
@@ -163,6 +170,15 @@ export function AlbumsView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <CurateWithAI
+              scope={(() => {
+                const vault_id = activeAlbum.vault_id ?? vaults.find((v) => v.kind === "shared")?.id ?? vaults[0]?.id;
+                return vault_id ? { vault_id, album_id: activeAlbum.id } : null;
+              })()}
+              onToast={onToast}
+              onOpenInbox={onOpenInbox}
+              onOpenSettings={onOpenSettings}
+            />
             <RollOfFilm
               target={{ album_id: activeAlbum.id }}
               title={activeAlbum.title}
@@ -175,14 +191,14 @@ export function AlbumsView({
             />
             <button
               onClick={() => handleShareAlbum(activeAlbum)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[#4E60EC] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#3f4fd6]"
+              className="mora-mutate inline-flex items-center gap-1.5 rounded-xl bg-[#4E60EC] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#3f4fd6]"
             >
               <Share2 className="h-3.5 w-3.5" />
               Create Public Share Link
             </button>
             <button
               onClick={() => handleDeleteAlbum(activeAlbum)}
-              className="inline-flex items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-100"
+              className="mora-mutate inline-flex items-center gap-1 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-600 hover:bg-red-100"
             >
               <Trash2 className="h-3.5 w-3.5" />
               Delete Album
@@ -210,7 +226,7 @@ export function AlbumsView({
                   handleRemoveFromAlbum(activeAlbum.id, a.id);
                 }}
                 title="Remove from album"
-                className="absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] text-white opacity-0 transition group-hover:opacity-100"
+                className="mora-mutate absolute right-2 top-2 rounded-full bg-black/55 px-2 py-0.5 text-[10px] text-white opacity-0 transition group-hover:opacity-100"
               >
                 Remove
               </button>
@@ -235,7 +251,7 @@ export function AlbumsView({
         </div>
         <button
           onClick={handleAutoAlbums}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-black/10 bg-white px-3.5 py-2 text-xs font-medium hover:bg-neutral-50"
+          className="mora-mutate inline-flex items-center gap-1.5 rounded-xl border border-black/10 bg-white px-3.5 py-2 text-xs font-medium hover:bg-neutral-50"
         >
           <FolderSync className="h-3.5 w-3.5 text-[#4E60EC]" />
           Sync Folder Albums
@@ -245,7 +261,7 @@ export function AlbumsView({
       {/* Create New Album Inline Bar */}
       <form
         onSubmit={handleCreateAlbum}
-        className="flex flex-wrap items-center gap-2 rounded-2xl border border-black/8 bg-white p-3"
+        className="mora-mutate flex flex-wrap items-center gap-2 rounded-2xl border border-black/8 bg-white p-3"
       >
         <input
           value={newTitle}
@@ -303,7 +319,7 @@ export function AlbumsView({
                   handleShareAlbum(alb);
                 }}
                 title="Create Public Share Link"
-                className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-[#4E60EC]"
+                className="mora-mutate rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-[#4E60EC]"
               >
                 <Share2 className="h-4 w-4" />
               </button>
@@ -351,7 +367,7 @@ export function AlbumsView({
                     </button>
                     <button
                       onClick={() => handleDeleteShareLink(link.id)}
-                      className="rounded-lg bg-red-50 px-2.5 py-1 text-red-600 hover:bg-red-100"
+                      className="mora-mutate rounded-lg bg-red-50 px-2.5 py-1 text-red-600 hover:bg-red-100"
                     >
                       Revoke
                     </button>

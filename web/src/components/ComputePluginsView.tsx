@@ -3,6 +3,7 @@ import { Check, Copy, Cpu, FolderSearch, HardDrive, Link2, Plug, Trash2, Upload,
 import { ComputeNodeStatus, PluginRecord, UiControl, Vault, VisionIndexState } from "../types";
 import { api, formatBytes } from "../api";
 import { DarkroomCatalog } from "../darkroom";
+import { AiConfigCard, MoraLinkCard, OfficialPlugins, VaultBackupCard } from "./PluginCards";
 
 interface Props {
   computeNodes: ComputeNodeStatus[];
@@ -119,7 +120,7 @@ export function ComputePluginsView({
           <h1 className="text-xl font-semibold tracking-tight">GPU & Plugins</h1>
           <p className="mt-0.5 text-xs text-neutral-500">Compute nodes, darkroom plugins, LUTs, family access and vault scans.</p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="mora-mutate flex items-center gap-2">
           <button
             disabled={visionState?.running}
             onClick={() => onStartVisionIndex(false)}
@@ -163,7 +164,7 @@ export function ComputePluginsView({
                   </div>
                   <button
                     onClick={() => run(`rm-${n.id}`, async () => (await api(`/compute/nodes/${n.id}`, { method: "DELETE" }), await onRefresh()))}
-                    className="rounded p-1 text-neutral-300 hover:bg-red-50 hover:text-red-500"
+                    className="mora-mutate rounded p-1 text-neutral-300 hover:bg-red-50 hover:text-red-500"
                     title="Remove node"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -206,7 +207,7 @@ export function ComputePluginsView({
             );
           })}
         </div>
-        <form onSubmit={addNode} className="mt-4 flex gap-2">
+        <form onSubmit={addNode} className="mora-mutate mt-4 flex gap-2">
           <input
             value={nodeUrl}
             onChange={(e) => setNodeUrl(e.target.value)}
@@ -242,6 +243,13 @@ export function ComputePluginsView({
       </section>
 
       <div className="grid gap-5 lg:grid-cols-2">
+        <AiConfigCard onToast={onToast} />
+        <MoraLinkCard onToast={onToast} />
+      </div>
+      <VaultBackupCard onToast={onToast} />
+      <OfficialPlugins />
+
+      <div className="grid gap-5 lg:grid-cols-2">
         {/* LUTs */}
         <section className={CARD}>
           <div className="flex items-center justify-between">
@@ -262,7 +270,7 @@ export function ComputePluginsView({
             <button
               disabled={busy === "lut"}
               onClick={() => lutInput.current?.click()}
-              className="inline-flex items-center gap-1 rounded-lg border border-black/10 px-2.5 py-1 text-xs hover:bg-neutral-50"
+              className="mora-mutate inline-flex items-center gap-1 rounded-lg border border-black/10 px-2.5 py-1 text-xs hover:bg-neutral-50"
             >
               <Upload className="h-3 w-3" /> Upload
             </button>
@@ -274,7 +282,7 @@ export function ComputePluginsView({
                 <span>
                   {l.name} <span className="text-neutral-400">{l.size ? `${l.size}³` : ""}</span>
                 </span>
-                <button onClick={() => deleteLut(l.id)} className="text-neutral-300 hover:text-red-500">
+                <button onClick={() => deleteLut(l.id)} className="mora-mutate text-neutral-300 hover:text-red-500">
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
@@ -283,7 +291,7 @@ export function ComputePluginsView({
         </section>
 
         {/* Family invite */}
-        <section className={CARD}>
+        <section className={`mora-mutate ${CARD}`}>
           <h2 className={H2}>
             <UserPlus className="h-4 w-4 text-emerald-600" /> Invite Family
           </h2>
@@ -338,7 +346,7 @@ export function ComputePluginsView({
                     <div className="truncate font-mono text-[10.5px] text-neutral-400">{v.root_path ?? "Managed library"}</div>
                   </div>
                   {v.root_path && (
-                    <div className="flex shrink-0 gap-1.5">
+                    <div className="mora-mutate flex shrink-0 gap-1.5">
                       <button
                         disabled={!!busy}
                         onClick={() => dryRun(v)}
@@ -421,13 +429,13 @@ function PluginRow({
           </div>
         </div>
         {schema.length > 0 && (
-          <button onClick={() => setOpen((v) => !v)} className="rounded-lg px-2 py-1 text-[11px] text-neutral-500 hover:bg-black/5">
+          <button onClick={() => setOpen((v) => !v)} className="mora-mutate rounded-lg px-2 py-1 text-[11px] text-neutral-500 hover:bg-black/5">
             {open ? "Close" : "Configure"}
           </button>
         )}
         <button
           onClick={() => patch({ enabled: !enabled }, `${plugin.name} ${enabled ? "disabled" : "enabled"}`)}
-          className={`relative h-5 w-9 shrink-0 rounded-full transition ${enabled ? "bg-emerald-500" : "bg-black/15"}`}
+          className={`mora-mutate relative h-5 w-9 shrink-0 rounded-full transition ${enabled ? "bg-emerald-500" : "bg-black/15"}`}
           title={enabled ? "Disable" : "Enable"}
         >
           <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${enabled ? "left-[18px]" : "left-0.5"}`} />

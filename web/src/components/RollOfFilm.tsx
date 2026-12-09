@@ -65,7 +65,7 @@ export function RollOfFilm({
   }
 
   return (
-    <div className="relative flex items-center gap-1.5">
+    <div className="mora-mutate relative flex items-center gap-1.5">
       <button
         disabled={!!busy}
         onClick={() => setOpen((v) => !v)}

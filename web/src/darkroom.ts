@@ -238,3 +238,46 @@ export async function recipeOfStack(stackId: string): Promise<{ stages: Stage[];
   }
   return null;
 }
+
+/* ------------------------------------------------------------------ recipe-as-link (#recipe=…) */
+
+/** Active stages → base64url JSON for `#recipe=`. */
+export function encodeRecipe(stages: Stage[]): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(activeStages(stages)));
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function decodeRecipe(b64: string): Stage[] | null {
+  try {
+    const bin = atob(b64.replace(/-/g, "+").replace(/_/g, "/"));
+    const parsed = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+    if (!Array.isArray(parsed)) return null;
+    const stages = parsed
+      .filter((s) => s && typeof s.plugin === "string")
+      .map((s) => ({ plugin: s.plugin as string, enabled: s.enabled !== false, params: (s.params ?? {}) as Record<string, unknown> }));
+    return stages.length ? stages : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Shareable link that reopens this photo in the darkroom with exactly this recipe. */
+export function recipeLink(assetId: string, stages: Stage[]): string {
+  return `${window.location.origin}/?photo=${encodeURIComponent(assetId)}#recipe=${encodeRecipe(stages)}`;
+}
+
+/** Deep link on app load: `?photo=<id>`, `?stock=<film id>`, `#recipe=<b64url>`. */
+export interface DeepLink {
+  photo: string | null;
+  stock: string | null;
+  stages: Stage[] | null;
+}
+
+export function readDeepLink(): DeepLink | null {
+  const q = new URLSearchParams(window.location.search);
+  const hash = window.location.hash.match(/recipe=([A-Za-z0-9_-]+)/);
+  const link = { photo: q.get("photo"), stock: q.get("stock"), stages: hash ? decodeRecipe(hash[1]) : null };
+  return link.stock || link.stages ? link : null;
+}

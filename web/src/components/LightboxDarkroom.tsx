@@ -12,6 +12,7 @@ import {
   Film,
   Heart,
   Info,
+  Link2,
   Layers,
   LayoutGrid,
   Pin,
@@ -38,9 +39,11 @@ import {
   mergeStages,
   prettyStock,
   recipeClipboard,
+  recipeLink,
 } from "../darkroom";
 import { WebGLLutCanvas, preloadLut } from "./WebGLLutCanvas";
 import { AssetInfoPanel } from "./AssetInfoPanel";
+import { FaceBoxes } from "./FaceBoxes";
 
 interface Props {
   ids: string[];
@@ -56,6 +59,9 @@ interface Props {
   onLutsChanged: () => void;
   onJumpToEntity: (entityId: string) => void;
   onToast: (msg: string) => void;
+  readOnly?: boolean;
+  /** `?stock=` / `#recipe=` deep link: applied once, when the first photo's stack has loaded. */
+  deepLink?: { stock: string | null; stages: Stage[] | null } | null;
 }
 
 type CompareView = "single" | "split2" | "split3";
@@ -203,6 +209,8 @@ export function LightboxDarkroom({
   onLutsChanged,
   onJumpToEntity,
   onToast,
+  readOnly = false,
+  deepLink = null,
 }: Props) {
   const id = ids[index];
   const [asset, setAsset] = useState<Asset | null>(null);
@@ -228,6 +236,9 @@ export function LightboxDarkroom({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const lutInputRef = useRef<HTMLInputElement | null>(null);
+  const deepLinkRef = useRef(deepLink);
+  const [developed, setDeveloped] = useState(0);
+  const [detectionsKey, setDetectionsKey] = useState(0);
 
   /* ---------------- load asset + stack */
   useEffect(() => {
@@ -269,10 +280,18 @@ export function LightboxDarkroom({
     const own = layers.find((l) => l.id === layer.id)?.recipe;
     const cover = layers.find((l) => l.id === stack?.cover_asset_id)?.recipe;
     const saved = own?.stages ?? (layer.stack_role !== "recipe" ? cover?.stages : undefined);
-    const next = mergeStages(catalog, saved);
+    let next = mergeStages(catalog, saved);
+    const link = stack ? deepLinkRef.current : null;
+    if (link) {
+      deepLinkRef.current = null;
+      if (link.stages) next = mergeStages(catalog, link.stages);
+      else if (link.stock)
+        next = next.map((s) => (s.plugin === "spektrafilm" ? { ...s, enabled: true, params: { ...s.params, film_stock: link.stock } } : s));
+      setSidebar("darkroom");
+    }
     setSelStage(Math.max(0, next.findIndex((s) => s.plugin === "spektrafilm")));
     setRender(null);
-    setAll(next, !!saved?.length && !!onlineGpu && !isVideo);
+    setAll(next, (!!saved?.length || !!link) && !!onlineGpu && !isVideo);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer?.id, stack?.stack_id]);
 
@@ -309,6 +328,7 @@ export function LightboxDarkroom({
         if (prev) URL.revokeObjectURL(prev.url);
         return { ...r, key: stagesKey(s) };
       });
+      setDeveloped(Date.now());
     } catch (e) {
       if ((e as Error).name !== "AbortError") onToast(`Darkroom: ${(e as Error).message}`);
     } finally {
@@ -317,6 +337,12 @@ export function LightboxDarkroom({
   }
 
   useEffect(() => () => abortRef.current?.abort(), []);
+
+  useEffect(() => {
+    if (!developed) return;
+    const t = setTimeout(() => setDeveloped(0), 1500);
+    return () => clearTimeout(t);
+  }, [developed]);
 
   /** Single source of truth for stages; `develop` fires the GPU render (release-to-physics). */
   function setAll(next: Stage[], develop = false) {
@@ -587,14 +613,14 @@ export function LightboxDarkroom({
       } else if (mod) {
         return;
       } else if (k === "Delete" || k === "Backspace") {
-        if (asset) onDelete(layer && e.shiftKey ? layer : asset, e.shiftKey ? "layer" : "stack");
+        if (asset && !readOnly) onDelete(layer && e.shiftKey ? layer : asset, e.shiftKey ? "layer" : "stack");
       } else if (k === " ") {
         e.preventDefault();
         setPeekOriginal(true);
       } else if (k.toLowerCase() === "d") setSidebar("darkroom");
       else if (k.toLowerCase() === "i") setSidebar("info");
       else if (k.toLowerCase() === "l") setLoupe((v) => !v);
-      else if (k.toLowerCase() === "f" && layer) patchMeta({ is_favorite: !layer.is_favorite });
+      else if (k.toLowerCase() === "f" && layer && !readOnly) patchMeta({ is_favorite: !layer.is_favorite });
     }
     function onKeyUp(e: KeyboardEvent) {
       if (e.key === " ") setPeekOriginal(false);
@@ -680,22 +706,23 @@ export function LightboxDarkroom({
                 </button>
               </div>
             )}
-            <IconBtn title="Favorite (F)" active={layer.is_favorite} onClick={() => patchMeta({ is_favorite: !layer.is_favorite })}>
+            <IconBtn mutate title="Favorite (F)" active={layer.is_favorite} onClick={() => patchMeta({ is_favorite: !layer.is_favorite })}>
               <Heart className="h-4 w-4" fill={layer.is_favorite ? "currentColor" : "none"} />
             </IconBtn>
-            <IconBtn title="Share link" onClick={shareLink}>
+            <IconBtn mutate title="Share link" onClick={shareLink}>
               <Share2 className="h-4 w-4" />
             </IconBtn>
             <a href={media.original(layer.id)} download className="rounded-lg p-2 text-white/65 transition hover:bg-white/10 hover:text-white" title="Download original">
               <Download className="h-4 w-4" />
             </a>
             <IconBtn
+              mutate
               title={layer.is_archived ? "Unarchive" : "Archive"}
               onClick={() => patchMeta({ is_archived: !layer.is_archived }, layer.is_archived ? "Unarchived" : "Archived")}
             >
               <Archive className="h-4 w-4" />
             </IconBtn>
-            <IconBtn title="Move stack to Shared Trash (⌫) · ⇧⌫ this layer only" onClick={() => onDelete(asset, "stack")}>
+            <IconBtn mutate title="Move stack to Shared Trash (⌫) · ⇧⌫ this layer only" onClick={() => onDelete(asset, "stack")}>
               <Trash2 className="h-4 w-4" />
             </IconBtn>
           </div>
@@ -746,8 +773,23 @@ export function LightboxDarkroom({
                     onImageSize={(w, h) => setRatio(w / h)}
                     className="absolute inset-0 h-full w-full"
                   />
-                  {gpuFresh && showFilm && (
-                    <img src={render!.url} alt="" className="absolute inset-0 h-full w-full object-contain" draggable={false} />
+                  {render && showFilm && (
+                    <img
+                      key={render.url}
+                      src={render.url}
+                      alt=""
+                      draggable={false}
+                      className="mora-develop absolute inset-0 h-full w-full object-contain"
+                      style={{ opacity: gpuFresh ? 1 : 0, transition: gpuFresh ? undefined : "none" }}
+                    />
+                  )}
+                  {developed > 0 && gpuFresh && showFilm && (
+                    <div
+                      key={developed}
+                      className="mora-developed-label pointer-events-none absolute right-3 top-3 z-10 rounded-full bg-black/50 px-2.5 py-0.5 text-[10px] tracking-wide text-white/85 backdrop-blur"
+                    >
+                      已显影 · 81-wavelength
+                    </div>
                   )}
                   {effectiveView === "split3" && editLayer && (
                     <img
@@ -782,7 +824,10 @@ export function LightboxDarkroom({
                   )}
                 </>
               ) : (
-                <img src={media.thumb(layer.id, 1440)} alt="" className="h-full w-full object-contain" onLoad={(e) => setRatio(e.currentTarget.naturalWidth / e.currentTarget.naturalHeight)} />
+                <>
+                  <img src={media.thumb(layer.id, 1440)} alt="" className="h-full w-full object-contain" onLoad={(e) => setRatio(e.currentTarget.naturalWidth / e.currentTarget.naturalHeight)} />
+                  <FaceBoxes assetId={layer.id} readOnly={readOnly} onChanged={() => setDetectionsKey((k) => k + 1)} onToast={onToast} />
+                </>
               )}
             </div>
           )}
@@ -988,10 +1033,10 @@ export function LightboxDarkroom({
                 <ToolBtn busy={busy === "test_strip"} disabled={!onlineGpu} onClick={() => showSheet("test_strip")}>
                   <SunMedium className="h-3.5 w-3.5" /> Test Strip ±1 EV
                 </ToolBtn>
-                <ToolBtn busy={busy === "contact"} disabled={!onlineGpu} onClick={() => showSheet("contact")}>
+                <ToolBtn mutate busy={busy === "contact"} disabled={!onlineGpu} onClick={() => showSheet("contact")}>
                   <LayoutGrid className="h-3.5 w-3.5" /> All-Stock Sheet
                 </ToolBtn>
-                <ToolBtn busy={busy === "cube"} disabled={!onlineGpu} onClick={bakeCube}>
+                <ToolBtn mutate busy={busy === "cube"} disabled={!onlineGpu} onClick={bakeCube}>
                   <Download className="h-3.5 w-3.5" /> Bake .cube
                 </ToolBtn>
                 <ToolBtn
@@ -1003,6 +1048,17 @@ export function LightboxDarkroom({
                 >
                   <Copy className="h-3.5 w-3.5" /> Copy Recipe
                 </ToolBtn>
+                <ToolBtn
+                  onClick={() => {
+                    const url = recipeLink(layer.id, stages);
+                    navigator.clipboard
+                      ?.writeText(url)
+                      .then(() => onToast("Recipe link copied — opens this photo with exactly this film"))
+                      .catch(() => onToast(url));
+                  }}
+                >
+                  <Link2 className="h-3.5 w-3.5" /> Copy Recipe Link
+                </ToolBtn>
               </div>
             </div>
 
@@ -1010,7 +1066,7 @@ export function LightboxDarkroom({
               <button
                 disabled={busy === "vc" || !stack}
                 onClick={saveVirtualCopy}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/8 py-2.5 text-xs font-medium hover:bg-white/14 disabled:opacity-40"
+                className="mora-mutate inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/8 py-2.5 text-xs font-medium hover:bg-white/14 disabled:opacity-40"
               >
                 <Save className="h-3.5 w-3.5" />
                 {busy === "vc" ? "Saving…" : "Virtual Copy"}
@@ -1028,6 +1084,7 @@ export function LightboxDarkroom({
         ) : (
           <AssetInfoPanel
             asset={layer}
+            detectionsKey={detectionsKey}
             albums={albums}
             onPatch={patchMeta}
             onJumpToEntity={(eid) => {
@@ -1072,12 +1129,24 @@ export function LightboxDarkroom({
   }
 }
 
-function IconBtn({ children, onClick, title, active }: { children: React.ReactNode; onClick: () => void; title: string; active?: boolean }) {
+function IconBtn({
+  children,
+  onClick,
+  title,
+  active,
+  mutate,
+}: {
+  children: React.ReactNode;
+  onClick: () => void;
+  title: string;
+  active?: boolean;
+  mutate?: boolean;
+}) {
   return (
     <button
       onClick={onClick}
       title={title}
-      className={`rounded-lg p-2 transition ${active ? "text-[#FF6B63]" : "text-white/65 hover:bg-white/10 hover:text-white"}`}
+      className={`rounded-lg p-2 transition ${mutate ? "mora-mutate" : ""} ${active ? "text-[#FF6B63]" : "text-white/65 hover:bg-white/10 hover:text-white"}`}
     >
       {children}
     </button>
@@ -1106,12 +1175,24 @@ function MoveBtn({ children, onClick, disabled }: { children: React.ReactNode; o
   );
 }
 
-function ToolBtn({ children, onClick, busy, disabled }: { children: React.ReactNode; onClick: () => void; busy?: boolean; disabled?: boolean }) {
+function ToolBtn({
+  children,
+  onClick,
+  busy,
+  disabled,
+  mutate,
+}: {
+  children: React.ReactNode;
+  onClick: () => void;
+  busy?: boolean;
+  disabled?: boolean;
+  mutate?: boolean;
+}) {
   return (
     <button
       disabled={busy || disabled}
       onClick={onClick}
-      className={`inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/[0.05] px-2 py-2 text-[11px] text-white/80 transition hover:bg-white/12 disabled:opacity-35 ${busy ? "animate-pulse" : ""}`}
+      className={`${mutate ? "mora-mutate " : ""}inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/[0.05] px-2 py-2 text-[11px] text-white/80 transition hover:bg-white/12 disabled:opacity-35 ${busy ? "animate-pulse" : ""}`}
     >
       {children}
     </button>

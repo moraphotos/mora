@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Film, Heart, Search, Sparkles, X } from "lucide-react";
+import { Film, Heart, Search, X } from "lucide-react";
 import { Asset, SearchFacets, SearchHit, formatCamera } from "../types";
 
 interface ExploreSearchViewProps {
@@ -107,7 +107,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
           disabled={loading}
           className="inline-flex items-center gap-1.5 rounded-xl bg-[#4E60EC] px-4 py-2 text-xs font-medium text-white hover:bg-[#3f4fd6]"
         >
-          <Sparkles className="h-3.5 w-3.5" />
+          <Search className="h-3.5 w-3.5" />
           {loading ? "Searching…" : "Search"}
         </button>
       </form>

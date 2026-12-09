@@ -1,9 +1,14 @@
 # Build & dependencies
 /target
 /Cargo.lock
+/cloud/target
+/cloud/Cargo.lock
 **/node_modules
 /web/dist
 /web/.vite
+/site/dist
+/site/.vite
+/plugins/registry/dist
 *.tsbuildinfo
 **/.venv
 **/__pycache__

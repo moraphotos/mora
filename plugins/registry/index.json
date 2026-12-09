@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "name": "Mora Photos Plugin Index",
+  "homepage": "https://plugins.moraphotos.com",
+  "plugins": [
+    {
+      "id": "org.moraphotos.spektrafilm",
+      "name": "SpektraFilm",
+      "license": "GPL-3.0",
+      "status": "preview",
+      "version": "0.1.0",
+      "summary": {
+        "en": "81-wavelength optical film simulation: negative stock, print paper, halation and grain.",
+        "zh": "81 波长光学胶片模拟：负片、相纸、光晕与颗粒。"
+      },
+      "capabilities": [
+        "darkroom.pipeline"
+      ],
+      "source": "https://github.com/moraphotos/mora/tree/main/plugins/spektrafilm",
+      "upstream": "https://github.com/andreavolpato/spektrafilm"
+    },
+    {
+      "id": "org.moraphotos.cube-lut",
+      "name": "Cube LUT",
+      "license": "AGPL-3.0",
+      "status": "planned",
+      "summary": {
+        "en": "3D .cube LUT import, baked into WebGL strips for live preview.",
+        "zh": "导入 3D .cube LUT，烘焙为 WebGL 贴图用于实时预览。"
+      },
+      "source": null
+    },
+    {
+      "id": "org.moraphotos.film-frame",
+      "name": "Film Frame",
+      "license": "AGPL-3.0",
+      "status": "planned",
+      "summary": {
+        "en": "35mm sprocket borders, EXIF stamps and contact sheets.",
+        "zh": "35mm 齿孔边框、EXIF 数据印记与印样。"
+      },
+      "source": null
+    },
+    {
+      "id": "org.moraphotos.vlm-curator",
+      "name": "VLM Curator",
+      "license": "AGPL-3.0",
+      "status": "preview",
+      "version": "0.1.0",
+      "summary": {
+        "en": "Bring-your-own-key vision curation and AI assistant; proposals land in the Review Inbox.",
+        "zh": "自带密钥（BYOK）的视觉选片与 AI 助手，建议进入待审收件箱。"
+      },
+      "capabilities": [
+        "agent.workflow"
+      ],
+      "source": "https://github.com/moraphotos/mora/tree/main/plugins/vlm-curator"
+    },
+    {
+      "id": "org.moraphotos.vault-backup",
+      "name": "Vault Backup",
+      "license": "AGPL-3.0",
+      "status": "planned",
+      "summary": {
+        "en": "Self-hosted zero-knowledge backup to your own S3 or Glacier bucket, AES-256-GCM encrypted.",
+        "zh": "自托管零知识备份到你自己的 S3 / Glacier 存储桶，AES-256-GCM 加密。"
+      },
+      "source": null
+    },
+    {
+      "id": "org.moraphotos.link",
+      "name": "Link",
+      "license": "AGPL-3.0",
+      "status": "planned",
+      "summary": {
+        "en": "Self-hosted outbound WebSocket reverse tunnel for reaching your library away from home.",
+        "zh": "自托管的出站 WebSocket 反向隧道，出门在外也能访问家里的照片库。"
+      },
+      "source": null
+    }
+  ]
+}

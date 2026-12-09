@@ -3,18 +3,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::error::{MoraError, Result};
 use crate::models::{
-    Album, Asset, AssetDetection, AssetPatch, AuditEntry, ClaimJobsRequest, ComputeNode,
-    EntityCluster, FORBIDDEN_PLUGIN_SCOPES, Invite, Job, JobStatus, NewJob, NewReviewProposal,
-    PLUGIN_PROTOCOL_VERSION, PluginManifest, PluginRecord, ProposalStatus, Recipe, RecipeNode,
-    ReviewProposal, ScannedFile, SearchFacets, SharedLink, StackDetail, StackLayer, StackStats,
-    SystemStats, TimelineItem, TrashSummary, User, Vault, VaultKind, VaultMember, VaultRole,
-    WebhookEndpoint,
+    AiConfigRecord, Album, Asset, AssetDetection, AssetPatch, AuditEntry, BackupFile,
+    ClaimJobsRequest, ComputeNode, CurationRun, EntityCluster, FORBIDDEN_PLUGIN_SCOPES, Invite,
+    Job, JobStatus, MergeSuggestion, NewJob, NewReviewProposal, PLUGIN_PROTOCOL_VERSION,
+    PluginManifest, PluginRecord, ProposalStatus, Recipe, RecipeNode, ReviewProposal, ScannedFile,
+    SearchFacets, SharedLink, StackDetail, StackLayer, StackStats, SystemStats, TimelineItem,
+    TrashSummary, User, Vault, VaultKind, VaultMember, VaultRole, WebhookEndpoint,
 };
 use crate::stack::{self, COVER_ORDER_SQL, SOURCE_ORDER_SQL, StackInput};
 
@@ -273,6 +273,61 @@ CREATE TABLE IF NOT EXISTS invites (
     used_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS entity_exclusions (
+    detection_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    PRIMARY KEY (detection_id, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS ai_configs (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    model TEXT NOT NULL,
+    api_key_enc TEXT,
+    key_hint TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS curation_runs (
+    id TEXT PRIMARY KEY,
+    vault_id TEXT NOT NULL,
+    scope_json TEXT NOT NULL,
+    model TEXT NOT NULL,
+    reviewed_count INTEGER NOT NULL,
+    grid_count INTEGER NOT NULL,
+    estimated_usd REAL NOT NULL,
+    proposals_created INTEGER NOT NULL,
+    captions_updated INTEGER NOT NULL,
+    created_by_user_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cloud_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_backup_files (
+    file_key TEXT PRIMARY KEY,
+    vault_id TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    taken_at TEXT,
+    segments_json TEXT NOT NULL,
+    backed_up_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vault_backup_packs (
+    pack_id TEXT PRIMARY KEY,
+    plain_bytes INTEGER NOT NULL,
+    cipher_bytes INTEGER NOT NULL,
+    uploaded_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
     id TEXT PRIMARY KEY,
     actor_id TEXT NOT NULL,
@@ -293,7 +348,7 @@ const ASSET_SELECT_COLS: &str = "
     a.trash_reason, a.created_at,
     (a.recipe_id IS NOT NULL OR EXISTS(SELECT 1 FROM recipes r WHERE r.asset_id = a.id AND r.is_active = 1)) AS has_recipe,
     a.stack_id, a.stack_role, a.stack_pinned, a.file_size, a.file_mtime_ms, a.duration_ms,
-    a.trash_expires_at, a.recipe_id
+    a.trash_expires_at, a.recipe_id, a.aesthetic_score, a.ai_caption_generated
 ";
 
 /// `a` is the cover of its stack (among layers sharing its trash state).
@@ -358,6 +413,27 @@ impl MoraDb {
         Self::init_conn(conn)
     }
 
+    /// Read-only snapshot (public demo): no WAL pragma, no migrations, no writes.
+    pub fn open_readonly<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Fold the WAL into the main file and switch to rollback journaling so the
+    /// file can be mounted read-only without `-wal` / `-shm` siblings.
+    pub fn prepare_readonly_snapshot(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        conn.query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))?;
+        Ok(())
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(conn)
@@ -401,6 +477,10 @@ impl MoraDb {
             "ALTER TABLE recipes ADD COLUMN stages_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE recipes ADD COLUMN grain_seed INTEGER NOT NULL DEFAULT 42",
             "ALTER TABLE plugins ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'",
+            // v0.5: VLM curator, manual People & Pets corrections
+            "ALTER TABLE assets ADD COLUMN aesthetic_score REAL",
+            "ALTER TABLE assets ADD COLUMN ai_caption_generated INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE asset_detections ADD COLUMN manual_lock INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -1147,14 +1227,32 @@ impl MoraDb {
         actor_user_id: &str,
     ) -> Result<Asset> {
         let conn = self.conn.lock().unwrap();
-        let mut source = Self::get_asset_inner(&conn, source_asset_id)?;
+        Self::create_virtual_copy_inner(
+            &conn,
+            source_asset_id,
+            name,
+            stages,
+            grain_seed,
+            actor_user_id,
+        )
+    }
+
+    fn create_virtual_copy_inner(
+        conn: &Connection,
+        source_asset_id: &str,
+        name: &str,
+        stages: Value,
+        grain_seed: i64,
+        actor_user_id: &str,
+    ) -> Result<Asset> {
+        let mut source = Self::get_asset_inner(conn, source_asset_id)?;
         if source.stack_role == "recipe" {
             // Copy of a copy: develop from the same physical source
             let rid = source.recipe_id.clone().unwrap_or_default();
-            let src_id = Self::get_recipe_inner(&conn, &rid)?.asset_id;
-            source = Self::get_asset_inner(&conn, &src_id)?;
+            let src_id = Self::get_recipe_inner(conn, &rid)?.asset_id;
+            source = Self::get_asset_inner(conn, &src_id)?;
         }
-        Self::require_role(&conn, &source.vault_id, actor_user_id, |r| {
+        Self::require_role(conn, &source.vault_id, actor_user_id, |r| {
             r.can_edit_metadata()
         })?;
         let now = Utc::now().to_rfc3339();
@@ -1185,17 +1283,17 @@ impl MoraDb {
                FROM assets WHERE id = ?6",
             params![id, actor_user_id, now, recipe_id, name, source.id],
         )?;
-        Self::sync_asset_fts(&conn, &id)?;
+        Self::sync_asset_fts(conn, &id)?;
         Self::write_audit(
-            &conn,
+            conn,
             actor_user_id,
             "asset.virtual_copy",
             "asset",
             &id,
             json!({ "source_asset_id": source.id, "recipe_id": recipe_id, "name": name }),
         )?;
-        let asset = Self::get_asset_inner(&conn, &id)?;
-        Ok(Self::hydrate_assets(&conn, vec![asset])?.remove(0))
+        let asset = Self::get_asset_inner(conn, &id)?;
+        Ok(Self::hydrate_assets(conn, vec![asset])?.remove(0))
     }
 
     /// Resolve the physical asset behind a layer (virtual copies -> their source).
@@ -1397,8 +1495,9 @@ impl MoraDb {
             )?;
         }
         if let Some(caption) = patch.caption {
+            // A human edit is no longer the curator's to overwrite.
             conn.execute(
-                "UPDATE assets SET caption = ?1 WHERE id = ?2",
+                "UPDATE assets SET caption = ?1, ai_caption_generated = 0 WHERE id = ?2",
                 params![caption, asset_id],
             )?;
         }
@@ -1504,6 +1603,8 @@ impl MoraDb {
                 .get::<_, Option<String>>(35)?
                 .map(|s| Self::parse_ts(&s)),
             recipe_id: row.get(36)?,
+            aesthetic_score: row.get(37)?,
+            ai_caption_generated: row.get::<_, i64>(38)? != 0,
             trip_folder: String::new(),
             stack_count: 1,
             has_raw: false,
@@ -1903,6 +2004,7 @@ impl MoraDb {
                 label: label.clone(),
                 bbox: *bbox,
                 confidence: *conf,
+                manual_lock: false,
                 created_at: Utc::now(),
             });
         }
@@ -2061,7 +2163,8 @@ impl MoraDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT d.id, d.asset_id, d.entity_id, e.name, d.kind, d.label,
-                    d.bbox_x1, d.bbox_y1, d.bbox_x2, d.bbox_y2, d.confidence, d.created_at
+                    d.bbox_x1, d.bbox_y1, d.bbox_x2, d.bbox_y2, d.confidence, d.created_at,
+                    d.manual_lock
              FROM asset_detections d
              LEFT JOIN entities e ON e.id = d.entity_id
              WHERE d.asset_id = ?1
@@ -2078,6 +2181,7 @@ impl MoraDb {
                     label: r.get(5)?,
                     bbox: [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?],
                     confidence: r.get(10)?,
+                    manual_lock: r.get::<_, i64>(12)? != 0,
                     created_at: Self::parse_ts(&r.get::<_, String>(11)?),
                 })
             })?
@@ -2089,7 +2193,8 @@ impl MoraDb {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
             "SELECT d.id, d.asset_id, d.entity_id, e.name, d.kind, d.label,
-                    d.bbox_x1, d.bbox_y1, d.bbox_x2, d.bbox_y2, d.confidence, d.created_at
+                    d.bbox_x1, d.bbox_y1, d.bbox_x2, d.bbox_y2, d.confidence, d.created_at,
+                    d.manual_lock
              FROM asset_detections d
              LEFT JOIN entities e ON e.id = d.entity_id
              WHERE d.id = ?1",
@@ -2104,6 +2209,7 @@ impl MoraDb {
                     label: r.get(5)?,
                     bbox: [r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?],
                     confidence: r.get(10)?,
+                    manual_lock: r.get::<_, i64>(12)? != 0,
                     created_at: Self::parse_ts(&r.get::<_, String>(11)?),
                 })
             },
@@ -2411,9 +2517,10 @@ impl MoraDb {
         }
 
         let now = Utc::now().to_rfc3339();
+        let tx = conn.unchecked_transaction()?;
         let mut created_or_updated = Vec::new();
         for ((vid, folder_name), asset_ids) in groups {
-            let existing: Option<String> = conn
+            let existing: Option<String> = tx
                 .query_row(
                     "SELECT id FROM albums WHERE title = ?1 AND vault_id = ?2",
                     params![folder_name, vid],
@@ -2422,16 +2529,16 @@ impl MoraDb {
                 .optional()?;
 
             let alb_id = if let Some(eid) = existing {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at) VALUES (?1, ?2, ?3)",
+                )?;
                 for aid in &asset_ids {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at) VALUES (?1, ?2, ?3)",
-                        params![eid, aid, now],
-                    );
+                    let _ = ins.execute(params![eid, aid, now]);
                 }
                 eid
             } else {
                 let alb = Self::create_album_inner(
-                    &conn,
+                    &tx,
                     &folder_name,
                     "Auto-organized from vault folder",
                     Some(vid),
@@ -2440,8 +2547,9 @@ impl MoraDb {
                 )?;
                 alb.id
             };
-            created_or_updated.push(Self::get_album_inner(&conn, &alb_id)?);
+            created_or_updated.push(Self::get_album_inner(&tx, &alb_id)?);
         }
+        tx.commit()?;
         Ok(created_or_updated)
     }
 
@@ -3217,7 +3325,8 @@ impl MoraDb {
         actor_user_id: &str,
         approve: bool,
     ) -> Result<ReviewProposal> {
-        let conn = self.conn.lock().unwrap();
+        let mut guard = self.conn.lock().unwrap();
+        let conn = guard.transaction()?;
         let proposal = Self::get_proposal_inner(&conn, proposal_id)?;
         let role = Self::get_member_role_inner(&conn, &proposal.vault_id, actor_user_id)?
             .ok_or_else(|| MoraError::Forbidden("actor is not a member of vault".to_string()))?;
@@ -3308,6 +3417,69 @@ impl MoraDb {
                         &proposal.target_asset_ids,
                     );
                 }
+                "keep_or_drop" => {
+                    // Red-circle contact sheet: trash every dropped frame's whole stack.
+                    let drop_ids = Self::json_ids(&proposal.payload, "drop_ids");
+                    let ids = Self::expand_scope(&conn, &drop_ids, &[], "stack", false)?;
+                    for id in &ids {
+                        Self::trash_asset_inner(
+                            &conn,
+                            id,
+                            actor_user_id,
+                            Some(format!("Red-circle cull: {}", proposal.rationale)),
+                        )?;
+                    }
+                }
+                "story_album" => {
+                    let p = &proposal.payload;
+                    let ids = Self::json_ids(p, "asset_ids");
+                    let title = p
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("AI Story");
+                    let album = Self::create_album_inner(
+                        &conn,
+                        title,
+                        p.get("rationale")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&proposal.rationale),
+                        Some(proposal.vault_id.clone()),
+                        actor_user_id,
+                        &ids,
+                    )?;
+                    if let Some(cover) = p.get("cover_asset_id").and_then(|v| v.as_str()) {
+                        conn.execute(
+                            "UPDATE albums SET cover_asset_id = ?1 WHERE id = ?2",
+                            params![cover, album.id],
+                        )?;
+                    }
+                }
+                "film_recommendation" => {
+                    // Load the roll: one virtual copy per stack, developed on the stack's source.
+                    let stock = proposal
+                        .payload
+                        .get("stock")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("kodak_portra_400");
+                    let stages =
+                        json!([{ "plugin": "spektrafilm", "params": { "film_stock": stock } }]);
+                    let name = format!("AI Roll · {stock}");
+                    for aid in &proposal.target_asset_ids {
+                        let stack_id = Self::get_asset_inner(&conn, aid)?.stack_id;
+                        if let Some(src) =
+                            Self::stack_pick_inner(&conn, &stack_id, SOURCE_ORDER_SQL, false)?
+                        {
+                            Self::create_virtual_copy_inner(
+                                &conn,
+                                &src,
+                                &name,
+                                stages.clone(),
+                                42,
+                                actor_user_id,
+                            )?;
+                        }
+                    }
+                }
                 "suggest_trash" => {
                     for aid in &proposal.target_asset_ids {
                         let _ = Self::trash_asset_inner(
@@ -3349,7 +3521,20 @@ impl MoraDb {
                 "target_asset_ids": proposal.target_asset_ids
             }),
         )?;
-        Self::get_proposal_inner(&conn, proposal_id)
+        let resolved = Self::get_proposal_inner(&conn, proposal_id)?;
+        conn.commit()?;
+        Ok(resolved)
+    }
+
+    fn json_ids(v: &Value, key: &str) -> Vec<String> {
+        v.get(key)
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn get_proposal_inner(conn: &Connection, id: &str) -> Result<ReviewProposal> {
@@ -3809,6 +3994,605 @@ impl MoraDb {
     }
 }
 
+// ---------------------------------------------------------------------------
+// v0.5: settings, BYOK AI, curator, People & Pets corrections, Vault backup index
+// ---------------------------------------------------------------------------
+
+/// A physical original eligible for the encrypted Vault backup.
+#[derive(Debug, Clone)]
+pub struct BackupCandidate {
+    pub vault_id: String,
+    pub root_path: String,
+    pub rel_path: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub taken_at: Option<String>,
+}
+
+impl BackupCandidate {
+    pub fn file_key(&self) -> String {
+        format!("{}/{}", self.vault_id, self.rel_path)
+    }
+}
+
+impl MoraDb {
+    pub fn get_setting(&self, key: &str) -> Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM cloud_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn put_setting(&self, key: &str, value: &Value) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO cloud_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            params![key, serde_json::to_string(value)?, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM cloud_settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn get_ai_config(&self) -> Result<Option<AiConfigRecord>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT provider, base_url, model, api_key_enc, key_hint, updated_at
+                 FROM ai_configs WHERE id = 'default'",
+                [],
+                |r| {
+                    Ok(AiConfigRecord {
+                        provider: r.get(0)?,
+                        base_url: r.get(1)?,
+                        model: r.get(2)?,
+                        api_key_enc: r.get(3)?,
+                        key_hint: r.get(4)?,
+                        updated_at: Self::parse_ts(&r.get::<_, String>(5)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn put_ai_config(&self, cfg: &AiConfigRecord) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO ai_configs (id, provider, base_url, model, api_key_enc, key_hint, updated_at)
+             VALUES ('default', ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET provider = excluded.provider, base_url = excluded.base_url,
+                model = excluded.model, api_key_enc = excluded.api_key_enc,
+                key_hint = excluded.key_hint, updated_at = excluded.updated_at",
+            params![
+                cfg.provider,
+                cfg.base_url,
+                cfg.model,
+                cfg.api_key_enc,
+                cfg.key_hint,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_curation_run(&self, run: &CurationRun) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO curation_runs (id, vault_id, scope_json, model, reviewed_count, grid_count,
+                estimated_usd, proposals_created, captions_updated, created_by_user_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                run.id,
+                run.vault_id,
+                serde_json::to_string(&run.scope)?,
+                run.model,
+                run.reviewed_count,
+                run.grid_count,
+                run.estimated_usd,
+                run.proposals_created,
+                run.captions_updated,
+                run.created_by_user_id,
+                run.created_at.to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Write curator output straight onto a cover. Reversible: tags carry
+    /// `source = 'ai'`, and a human-written caption is never overwritten.
+    pub fn apply_ai_annotation(
+        &self,
+        asset_id: &str,
+        caption: &str,
+        tags: &[String],
+        aesthetic_score: f64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE assets SET aesthetic_score = ?1,
+                caption = CASE WHEN caption = '' OR ai_caption_generated = 1 THEN ?2 ELSE caption END,
+                ai_caption_generated = CASE WHEN caption = '' OR ai_caption_generated = 1 THEN 1 ELSE 0 END
+             WHERE id = ?3",
+            params![aesthetic_score, caption, asset_id],
+        )?;
+        conn.execute(
+            "DELETE FROM asset_tags WHERE asset_id = ?1 AND source = 'ai'",
+            params![asset_id],
+        )?;
+        Self::add_asset_tags_inner(&conn, asset_id, tags, "ai")?;
+        Ok(n > 0)
+    }
+
+    // ---- People & Pets -----------------------------------------------------
+
+    /// Re-cluster unlocked detections of `kind` at a new cosine threshold.
+    /// Locked detections seed their entities; exclusions are never violated;
+    /// clusters keep the id (and so the name) of their majority old entity.
+    pub fn recluster_entities(&self, kind: &str, threshold: f32) -> Result<Vec<EntityCluster>> {
+        struct Det {
+            id: String,
+            entity_id: Option<String>,
+            label: String,
+            confidence: f64,
+            emb: Vec<f32>,
+            locked: bool,
+        }
+        struct Cluster {
+            entity_id: Option<String>,
+            label: String,
+            sum: Vec<f32>,
+            members: Vec<usize>,
+            /// Prior entities of its members, and entities its members are excluded from.
+            entities: HashSet<String>,
+            excluded: HashSet<String>,
+        }
+        {
+            let mut guard = self.conn.lock().unwrap();
+            let tx = guard.transaction()?;
+            let mut dets: Vec<Det> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, entity_id, label, confidence, embedding_blob, manual_lock
+                     FROM asset_detections WHERE kind = ?1 AND embedding_blob IS NOT NULL",
+                )?;
+                stmt.query_map(params![kind], |r| {
+                    Ok(Det {
+                        id: r.get(0)?,
+                        entity_id: r.get(1)?,
+                        label: r.get(2)?,
+                        confidence: r.get(3)?,
+                        emb: bytes_to_f32_vec(&r.get::<_, Vec<u8>>(4)?),
+                        locked: r.get::<_, i64>(5)? != 0,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?
+            };
+            let mut exclusions: HashMap<String, HashSet<String>> = HashMap::new();
+            {
+                let mut stmt =
+                    tx.prepare("SELECT detection_id, entity_id FROM entity_exclusions")?;
+                for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+                    let (d, e) = row?;
+                    exclusions.entry(d).or_default().insert(e);
+                }
+            }
+            let none = HashSet::new();
+            let excl = |d: &Det| exclusions.get(&d.id).unwrap_or(&none);
+            dets.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+
+            let add = |c: &mut Cluster, i: usize, d: &Det| {
+                if c.sum.len() != d.emb.len() {
+                    c.sum = vec![0.0; d.emb.len()];
+                }
+                for (s, x) in c.sum.iter_mut().zip(&d.emb) {
+                    *s += x;
+                }
+                c.members.push(i);
+                c.entities.extend(d.entity_id.clone());
+                c.excluded.extend(excl(d).iter().cloned());
+            };
+            let fresh = |entity_id: Option<String>, label: &str| Cluster {
+                entity_id,
+                label: label.to_string(),
+                sum: Vec::new(),
+                members: Vec::new(),
+                entities: HashSet::new(),
+                excluded: HashSet::new(),
+            };
+            let mut clusters: Vec<Cluster> = Vec::new();
+            for (i, d) in dets.iter().enumerate().filter(|(_, d)| d.locked) {
+                let Some(eid) = &d.entity_id else { continue };
+                let idx = match clusters
+                    .iter()
+                    .position(|c| c.entity_id.as_ref() == Some(eid))
+                {
+                    Some(idx) => idx,
+                    None => {
+                        clusters.push(fresh(Some(eid.clone()), &d.label));
+                        clusters.len() - 1
+                    }
+                };
+                add(&mut clusters[idx], i, d);
+            }
+            for (i, d) in dets.iter().enumerate().filter(|(_, d)| !d.locked) {
+                // Never group a box with anyone it was ruled out from, either way round.
+                let best = clusters
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.label == d.label)
+                    .filter(|(_, c)| excl(d).is_disjoint(&c.entities))
+                    .filter(|(_, c)| d.entity_id.as_ref().is_none_or(|e| !c.excluded.contains(e)))
+                    .map(|(ci, c)| (ci, cosine_similarity(&d.emb, &c.sum)))
+                    .filter(|(_, sim)| *sim >= threshold)
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                match best {
+                    Some((ci, _)) => add(&mut clusters[ci], i, d),
+                    None => {
+                        let mut c = fresh(None, &d.label);
+                        add(&mut c, i, d);
+                        clusters.push(c);
+                    }
+                }
+            }
+
+            // Reuse old entity ids by majority vote, biggest clusters first.
+            let mut claimed: HashSet<String> = clusters
+                .iter()
+                .filter_map(|c| c.entity_id.clone())
+                .collect();
+            let mut order: Vec<usize> = (0..clusters.len()).collect();
+            order.sort_by_key(|&ci| std::cmp::Reverse(clusters[ci].members.len()));
+            let now = Utc::now().to_rfc3339();
+            for ci in order {
+                let c = &clusters[ci];
+                let eid = match &c.entity_id {
+                    Some(e) => e.clone(),
+                    None => {
+                        let mut votes: HashMap<&str, usize> = HashMap::new();
+                        for &m in &c.members {
+                            if let Some(e) = dets[m].entity_id.as_deref() {
+                                *votes.entry(e).or_default() += 1;
+                            }
+                        }
+                        let mut ranked: Vec<(&str, usize)> = votes.into_iter().collect();
+                        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+                        let reuse = ranked
+                            .into_iter()
+                            .map(|(e, _)| e)
+                            .find(|e| !claimed.contains(*e) && !c.excluded.contains(*e));
+                        match reuse {
+                            Some(e) => e.to_string(),
+                            None => {
+                                let id = Self::new_id(if kind == "person" { "per" } else { "pet" });
+                                tx.execute(
+                                    "INSERT INTO entities (id, kind, species, name, hidden, created_at)
+                                     VALUES (?1, ?2, ?3, NULL, 0, ?4)",
+                                    params![id, kind, c.label, now],
+                                )?;
+                                id
+                            }
+                        }
+                    }
+                };
+                claimed.insert(eid.clone());
+                let cover = c
+                    .members
+                    .iter()
+                    .map(|&m| &dets[m])
+                    .max_by(|a, b| a.confidence.total_cmp(&b.confidence))
+                    .map(|d| d.id.clone());
+                tx.execute(
+                    "UPDATE entities SET centroid_blob = ?1, cover_detection_id = ?2 WHERE id = ?3",
+                    params![f32_slice_to_bytes(&c.sum), cover, eid],
+                )?;
+                for &m in c.members.iter().filter(|&&m| !dets[m].locked) {
+                    tx.execute(
+                        "UPDATE asset_detections SET entity_id = ?1 WHERE id = ?2",
+                        params![eid, dets[m].id],
+                    )?;
+                }
+            }
+            tx.execute(
+                "DELETE FROM entities WHERE kind = ?1 AND name IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM asset_detections d WHERE d.entity_id = entities.id)",
+                params![kind],
+            )?;
+            tx.commit()?;
+        }
+        self.list_entities(Some(kind))
+    }
+
+    /// Top same-kind entity pairs by centroid similarity (mean of member embeddings).
+    pub fn entity_merge_suggestions(
+        &self,
+        kind: &str,
+        min_similarity: f32,
+        limit: usize,
+    ) -> Result<Vec<MergeSuggestion>> {
+        let entities = self.list_entities(Some(kind))?;
+        let mut sums: HashMap<String, Vec<f32>> = HashMap::new();
+        {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT entity_id, embedding_blob FROM asset_detections
+                 WHERE kind = ?1 AND entity_id IS NOT NULL AND embedding_blob IS NOT NULL",
+            )?;
+            for row in stmt.query_map(params![kind], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })? {
+                let (eid, blob) = row?;
+                let emb = bytes_to_f32_vec(&blob);
+                let sum = sums.entry(eid).or_insert_with(|| vec![0.0; emb.len()]);
+                if sum.len() == emb.len() {
+                    for (s, x) in sum.iter_mut().zip(&emb) {
+                        *s += x;
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (i, a) in entities.iter().enumerate() {
+            for b in &entities[i + 1..] {
+                if a.species != b.species {
+                    continue;
+                }
+                let (Some(ca), Some(cb)) = (sums.get(&a.id), sums.get(&b.id)) else {
+                    continue;
+                };
+                let similarity = cosine_similarity(ca, cb);
+                if similarity >= min_similarity {
+                    out.push(MergeSuggestion {
+                        entity_a: a.clone(),
+                        entity_b: b.clone(),
+                        similarity,
+                    });
+                }
+            }
+        }
+        out.sort_by(|x, y| y.similarity.total_cmp(&x.similarity));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Lightbox correction of one detection box. Assigning (by id or by name)
+    /// locks it against re-clustering; `exclude_entity_id` records "not this
+    /// one" and detaches it if it was there.
+    pub fn patch_detection(
+        &self,
+        detection_id: &str,
+        entity_id: Option<String>,
+        new_name: Option<String>,
+        exclude_entity_id: Option<String>,
+    ) -> Result<AssetDetection> {
+        {
+            let mut guard = self.conn.lock().unwrap();
+            let tx = guard.transaction()?;
+            let (kind, label, current, emb): (String, String, Option<String>, Option<Vec<u8>>) = tx
+                .query_row(
+                    "SELECT kind, label, entity_id, embedding_blob FROM asset_detections WHERE id = ?1",
+                    params![detection_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?
+                .ok_or_else(|| MoraError::NotFound(format!("detection {detection_id}")))?;
+
+            if let Some(ex) = &exclude_entity_id {
+                tx.execute(
+                    "INSERT OR IGNORE INTO entity_exclusions (detection_id, entity_id) VALUES (?1, ?2)",
+                    params![detection_id, ex],
+                )?;
+                if current.as_deref() == Some(ex.as_str()) {
+                    tx.execute(
+                        "UPDATE asset_detections SET entity_id = NULL, manual_lock = 0 WHERE id = ?1",
+                        params![detection_id],
+                    )?;
+                }
+            }
+
+            let target = match (entity_id, new_name.map(|n| n.trim().to_string())) {
+                (Some(eid), _) => {
+                    let ekind: String = tx
+                        .query_row(
+                            "SELECT kind FROM entities WHERE id = ?1",
+                            params![eid],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .ok_or_else(|| MoraError::NotFound(format!("entity {eid}")))?;
+                    if ekind != kind {
+                        return Err(MoraError::BadRequest(format!(
+                            "cannot put a {kind} detection into a {ekind} entity"
+                        )));
+                    }
+                    Some(eid)
+                }
+                (None, Some(name)) if !name.is_empty() => {
+                    let existing: Option<String> = tx
+                        .query_row(
+                            "SELECT id FROM entities WHERE kind = ?1 AND LOWER(name) = LOWER(?2)
+                             ORDER BY created_at ASC LIMIT 1",
+                            params![kind, name],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    Some(match existing {
+                        Some(id) => id,
+                        None => {
+                            let id = Self::new_id(if kind == "person" { "per" } else { "pet" });
+                            tx.execute(
+                                "INSERT INTO entities (id, kind, species, name, cover_detection_id,
+                                    centroid_blob, hidden, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+                                params![
+                                    id,
+                                    kind,
+                                    label,
+                                    name,
+                                    detection_id,
+                                    emb,
+                                    Utc::now().to_rfc3339()
+                                ],
+                            )?;
+                            id
+                        }
+                    })
+                }
+                _ => None,
+            };
+            if let Some(t) = &target {
+                tx.execute(
+                    "UPDATE asset_detections SET entity_id = ?1, manual_lock = 1 WHERE id = ?2",
+                    params![t, detection_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM entity_exclusions WHERE detection_id = ?1 AND entity_id = ?2",
+                    params![detection_id, t],
+                )?;
+            }
+            if target.as_ref() != current.as_ref() {
+                // The old cluster must not keep this box as its avatar.
+                tx.execute(
+                    "UPDATE entities SET cover_detection_id = (
+                        SELECT d.id FROM asset_detections d WHERE d.entity_id = entities.id
+                        ORDER BY d.confidence DESC LIMIT 1)
+                     WHERE cover_detection_id = ?1 AND id IS NOT ?2",
+                    params![detection_id, target],
+                )?;
+            }
+            tx.commit()?;
+        }
+        self.get_detection(detection_id)
+    }
+
+    // ---- Mora Vault backup index -------------------------------------------
+
+    /// Live physical originals (never virtual copies or caches) in rooted vaults.
+    pub fn backup_candidates(&self) -> Result<Vec<BackupCandidate>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT a.vault_id, v.root_path, a.rel_path, a.file_size, a.file_mtime_ms, a.taken_at
+             FROM assets a JOIN vaults v ON v.id = a.vault_id
+             WHERE a.stack_role != 'recipe' AND a.trashed_at IS NULL AND v.root_path IS NOT NULL
+             ORDER BY COALESCE(a.taken_at, a.created_at) ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(BackupCandidate {
+                    vault_id: r.get(0)?,
+                    root_path: r.get(1)?,
+                    rel_path: r.get(2)?,
+                    size: r.get(3)?,
+                    mtime_ms: r.get(4)?,
+                    taken_at: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// `file_key -> (size, mtime_ms)` of everything already backed up.
+    pub fn backup_index(&self) -> Result<HashMap<String, (i64, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT file_key, size, mtime_ms FROM vault_backup_files")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn backup_files(&self) -> Result<Vec<BackupFile>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT vault_id, rel_path, size, mtime_ms, sha256, taken_at, segments_json
+             FROM vault_backup_files ORDER BY file_key",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(BackupFile {
+                    vault_id: r.get(0)?,
+                    rel_path: r.get(1)?,
+                    size: r.get(2)?,
+                    mtime_ms: r.get(3)?,
+                    sha256: r.get(4)?,
+                    taken_at: r.get(5)?,
+                    segments: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or(Value::Null),
+                })
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record a finished sync (called only after the manifest landed remotely).
+    /// `packs`: `(pack_id_hex, plain_bytes, cipher_bytes)`.
+    pub fn commit_backup(&self, files: &[BackupFile], packs: &[(String, i64, i64)]) -> Result<()> {
+        let mut guard = self.conn.lock().unwrap();
+        let tx = guard.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        for (pack_id, plain, cipher) in packs {
+            tx.execute(
+                "INSERT OR REPLACE INTO vault_backup_packs (pack_id, plain_bytes, cipher_bytes, uploaded_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![pack_id, plain, cipher, now],
+            )?;
+        }
+        for f in files {
+            tx.execute(
+                "INSERT OR REPLACE INTO vault_backup_files (file_key, vault_id, rel_path, size,
+                    mtime_ms, sha256, taken_at, segments_json, backed_up_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    format!("{}/{}", f.vault_id, f.rel_path),
+                    f.vault_id,
+                    f.rel_path,
+                    f.size,
+                    f.mtime_ms,
+                    f.sha256,
+                    f.taken_at,
+                    serde_json::to_string(&f.segments)?,
+                    now
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// `{ files, plain_bytes, packs, encrypted_bytes, first_year, last_year }`
+    pub fn backup_stats(&self) -> Result<Value> {
+        let conn = self.conn.lock().unwrap();
+        let (files, plain, first, last): (i64, i64, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(size), 0),
+                        MIN(substr(taken_at, 1, 4)), MAX(substr(taken_at, 1, 4))
+                 FROM vault_backup_files",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let (packs, cipher): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(cipher_bytes), 0) FROM vault_backup_packs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(json!({
+            "files": files,
+            "plain_bytes": plain,
+            "packs": packs,
+            "encrypted_bytes": cipher,
+            "first_year": first,
+            "last_year": last,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4076,5 +4860,194 @@ mod tests {
         );
         let tok = db.create_session(&partner.id, None, 1).unwrap();
         assert_eq!(db.session_user(&tok).unwrap().unwrap().id, partner.id);
+    }
+
+    fn face(db: &MoraDb, asset_id: &str, emb: Vec<f32>) -> String {
+        db.store_vision_result(
+            asset_id,
+            "siglip2",
+            &[],
+            "",
+            None,
+            None,
+            false,
+            &[],
+            &[(
+                "person".into(),
+                "human".into(),
+                [0.1, 0.1, 0.4, 0.4],
+                0.9,
+                emb,
+            )],
+        )
+        .unwrap()
+        .remove(0)
+        .id
+    }
+
+    fn photo(db: &MoraDb, vault: &str, owner: &str, path: &str) -> Asset {
+        db.insert_asset(vault, owner, path, "image/jpeg", None, None, None, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn read_only_snapshot_serves_reads_and_refuses_writes() {
+        let dir = std::env::temp_dir().join(format!("mora-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mora.db");
+        {
+            let db = MoraDb::open(&path).unwrap();
+            db.create_user("a@example.com", "A").unwrap();
+            db.prepare_readonly_snapshot().unwrap();
+        }
+        assert!(!dir.join("mora.db-wal").exists());
+        let ro = MoraDb::open_readonly(&path).unwrap();
+        assert_eq!(ro.list_users().unwrap().len(), 1);
+        assert!(ro.create_user("b@example.com", "B").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recluster_respects_locks_exclusions_and_keeps_names() {
+        let db = MoraDb::open_in_memory().unwrap();
+        let owner = db.create_user("o@example.com", "O").unwrap();
+        let v = db
+            .create_vault("F", VaultKind::Shared, &owner.id, None, false)
+            .unwrap();
+        let ids: Vec<String> = (0..4)
+            .map(|i| photo(&db, &v.id, &owner.id, &format!("t/{i}.jpg")).id)
+            .collect();
+        let d1 = face(&db, &ids[0], vec![1.0, 0.0, 0.0, 0.0]);
+        let d2 = face(&db, &ids[1], vec![0.9, 0.1, 0.0, 0.0]);
+        let d3 = face(&db, &ids[2], vec![0.0, 1.0, 0.0, 0.0]);
+        let _d4 = face(&db, &ids[3], vec![0.05, 0.95, 0.0, 0.0]);
+        let alice = db.get_detection(&d1).unwrap().entity_id.unwrap();
+        assert_eq!(
+            db.get_detection(&d2).unwrap().entity_id.as_ref(),
+            Some(&alice)
+        );
+        db.rename_entity(&alice, Some("Alice".into()), None)
+            .unwrap();
+
+        // "Not Alice": detached, and re-clustering never puts it back.
+        let det = db
+            .patch_detection(&d2, None, None, Some(alice.clone()))
+            .unwrap();
+        assert!(det.entity_id.is_none() && !det.manual_lock);
+        let people = db.recluster_entities("person", 0.6).unwrap();
+        assert!(
+            people
+                .iter()
+                .any(|e| e.id == alice && e.name.as_deref() == Some("Alice"))
+        );
+        assert_ne!(
+            db.get_detection(&d2).unwrap().entity_id,
+            Some(alice.clone())
+        );
+
+        // Naming a box "alice" (any case) joins the existing entity and locks it.
+        let det = db
+            .patch_detection(&d3, None, Some("alice".into()), None)
+            .unwrap();
+        assert_eq!(det.entity_id.as_ref(), Some(&alice));
+        assert!(det.manual_lock);
+        // A strict threshold splits unlocked look-alikes but never moves the locked box.
+        let people = db.recluster_entities("person", 0.95).unwrap();
+        assert_eq!(
+            db.get_detection(&d3).unwrap().entity_id,
+            Some(alice.clone())
+        );
+        assert!(
+            people
+                .iter()
+                .any(|e| e.id == alice && e.name.as_deref() == Some("Alice"))
+        );
+        assert!(db.get_detection(&d1).unwrap().entity_id.is_some());
+
+        let pairs = db.entity_merge_suggestions("person", -1.0, 10).unwrap();
+        assert!(pairs.windows(2).all(|w| w[0].similarity >= w[1].similarity));
+        assert!(pairs.iter().all(|p| p.entity_a.id != p.entity_b.id));
+    }
+
+    #[test]
+    fn curator_proposals_execute_on_approve_and_captions_stay_human() {
+        let db = MoraDb::open_in_memory().unwrap();
+        let owner = db.create_user("o@example.com", "O").unwrap();
+        let v = db
+            .create_vault("F", VaultKind::Shared, &owner.id, None, false)
+            .unwrap();
+        let a1 = photo(&db, &v.id, &owner.id, "Albums/2024NZ/1.jpg");
+        let a2 = photo(&db, &v.id, &owner.id, "Albums/2024NZ/2.jpg");
+        let a3 = photo(&db, &v.id, &owner.id, "Albums/2024NZ/3.jpg");
+        let propose = |kind: &str, targets: Vec<String>, payload: Value| {
+            let p = db
+                .create_proposal(NewReviewProposal {
+                    vault_id: v.id.clone(),
+                    kind: kind.into(),
+                    target_asset_ids: targets,
+                    payload,
+                    rationale: "r".into(),
+                    confidence: None,
+                    created_by_plugin_id: "org.moraphotos.vlm-curator".into(),
+                })
+                .unwrap();
+            db.resolve_proposal(&p.id, &owner.id, true).unwrap()
+        };
+
+        propose(
+            "keep_or_drop",
+            vec![a3.id.clone()],
+            json!({ "drop_ids": [a3.id] }),
+        );
+        assert!(db.get_asset(&a3.id).unwrap().trashed_at.is_some());
+
+        propose(
+            "story_album",
+            vec![a1.id.clone(), a2.id.clone()],
+            json!({ "title": "Aotearoa", "cover_asset_id": a2.id, "asset_ids": [a1.id, a2.id] }),
+        );
+        let album = db
+            .list_albums()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "Aotearoa")
+            .unwrap();
+        assert_eq!(album.asset_count, 2);
+        assert_eq!(album.cover_asset_id.as_deref(), Some(a2.id.as_str()));
+
+        propose(
+            "film_recommendation",
+            vec![a1.id.clone()],
+            json!({ "stock": "kodak_gold_200", "alternatives": [] }),
+        );
+        let copies: Vec<Asset> = db
+            .list_vault_assets(&v.id, false, false)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.stack_role == "recipe")
+            .collect();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].stack_id, a1.stack_id);
+
+        // AI captions land directly, but never over a human one.
+        db.apply_ai_annotation(&a1.id, "Lake at dawn", &["lake".into()], 8.5)
+            .unwrap();
+        let got = db.get_asset(&a1.id).unwrap();
+        assert!(got.ai_caption_generated && got.caption == "Lake at dawn");
+        assert_eq!(got.aesthetic_score, Some(8.5));
+        assert!(got.tags.contains(&"lake".to_string()));
+        db.patch_asset(
+            &a1.id,
+            &owner.id,
+            AssetPatch {
+                caption: Some("Our first morning".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        db.apply_ai_annotation(&a1.id, "Another", &[], 7.0).unwrap();
+        let got = db.get_asset(&a1.id).unwrap();
+        assert_eq!(got.caption, "Our first morning");
+        assert!(!got.ai_caption_generated);
     }
 }

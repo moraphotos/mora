@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mora Cloud</title>
+<style>
+:root {
+  --bg: #0c0b0a; --surface: #151311; --raised: #1c1916; --line: #2a2622;
+  --text: #ece6dd; --muted: #9d958a; --faint: #6d665d;
+  --accent: #e8643c; --accent-ink: #1a0d07; --ok: #7fbf8e; --warn: #e0b25b; --bad: #e26a5a;
+  --radius: 10px; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body { font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; -webkit-font-smoothing: antialiased; }
+a { color: var(--text); }
+code, .mono { font-family: var(--mono); font-size: 13px; }
+[hidden] { display: none !important; }
+
+header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 24px; border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: .01em; }
+.brand i { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 14px var(--accent); }
+.brand span { color: var(--muted); font-weight: 400; }
+.who { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 14px; min-width: 0; }
+.who b { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+main { max-width: 1040px; margin: 0 auto; padding: 28px 16px 64px; }
+.center { min-height: calc(100vh - 140px); display: grid; place-items: center; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px; min-width: 0; }
+.card h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.card .sub { margin: 0 0 16px; color: var(--faint); font-size: 13px; }
+.narrow { width: 100%; max-width: 400px; }
+.grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.span2 { grid-column: 1 / -1; }
+@media (max-width: 760px) { .grid { grid-template-columns: minmax(0, 1fr); } header { padding: 14px 16px; } }
+
+label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 6px; }
+input[type=text], input[type=email], input[type=password] {
+  width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--text); font: inherit; outline: none;
+}
+input:focus { border-color: var(--accent); }
+button {
+  font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; border-radius: 8px; padding: 9px 14px;
+  border: 1px solid var(--line); background: var(--raised); color: var(--text);
+}
+button:hover:not(:disabled) { border-color: #3d3832; }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+button.link { background: none; border: none; padding: 0; color: var(--muted); text-decoration: underline; }
+button.big { width: 100%; padding: 14px; font-size: 16px; margin-top: 18px; }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tabs { display: flex; gap: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 3px; margin-bottom: 8px; }
+.tabs button { flex: 1; border: none; background: none; color: var(--muted); padding: 7px; }
+.tabs button.on { background: var(--raised); color: var(--text); }
+.msg { margin-top: 12px; font-size: 14px; min-height: 1em; }
+.msg.err { color: var(--bad); } .msg.ok { color: var(--ok); }
+
+.balance { font-size: 44px; font-weight: 600; letter-spacing: -.02em; font-variant-numeric: tabular-nums; margin: 4px 0 2px; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+.pill.pro { color: var(--accent); border-color: var(--accent); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); flex: none; }
+.dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+
+.list { display: flex; flex-direction: column; }
+.item { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); min-width: 0; }
+.item:first-child { border-top: none; }
+.item .main { min-width: 0; }
+.item .main > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item .meta { color: var(--faint); font-size: 12px; }
+.empty { color: var(--faint); font-size: 14px; padding: 6px 0; }
+.secret { display: flex; gap: 8px; align-items: center; background: var(--bg); border: 1px dashed var(--accent); border-radius: 8px; padding: 10px; margin-top: 12px; }
+.secret code { flex: 1; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 0; font-size: 14px; }
+dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th { text-align: left; font-weight: 500; color: var(--faint); font-size: 12px; padding: 0 0 8px; }
+td { padding: 9px 0; border-top: 1px solid var(--line); vertical-align: top; }
+td.amt { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.amt.pos { color: var(--ok); }
+.tablewrap { overflow-x: auto; }
+.code-box { font-family: var(--mono); font-size: 28px; letter-spacing: .12em; text-align: center; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><i></i>Mora <span>Cloud</span></div>
+  <div class="who" id="who" hidden><b id="who-email"></b><button class="link" id="logout">Sign out</button></div>
+</header>
+
+<main>
+  <!-- Sign in / create account -->
+  <section id="view-auth" class="center" hidden>
+    <div class="card narrow">
+      <div class="tabs"><button id="tab-login" class="on">Sign in</button><button id="tab-register">Create account</button></div>
+      <p class="sub" id="auth-hint"></p>
+      <form id="auth-form">
+        <div id="name-field" hidden><label for="display-name">Name</label><input id="display-name" type="text" autocomplete="name"></div>
+        <label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+        <label for="password">Password</label><input id="password" type="password" autocomplete="current-password" minlength="8" required>
+        <button class="primary big" id="auth-submit" type="submit">Sign in</button>
+        <div class="msg" id="auth-msg"></div>
+      </form>
+    </div>
+  </section>
+
+  <!-- Device-code approval -->
+  <section id="view-device" class="center" hidden>
+    <div class="card narrow">
+      <h2>Connect a Mora server</h2>
+      <p class="sub">Check that this code matches the one your NAS is showing.</p>
+      <input id="device-code" class="code-box" type="text" maxlength="9" placeholder="MORA-XXXX" autocomplete="off" spellcheck="false">
+      <button class="primary big" id="device-approve">Approve &amp; Connect NAS</button>
+      <div class="msg" id="device-msg"></div>
+      <p class="sub" style="margin:16px 0 0"><a href="/">Go to dashboard</a></p>
+    </div>
+  </section>
+
+  <!-- Dashboard -->
+  <section id="view-dash" hidden>
+    <div class="grid">
+      <div class="card">
+        <h2>Balance</h2>
+        <div class="balance" id="balance">$0.00</div>
+        <div class="row" style="margin-bottom:14px"><span class="pill" id="plan">Free</span><span class="pill" id="billing-mode"></span></div>
+        <div class="row">
+          <button data-topup="500">+ $5</button><button data-topup="1000">+ $10</button><button data-topup="2500">+ $25</button>
+          <button class="primary" id="pro-btn">Upgrade to Pro</button>
+        </div>
+        <label class="row" id="sandbox-wrap" hidden style="margin-top:12px"><input type="checkbox" id="sandbox"> Sandbox (instant credit, no card)</label>
+        <div class="msg" id="billing-msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>Mora Vault</h2>
+        <p class="sub">Private S3 bucket for off-site backups of your library.</p>
+        <div id="vault-body"><button id="vault-btn">Provision bucket</button></div>
+        <div class="msg" id="vault-msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>Mora Link</h2>
+        <p class="sub">Your library from anywhere, through an outbound tunnel. No port forwarding.</p>
+        <div class="list" id="slugs"></div>
+      </div>
+
+      <div class="card">
+        <h2>API keys</h2>
+        <p class="sub">For Mora servers and scripts. Shown once when created.</p>
+        <form class="row" id="key-form"><input id="key-label" type="text" placeholder="Label, e.g. Basement NAS" style="flex:1;min-width:0"><button type="submit">Create</button></form>
+        <div id="new-key" hidden class="secret"><code id="new-key-value"></code><button id="copy-key">Copy</button></div>
+        <div class="list" id="keys" style="margin-top:8px"></div>
+      </div>
+
+      <div class="card span2">
+        <h2>Transactions</h2>
+        <div class="tablewrap"><table>
+          <thead><tr><th>Date</th><th>Description</th><th></th><th style="text-align:right">Amount</th></tr></thead>
+          <tbody id="ledger"></tbody>
+        </table></div>
+        <div class="empty" id="ledger-empty" hidden>No transactions yet.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const usd = (c) => (c < 0 ? "-" : "") + "$" + (Math.abs(c) / 100).toFixed(2);
+const day = (t) => (t ? new Date(t).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "never");
+const bytes = (n) => { const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return `${n.toFixed(i ? 1 : 0)} ${u[i]}`; };
+const params = new URLSearchParams(location.search);
+let me = null;
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || (opts.body ? "POST" : "GET"), credentials: "same-origin", headers: {} };
+  if (opts.body !== undefined) { init.headers["content-type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+  const r = await fetch(path, init);
+  let data = null; try { data = await r.json(); } catch {}
+  if (!r.ok) { const e = new Error((data && data.error) || r.statusText); e.status = r.status; throw e; }
+  return data;
+}
+function say(el, text, kind) { el.textContent = text || ""; el.className = "msg" + (kind ? " " + kind : ""); }
+function show(view) {
+  for (const v of ["auth", "device", "dash"]) $("#view-" + v).hidden = v !== view;
+  $("#who").hidden = !me; if (me) $("#who-email").textContent = me.display_name || me.email;
+}
+
+// ---- Auth ----
+let registering = false;
+function setMode(reg) {
+  registering = reg;
+  $("#tab-login").classList.toggle("on", !reg); $("#tab-register").classList.toggle("on", reg);
+  $("#name-field").hidden = !reg; $("#auth-submit").textContent = reg ? "Create account" : "Sign in";
+  $("#password").autocomplete = reg ? "new-password" : "current-password"; say($("#auth-msg"), "");
+}
+$("#tab-login").onclick = () => setMode(false);
+$("#tab-register").onclick = () => setMode(true);
+$("#auth-form").onsubmit = async (ev) => {
+  ev.preventDefault(); $("#auth-submit").disabled = true;
+  try {
+    const body = { email: $("#email").value, password: $("#password").value };
+    if (registering) body.display_name = $("#display-name").value;
+    me = await api(registering ? "/v1/auth/register" : "/v1/auth/login", { body });
+    route();
+  } catch (e) { say($("#auth-msg"), e.message, "err"); }
+  $("#auth-submit").disabled = false;
+};
+$("#logout").onclick = async () => { await api("/v1/auth/logout", { body: {} }).catch(() => {}); me = null; route(); };
+
+// ---- Device approval ----
+$("#device-approve").onclick = async () => {
+  const btn = $("#device-approve"); btn.disabled = true;
+  try {
+    const r = await api("/v1/device/approve", { body: { user_code: $("#device-code").value } });
+    say($("#device-msg"), `${r.user_code} approved. Your Mora server is connecting; you can close this tab.`, "ok");
+    btn.textContent = "Connected";
+  } catch (e) { say($("#device-msg"), e.message, "err"); btn.disabled = false; }
+};
+
+// ---- Dashboard ----
+async function loadBilling() {
+  const b = await api("/v1/billing/summary");
+  $("#balance").textContent = usd(b.balance_cents);
+  const pro = b.plan === "pro";
+  $("#plan").textContent = pro ? "Pro" : "Free"; $("#plan").classList.toggle("pro", pro);
+  $("#pro-btn").textContent = pro ? "Pro active" : `Upgrade to Pro · ${usd(b.pro_monthly_cents)}/mo`;
+  $("#pro-btn").disabled = pro;
+  $("#billing-mode").textContent = b.stripe_enabled ? "Stripe" : "Sandbox billing";
+  $("#sandbox-wrap").hidden = !(b.stripe_enabled && b.sandbox_allowed);
+  const rows = b.ledger.filter((e) => e.amount_cents !== 0 || e.kind === "subscription");
+  $("#ledger").innerHTML = rows.map((e) => `<tr><td>${esc(day(e.created_at))}</td><td>${esc(e.description)}</td>
+    <td>${e.mode === "sandbox" ? '<span class="pill">sandbox</span>' : ""}</td>
+    <td class="amt ${e.amount_cents > 0 ? "pos" : ""}">${e.amount_cents ? (e.amount_cents > 0 ? "+" : "") + usd(e.amount_cents) : "—"}</td></tr>`).join("");
+  $("#ledger-empty").hidden = rows.length > 0;
+}
+async function checkout(body) {
+  say($("#billing-msg"), "");
+  try {
+    const sandboxWrap = $("#sandbox-wrap");
+    if (!sandboxWrap.hidden && $("#sandbox").checked) body.sandbox = true;
+    const r = await api("/v1/billing/checkout", { body });
+    if (r.checkout_url) { location.href = r.checkout_url; return; }
+    say($("#billing-msg"), body.kind === "pro" ? "Pro activated (sandbox)." : "Balance credited (sandbox).", "ok");
+    await loadBilling();
+  } catch (e) { say($("#billing-msg"), e.message, "err"); }
+}
+document.querySelectorAll("[data-topup]").forEach((b) => (b.onclick = () => checkout({ kind: "topup", amount_cents: Number(b.dataset.topup) })));
+$("#pro-btn").onclick = () => checkout({ kind: "pro" });
+
+async function loadKeys() {
+  const { keys } = await api("/v1/keys");
+  $("#keys").innerHTML = keys.length ? keys.map((k) => `<div class="item"><div class="main">
+      <div>${esc(k.label || "Untitled key")} <span class="mono" style="color:var(--faint)">${esc(k.key_prefix)}…</span></div>
+      <div class="meta">${k.revoked_at ? "Revoked " + esc(day(k.revoked_at)) : "Created " + esc(day(k.created_at)) + " · last used " + esc(day(k.last_used_at))}</div></div>
+      ${k.revoked_at ? "" : `<button data-revoke="${esc(k.id)}">Revoke</button>`}</div>`).join("")
+    : '<div class="empty">No keys yet. Pairing a NAS creates one automatically.</div>';
+  document.querySelectorAll("[data-revoke]").forEach((b) => (b.onclick = async () => {
+    if (!confirm("Revoke this key? Anything using it will be disconnected.")) return;
+    await api("/v1/keys/" + b.dataset.revoke, { method: "DELETE" }); loadKeys();
+  }));
+}
+$("#key-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const r = await api("/v1/keys", { body: { label: $("#key-label").value } });
+  $("#key-label").value = ""; $("#new-key-value").textContent = r.key; $("#new-key").hidden = false; loadKeys();
+};
+$("#copy-key").onclick = async () => { await navigator.clipboard.writeText($("#new-key-value").textContent); $("#copy-key").textContent = "Copied"; };
+
+async function loadSlugs() {
+  const { slugs } = await api("/v1/link/slugs");
+  $("#slugs").innerHTML = slugs.length ? slugs.map((s) => `<div class="item"><div class="main">
+      <div class="row" style="flex-wrap:nowrap"><span class="dot ${s.online_connections ? "on" : ""}"></span><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url.replace("https://", ""))}</a></div>
+      <div class="meta">${s.online_connections ? `Online · ${s.online_connections} connection${s.online_connections > 1 ? "s" : ""}` : "Offline · last seen " + esc(day(s.last_connected_at))} · ${esc(bytes(s.bytes_proxied))} served</div></div></div>`).join("")
+    : '<div class="empty">No tunnels yet. Turn on Mora Link in your Mora server settings.</div>';
+}
+
+$("#vault-btn").onclick = async () => {
+  $("#vault-btn").disabled = true; say($("#vault-msg"), "");
+  try {
+    const v = await api("/v1/vault/provision", { body: {} });
+    $("#vault-body").innerHTML = `<dl><dt>Endpoint</dt><dd class="mono">${esc(v.endpoint_url)}</dd><dt>Region</dt><dd class="mono">${esc(v.region)}</dd>
+      <dt>Bucket</dt><dd class="mono">${esc(v.bucket)}</dd><dt>Access key</dt><dd class="mono">${esc(v.access_key_id)}</dd>
+      <dt>Secret key</dt><dd class="mono">${esc(v.secret_access_key)}</dd></dl>`;
+  } catch (e) { say($("#vault-msg"), e.message, "err"); $("#vault-btn").disabled = false; }
+};
+
+async function loadDash() {
+  show("dash");
+  if (params.get("checkout") === "success") say($("#billing-msg"), "Payment received. It can take a few seconds to appear.", "ok");
+  await Promise.all([loadBilling(), loadKeys(), loadSlugs()]).catch((e) => say($("#billing-msg"), e.message, "err"));
+}
+
+// ---- Routing ----
+async function route() {
+  if (!me) {
+    try { me = await api("/v1/me"); } catch { me = null; }
+  }
+  const onDevice = location.pathname === "/device";
+  if (!me) {
+    $("#auth-hint").textContent = onDevice ? "Sign in to connect your Mora server." : "";
+    return show("auth");
+  }
+  if (onDevice) {
+    $("#device-code").value = params.get("code") || "";
+    return show("device");
+  }
+  loadDash();
+}
+route();
+setInterval(() => { if (me && !$("#view-dash").hidden) loadSlugs().catch(() => {}); }, 15000);
+</script>
+</body>
+</html>

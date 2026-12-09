@@ -149,6 +149,10 @@ pub struct Asset {
     pub duration_ms: Option<i64>,
     /// Set for `stack_role = 'recipe'` virtual copies (no physical file).
     pub recipe_id: Option<String>,
+    /// VLM curator aesthetic score (0..10).
+    pub aesthetic_score: Option<f64>,
+    /// `caption` was written by the AI curator (safe to overwrite / revert).
+    pub ai_caption_generated: bool,
     /// Trip folder derived from `rel_path` (`Albums/2024NZ/x.dng` -> `2024NZ`).
     pub trip_folder: String,
     // Stack aggregates (filled by list queries)
@@ -303,6 +307,9 @@ pub struct AssetDetection {
     pub label: String,
     pub bbox: [f64; 4],
     pub confidence: f64,
+    /// Set by a manual Lightbox correction; re-clustering leaves it alone.
+    #[serde(default)]
+    pub manual_lock: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -579,4 +586,52 @@ pub struct SystemStats {
     pub compute_nodes: i64,
     pub queued_jobs: i64,
     pub pending_reviews: i64,
+}
+
+/// BYOK AI provider settings (`api_key_enc` is AES-256-GCM sealed by the server).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiConfigRecord {
+    pub provider: String,
+    pub base_url: String,
+    pub model: String,
+    #[serde(skip_serializing)]
+    pub api_key_enc: Option<String>,
+    pub key_hint: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationRun {
+    pub id: String,
+    pub vault_id: String,
+    pub scope: Value,
+    pub model: String,
+    pub reviewed_count: i64,
+    pub grid_count: i64,
+    pub estimated_usd: f64,
+    pub proposals_created: i64,
+    pub captions_updated: i64,
+    pub created_by_user_id: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Same-kind entity pair whose centroids look alike (People & Pets merge triage).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeSuggestion {
+    pub entity_a: EntityCluster,
+    pub entity_b: EntityCluster,
+    pub similarity: f32,
+}
+
+/// One physical original as stored in a Mora Vault backup manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupFile {
+    pub vault_id: String,
+    pub rel_path: String,
+    pub size: i64,
+    pub mtime_ms: i64,
+    pub sha256: String,
+    pub taken_at: Option<String>,
+    /// `[{ "pack_id": hex, "offset": u64, "length": u64 }]`, in file order.
+    pub segments: Value,
 }

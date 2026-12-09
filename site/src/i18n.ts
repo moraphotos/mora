@@ -1,0 +1,58 @@
+export type Lang = "en" | "zh";
+
+const en = {
+  title: "Mora Photos — a family photo library with a darkroom inside",
+  pill: "Open-source · In Active Development · AGPL-3.0",
+  headline: "A family photo library with a darkroom inside.",
+  sub: "Self-hosted in a single Rust + SQLite binary. Shared family ownership, physical 81-wavelength film simulation, local GPU vision, and an open plugin architecture.",
+  demo: "Live Demo",
+  digital: "DIGITAL",
+  drop: "Drop your own photo — processed locally in your browser, never uploaded",
+  dropHere: "Release to develop locally",
+  yours: "YOUR PHOTO · LOCAL ONLY",
+  p1t: "Co-Owned Family Library",
+  p1d: "Equal admin permissions, RAW + Edited stacking, zero-friction shared trash.",
+  p2t: "Optical Film Darkroom",
+  p2d: "16-bit linear RAW into 81-wavelength spectral film simulation (spektrafilm), 3D .cube LUTs, and contact sheets.",
+  p3t: "Local-First AI & MCP",
+  p3d: "Multilingual semantic search, face & pet clustering, BYOK vision curation, native MCP tools for your agents.",
+  p4t: "Open Plugin Protocol",
+  p4d: "Single 12 MB Rust + SQLite core with out-of-process GPU, filter, AI, and self-hosted S3 backup plugins (30-line Python SDK).",
+  tryTitle: "Try it locally",
+  tryNote: "Early preview under active development — expect rough edges and breaking changes.",
+  copy: "Copy",
+  copied: "Copied",
+  repo: "moraphotos/mora on GitHub",
+  plugins: "Plugins Index",
+  contact: "Contact",
+};
+
+const zh: typeof en = {
+  title: "Mora Photos — 开源家庭照片库，自带一间暗房",
+  pill: "开源 · 开发中 · AGPL-3.0",
+  headline: "开源家庭照片库，\n自带一间暗房。",
+  sub: "一个 Rust + SQLite 程序即可自托管。全家共同拥有照片库，81 波长物理胶片模拟，本地 GPU 视觉，开放的插件架构。",
+  demo: "在线演示",
+  digital: "数码原片",
+  drop: "拖入你自己的照片 —— 只在浏览器里本地处理，不会上传",
+  dropHere: "松手，在本地冲洗",
+  yours: "你的照片 · 仅在本地",
+  p1t: "全家共有的照片库",
+  p1d: "家人管理权限平等，RAW 与修图版本堆叠，共享回收站，删改都不费事。",
+  p2t: "光学胶片暗房",
+  p2d: "16 位线性 RAW 送入 81 波长光谱胶片模拟（spektrafilm），支持 3D .cube LUT 与印样。",
+  p3t: "本地优先的 AI 与 MCP",
+  p3d: "多语言语义搜索，人脸与宠物聚类，自带密钥（BYOK）的视觉选片，为你的 agent 提供原生 MCP 工具。",
+  p4t: "开放插件协议",
+  p4d: "12 MB 的 Rust + SQLite 核心；GPU、滤镜、AI 与自托管 S3 备份都以独立进程插件接入（Python SDK 约 30 行）。",
+  tryTitle: "在本地试用",
+  tryNote: "早期预览版，仍在开发中 —— 会有粗糙之处，也可能有不兼容的改动。",
+  copy: "复制",
+  copied: "已复制",
+  repo: "GitHub 上的 moraphotos/mora",
+  plugins: "插件索引",
+  contact: "联系",
+};
+
+export type Key = keyof typeof en;
+export const STRINGS: Record<Lang, typeof en> = { en, zh };

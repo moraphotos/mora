@@ -112,6 +112,8 @@ export interface VirtualTimelineProps {
   onTripClick?: (trip: string) => void;
   renderBatchBar?: (selected: TimelineItem[], clear: () => void) => ReactNode;
   renderOverlay?: (item: TimelineItem) => ReactNode;
+  /** Current multi-selection, e.g. so ⌘K can act on “these”. */
+  onSelectionChange?: (selected: TimelineItem[]) => void;
 }
 
 export function VirtualTimeline({
@@ -129,6 +131,7 @@ export function VirtualTimeline({
   onTripClick,
   renderBatchBar,
   renderOverlay,
+  onSelectionChange,
 }: VirtualTimelineProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [width, setWidth] = useState(0);
@@ -184,6 +187,7 @@ export function VirtualTimeline({
 
   const selectedItems = useMemo(() => items.filter((i) => selected.has(i.id)), [items, selected]);
   const clear = useCallback(() => setSelected(new Set()), []);
+  useEffect(() => onSelectionChange?.(selectedItems), [selectedItems, onSelectionChange]);
 
   function clickTile(e: React.MouseEvent, t: Tile) {
     if (e.shiftKey && anchor !== null) {

@@ -89,7 +89,7 @@ export function TrashView({ vaults, users, active, reloadKey, onOpen, onChanged,
         <button
           disabled={purging}
           onClick={() => (armed ? purge() : setArmed(true))}
-          className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+          className={`mora-mutate inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition disabled:opacity-50 ${
             armed ? "bg-[#E5484D] text-white shadow-lg shadow-red-500/25" : "bg-[#171826] text-white hover:bg-neutral-800"
           }`}
         >
@@ -139,13 +139,13 @@ export function TrashView({ vaults, users, active, reloadKey, onOpen, onChanged,
           <span className="font-semibold text-[#FFA563]">{sel.length} selected</span>
           <button
             onClick={() => restore(sel.map((s) => s.stack_id)).then(clear)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-emerald-300 hover:bg-emerald-500/30"
+            className="mora-mutate inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/20 px-3 py-1.5 text-emerald-300 hover:bg-emerald-500/30"
           >
             <RotateCcw className="h-3.5 w-3.5" /> Restore
           </button>
           <button
             onClick={() => purge(sel.map((s) => s.stack_id)).then(clear)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#E5484D]/25 px-3 py-1.5 text-[#FFA7A2] hover:bg-[#E5484D]/40"
+            className="mora-mutate inline-flex items-center gap-1.5 rounded-lg bg-[#E5484D]/25 px-3 py-1.5 text-[#FFA7A2] hover:bg-[#E5484D]/40"
           >
             <Trash2 className="h-3.5 w-3.5" /> Delete forever
           </button>

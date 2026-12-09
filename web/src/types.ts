@@ -104,6 +104,8 @@ export interface TimelineItem {
   is_favorite: boolean;
   trip_folder: string;
   original_filename: string;
+  /** Set client-side: the vault this row was listed from. */
+  vault_id?: string;
 }
 
 export interface StackLayer extends Asset {
@@ -128,6 +130,8 @@ export interface AuthStatus {
   authenticated: boolean;
   user: User | null;
   auth_disabled: boolean;
+  /** Public `--read-only-demo`: every write except cached darkroom renders is refused. */
+  read_only_demo?: boolean;
 }
 
 /** One darkroom pipeline stage, as stored in recipes and sent to `/darkroom/pipeline`. */
@@ -189,6 +193,20 @@ export interface AssetDetection {
   label: string;
   bbox: [number, number, number, number];
   confidence: number;
+}
+
+export interface MergeSuggestion {
+  entity_a: EntityCluster;
+  entity_b: EntityCluster;
+  similarity: number;
+}
+
+/** Scope for `POST /ai/curate` and `/ai/curate/estimate`. */
+export interface CurateScope {
+  vault_id: string;
+  trip_folder?: string;
+  album_id?: string;
+  asset_ids?: string[];
 }
 
 export interface SearchHit {
