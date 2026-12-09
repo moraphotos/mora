@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+  <g style="isolation:isolate" transform="translate(3 0)">
+    <path d="M 108 110 C 138 100, 166 106, 168 124 C 170 142, 150 156, 126 148 C 114 144, 106 128, 108 110 Z"
+      fill="#3F52E6" opacity="0.88" style="mix-blend-mode:multiply"/>
+    <path d="M 108 112 C 104 72, 118 36, 146 30 C 162 27, 170 40, 166 58 C 161 82, 140 104, 108 112 Z"
+      fill="#FF9F5A" opacity="0.88" style="mix-blend-mode:multiply"/>
+    <path d="M 106 114 C 74 114, 48 126, 48 148 C 48 166, 68 174, 88 164 C 104 156, 110 136, 106 114 Z"
+      fill="#7A5CFA" opacity="0.88" style="mix-blend-mode:multiply"/>
+    <path d="M 106 116 C 94 74, 62 40, 34 44 C 20 46, 18 64, 28 84 C 42 108, 72 122, 106 116 Z"
+      fill="#FF5E57" opacity="0.88" style="mix-blend-mode:multiply"/>
+  </g>
+</svg>
