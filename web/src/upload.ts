@@ -1,4 +1,4 @@
-import { api } from "./api";
+import { api, ApiError } from "./api";
 import { Asset } from "./types";
 
 export const MEDIA_ACCEPT =
@@ -23,8 +23,7 @@ const SUPPORTED_EXTS = new Set([
   "mov",
 ]);
 
-const MAX_BATCH_FILES = 12;
-const MAX_BATCH_BYTES = 80 * 1024 * 1024; // Server cap is 200 MB; stay well below it.
+const UPLOAD_CONCURRENCY = 3;
 
 /** Minimal FileSystemEntry typings for recursive folder drops (webkitGetAsEntry). */
 interface FsEntry {
@@ -161,64 +160,231 @@ export function filterMediaFiles(list: FileList | File[]): { files: File[]; skip
   return { files, skipped };
 }
 
+export interface UploadProgress {
+  /** Number of files fully saved on the server (and added to album if applicable). */
+  done: number;
+  /** Number of files that failed individually. */
+  failed: number;
+  /** Total files in this import job. */
+  total: number;
+  /** Real bytes uploaded so far across all files. */
+  bytesLoaded: number;
+  /** Total bytes across all files. */
+  bytesTotal: number;
+  /** Smooth 0..1 overall progress (0.82 weight on real transfer bytes + 0.18 on server completion). */
+  fraction: number;
+  /** Filename currently being uploaded/processed. */
+  currentFile: string;
+  /** Whether we're actively streaming bytes or waiting on server indexing/saving. */
+  phase: "uploading" | "processing";
+}
+
+export interface UploadResult {
+  uploaded: Asset[];
+  failed: { file: File; error: string }[];
+  cancelled: boolean;
+}
+
 export interface BatchUploadOptions {
   vaultId: string;
   files: File[];
   actorUserId?: string;
   albumId?: string;
-  onProgress?: (done: number, total: number) => void;
+  concurrency?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: UploadProgress) => void;
+  /** Called immediately after each individual file is saved (and linked to album), so UI can show photos incrementally. */
+  onAssetUploaded?: (asset: Asset) => void;
+}
+
+function uploadSingleFileXhr(
+  vaultId: string,
+  file: File,
+  actorUserId: string | undefined,
+  onBytes: (loaded: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<Asset[]> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Upload cancelled", "AbortError"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/v1/vaults/${vaultId}/upload`, true);
+    xhr.withCredentials = true;
+    xhr.responseType = "text";
+
+    const onAbort = () => xhr.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const cleanup = () => signal?.removeEventListener("abort", onAbort);
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onBytes(Math.min(e.loaded, e.total), e.total);
+      else onBytes(Math.min(e.loaded, file.size), Math.max(1, file.size));
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      onBytes(file.size, Math.max(1, file.size));
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText || "[]") as Asset[]);
+        } catch {
+          reject(new ApiError(xhr.status, "Invalid server response"));
+        }
+      } else {
+        let msg = xhr.statusText || `HTTP ${xhr.status}`;
+        try {
+          const parsed = JSON.parse(xhr.responseText || "{}");
+          if (parsed?.error || parsed?.detail) msg = parsed.error ?? parsed.detail;
+        } catch {
+          // ignore
+        }
+        reject(new ApiError(xhr.status, msg));
+      }
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("Network error"));
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException("Upload cancelled", "AbortError"));
+    };
+
+    const fd = new FormData();
+    if (actorUserId) fd.append("actor_user_id", actorUserId);
+    fd.append("file", file, file.name);
+    xhr.send(fd);
+  });
 }
 
 /**
- * Upload files to a vault in safe size/count chunks, optionally adding each batch directly to an album.
+ * Upload files per-file with controlled concurrency, real XHR byte progress,
+ * incremental completion callbacks, per-file error resilience, and cancellation support.
  */
-export async function uploadFilesInBatches({
+export async function uploadFilesWithProgress({
   vaultId,
   files,
   actorUserId,
   albumId,
+  concurrency = UPLOAD_CONCURRENCY,
+  signal,
   onProgress,
-}: BatchUploadOptions): Promise<Asset[]> {
-  if (!files.length) return [];
+  onAssetUploaded,
+}: BatchUploadOptions): Promise<UploadResult> {
+  if (!files.length) return { uploaded: [], failed: [], cancelled: false };
 
-  const batches: File[][] = [];
-  let current: File[] = [];
-  let currentBytes = 0;
-  for (const f of files) {
-    if (
-      current.length > 0 &&
-      (current.length >= MAX_BATCH_FILES || currentBytes + f.size > MAX_BATCH_BYTES)
-    ) {
-      batches.push(current);
-      current = [];
-      currentBytes = 0;
-    }
-    current.push(f);
-    currentBytes += f.size;
-  }
-  if (current.length > 0) batches.push(current);
-
+  const total = files.length;
+  const bytesTotal = Math.max(
+    1,
+    files.reduce((sum, f) => sum + Math.max(1, f.size), 0)
+  );
+  const perFileLoaded = new Float64Array(total);
+  const perFileDone = new Uint8Array(total);
   const uploaded: Asset[] = [];
+  const failed: { file: File; error: string }[] = [];
   let done = 0;
-  onProgress?.(0, files.length);
+  let failedCount = 0;
+  let cancelled = false;
+  let currentFile = files[0].name;
+  let lastEmit = 0;
 
-  for (const batch of batches) {
-    const fd = new FormData();
-    if (actorUserId) fd.append("actor_user_id", actorUserId);
-    for (const f of batch) fd.append("file", f, f.name);
-    const res = await api<Asset[]>(`/vaults/${vaultId}/upload`, {
-      method: "POST",
-      body: fd,
+  const emit = (force = false) => {
+    const now = performance.now();
+    if (!force && now - lastEmit < 60) return;
+    lastEmit = now;
+    let bytesLoaded = 0;
+    for (let i = 0; i < total; i++) bytesLoaded += perFileLoaded[i];
+    bytesLoaded = Math.min(bytesLoaded, bytesTotal);
+    const finished = done + failedCount;
+    const transferFrac = bytesLoaded / bytesTotal;
+    const finishFrac = finished / total;
+    // Blend real transfer progress (0.82) with server-confirmed completion (0.18),
+    // reaching 1.0 only once all files are actually committed on the server.
+    const fraction = finished >= total ? 1 : Math.min(0.98, transferFrac * 0.82 + finishFrac * 0.18);
+    const phase: "uploading" | "processing" = bytesLoaded >= bytesTotal && finished < total ? "processing" : "uploading";
+    onProgress?.({
+      done,
+      failed: failedCount,
+      total,
+      bytesLoaded,
+      bytesTotal,
+      fraction,
+      currentFile,
+      phase,
     });
-    if (albumId && res.length > 0) {
-      await api(`/albums/${albumId}/assets`, {
-        body: { asset_ids: res.map((a) => a.id) },
-      });
+  };
+
+  emit(true);
+
+  let cursor = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, total));
+
+  async function worker() {
+    while (true) {
+      if (signal?.aborted) {
+        cancelled = true;
+        return;
+      }
+      const idx = cursor++;
+      if (idx >= total) return;
+      const file = files[idx];
+      currentFile = file.name;
+      emit(false);
+
+      try {
+        const res = await uploadSingleFileXhr(
+          vaultId,
+          file,
+          actorUserId,
+          (loaded, fTotal) => {
+            const weight = Math.max(1, file.size);
+            perFileLoaded[idx] = Math.min(weight, (loaded / Math.max(1, fTotal)) * weight);
+            currentFile = file.name;
+            emit(false);
+          },
+          signal
+        );
+        if (albumId && res.length > 0) {
+          await api(`/albums/${albumId}/assets`, {
+            body: { asset_ids: res.map((a) => a.id) },
+          });
+        }
+        perFileLoaded[idx] = Math.max(1, file.size);
+        perFileDone[idx] = 1;
+        done++;
+        for (const a of res) {
+          uploaded.push(a);
+          onAssetUploaded?.(a);
+        }
+        emit(true);
+      } catch (err) {
+        if ((err as DOMException)?.name === "AbortError" || signal?.aborted) {
+          cancelled = true;
+          return;
+        }
+        perFileLoaded[idx] = Math.max(1, file.size);
+        perFileDone[idx] = 1;
+        failedCount++;
+        failed.push({ file, error: (err as Error)?.message || "Upload failed" });
+        emit(true);
+      }
     }
-    uploaded.push(...res);
-    done += batch.length;
-    onProgress?.(done, files.length);
   }
 
-  return uploaded;
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  emit(true);
+  return { uploaded, failed, cancelled };
+}
+
+/** Backwards-compatible helper returning uploaded Asset[]. */
+export async function uploadFilesInBatches(opts: BatchUploadOptions): Promise<Asset[]> {
+  const result = await uploadFilesWithProgress(opts);
+  if (result.uploaded.length === 0 && result.failed.length > 0 && !result.cancelled) {
+    throw new Error(result.failed[0].error);
+  }
+  return result.uploaded;
 }

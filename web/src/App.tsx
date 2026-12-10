@@ -49,7 +49,7 @@ import {
   VisionIndexState,
 } from "./types";
 import { api, ApiError, downloadZip, isMac, isTyping } from "./api";
-import { filterMediaFiles, MEDIA_ACCEPT, uploadFilesInBatches } from "./upload";
+import { filterMediaFiles, MEDIA_ACCEPT, UploadProgress, uploadFilesWithProgress } from "./upload";
 import { useDismiss, usePresence } from "./ui";
 import { useI18n } from "./i18n";
 import {
@@ -291,7 +291,10 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const [selection, setSelection] = useState<TimelineItem[]>([]);
   const deepLinkRef = useRef<DeepLink | null>(readDeepLink());
   const [trashKey, setTrashKey] = useState(0);
-  const [uploading, setUploading] = useState(false);
+  const [albumsReloadKey, setAlbumsReloadKey] = useState(0);
+  const [uploadProgress, setUploadProgress] = useState<(UploadProgress & { vaultName: string }) | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploading = !!uploadProgress;
   const clip = useRecipeClipboard();
   const uploadRef = useRef<HTMLInputElement | null>(null);
   // The lightbox stays mounted for its exit fade, showing the last photo it had.
@@ -669,20 +672,52 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   async function upload(files: File[]) {
     const target = selectedVaultId !== "all" ? vaults.find((v) => v.id === selectedVaultId) : vaults.find((v) => v.kind === "shared") ?? vaults[0];
     if (!target || !files.length) return;
-    setUploading(true);
+    const ctrl = new AbortController();
+    uploadAbortRef.current = ctrl;
+    setUploadProgress({
+      vaultName: target.name,
+      done: 0,
+      failed: 0,
+      total: files.length,
+      bytesLoaded: 0,
+      bytesTotal: files.reduce((s, f) => s + f.size, 0),
+      fraction: 0,
+      currentFile: files[0]?.name ?? "",
+      phase: "uploading",
+    });
     try {
-      const up = await uploadFilesInBatches({
+      const result = await uploadFilesWithProgress({
         vaultId: target.id,
         files,
         actorUserId: activeUserId || undefined,
+        signal: ctrl.signal,
+        onProgress: (p) => setUploadProgress({ vaultName: target.name, ...p }),
       });
-      notify(tr(`已上传 ${up.length} 个文件到“${target.name}”`, `Uploaded ${up.length} file(s) into “${target.name}”`));
-      loadTimeline();
-      refreshStats();
+      if (result.cancelled) {
+        notify(
+          result.uploaded.length > 0
+            ? tr(`已取消上传（已保存 ${result.uploaded.length} 个文件）`, `Upload cancelled (${result.uploaded.length} saved)`)
+            : tr("已取消上传", "Upload cancelled")
+        );
+      } else if (result.failed.length > 0) {
+        notify(
+          tr(
+            `已上传 ${result.uploaded.length} 个文件，${result.failed.length} 个失败`,
+            `Uploaded ${result.uploaded.length} file(s), ${result.failed.length} failed`
+          )
+        );
+      } else {
+        notify(tr(`已上传 ${result.uploaded.length} 个文件到“${target.name}”`, `Uploaded ${result.uploaded.length} file(s) into “${target.name}”`));
+      }
+      if (result.uploaded.length > 0) {
+        loadTimeline();
+        refreshStats();
+      }
     } catch (e) {
       notify(tr(`上传失败：${(e as Error).message}`, `Upload failed: ${(e as Error).message}`));
     } finally {
-      setUploading(false);
+      uploadAbortRef.current = null;
+      setUploadProgress(null);
     }
   }
 
@@ -891,13 +926,51 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 onClick={() => uploadRef.current?.click()}
                 className="mora-mutate inline-flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
               >
-                <Upload className="h-3.5 w-3.5" />
-                {uploading ? tr("正在上传…", "Uploading…") : tr("上传", "Upload")}
+                {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                {uploadProgress
+                  ? tr(`上传中 ${uploadProgress.done}/${uploadProgress.total}`, `Uploading ${uploadProgress.done}/${uploadProgress.total}`)
+                  : tr("上传", "Upload")}
               </button>
             </>
           )}
         </div>
       </div>
+      {uploadProgress && (
+        <div className="rounded-2xl border border-accent/30 bg-accent-soft/50 px-4 py-3">
+          <div className="flex items-center justify-between gap-3 text-xs font-medium text-ink">
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+              <span className="truncate">
+                {uploadProgress.phase === "processing"
+                  ? tr(`正在写入“${uploadProgress.vaultName}”`, `Saving into “${uploadProgress.vaultName}”`)
+                  : tr(`正在上传到“${uploadProgress.vaultName}”`, `Uploading into “${uploadProgress.vaultName}”`)}
+              </span>
+              {uploadProgress.currentFile && (
+                <span className="hidden truncate text-[11px] font-normal text-ink-3 sm:inline">· {uploadProgress.currentFile}</span>
+              )}
+            </span>
+            <span className="flex shrink-0 items-center gap-2.5 tabular-nums text-ink-2">
+              <span>
+                {uploadProgress.done.toLocaleString(locale)} / {uploadProgress.total.toLocaleString(locale)}
+                <span className="ml-1.5 text-ink-3">({Math.round(uploadProgress.fraction * 100)}%)</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => uploadAbortRef.current?.abort()}
+                className="rounded-lg border border-hairline bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-2 transition hover:bg-hover hover:text-ink"
+              >
+                {tr("取消", "Cancel")}
+              </button>
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-hairline">
+            <div
+              className="h-full origin-left rounded-full bg-accent transition-transform duration-150 ease-out"
+              style={{ transform: `scaleX(${Math.max(0.02, uploadProgress.fraction)})` }}
+            />
+          </div>
+        </div>
+      )}
       {section === "photos" && !trip && vaults.length > 1 && (
         <div className="flex flex-wrap gap-1.5">
           {[{ id: "all", name: tr("全部", "Everything"), kind: "" } as const, ...vaults].map((v) => (
@@ -1232,6 +1305,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
               {section === "albums" && (
                 <AlbumsView
                   cacheScope={scope}
+                  reloadKey={albumsReloadKey}
                   albums={albums}
                   sharedLinks={sharedLinks}
                   activeUserId={activeUserId}
@@ -1293,6 +1367,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           onChanged={() => {
             loadTimeline();
             refreshStats();
+            setAlbumsReloadKey((k) => k + 1);
+            api<Album[]>("/albums").then(setAlbums).catch(() => {});
           }}
           onDelete={async (asset, scope) => {
             const trashed = new Set(await trash([{ id: asset.id, stack_id: asset.stack_id }], scope));

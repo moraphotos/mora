@@ -1336,6 +1336,13 @@ impl MoraDb {
             ],
         )?;
         let id = Self::new_id("ast");
+        // Clear any earlier manual pin on this stack so the newly saved Virtual Copy
+        // becomes the active cover in Timeline, Albums, and Search (users can still pin
+        // an older layer again later via "Pin as Cover").
+        conn.execute(
+            "UPDATE assets SET stack_pinned = 0 WHERE stack_id = ?1",
+            params![source.stack_id],
+        )?;
         conn.execute(
             "INSERT INTO assets (
                 id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type, media_type,
@@ -1346,6 +1353,12 @@ impl MoraDb {
                       taken_at, ?3, stack_id, 'recipe', ?4, ?5
                FROM assets WHERE id = ?6",
             params![id, actor_user_id, now, recipe_id, name, source.id],
+        )?;
+        // If any album used an older layer of this stack as its cover, update it to the new virtual copy.
+        conn.execute(
+            "UPDATE albums SET cover_asset_id = ?1, updated_at = ?2
+             WHERE cover_asset_id IN (SELECT id FROM assets WHERE stack_id = ?3)",
+            params![id, now, source.stack_id],
         )?;
         Self::sync_asset_fts(conn, &id)?;
         Self::write_audit(

@@ -1,5 +1,5 @@
 import { ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, Film, Heart, Layers, Play, Upload } from "lucide-react";
+import { Check, Film, Heart, Layers, Play, SlidersHorizontal, Upload } from "lucide-react";
 import { TimelineItem } from "../types";
 import { formatDuration, isTyping, media } from "../api";
 import { useI18n } from "../i18n";
@@ -470,10 +470,26 @@ export function VirtualTimeline({
                         <Check className="h-3 w-3" />
                       </button>
 
-                      {stackLabel && (
-                        <span className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-full bg-black/55 px-1.5 py-[1px] text-[11px] font-medium text-white backdrop-blur-sm">
-                          <Layers className="h-2.5 w-2.5" />
-                          {stackLabel}
+                      {(it.stack_role === "recipe" || stackLabel) && (
+                        <span
+                          title={
+                            it.stack_role === "recipe"
+                              ? tr(
+                                  `暗房虚拟副本 · 共 ${it.stack_count} 个版本（含原片），点开后按 ↑↓ 切换`,
+                                  `Darkroom copy · ${it.stack_count} versions (incl. original), press ↑↓ to switch`
+                                )
+                              : tr(`共 ${it.stack_count} 个版本，点开后按 ↑↓ 切换`, `${it.stack_count} versions in stack, press ↑↓ to switch`)
+                          }
+                          className={`pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-1 rounded-full px-2 py-[2px] text-[11px] font-medium text-white backdrop-blur-sm ${
+                            it.stack_role === "recipe" ? "bg-darkroom-bg/75 ring-1 ring-darkroom-warm/50" : "bg-black/55"
+                          }`}
+                        >
+                          {it.stack_role === "recipe" ? (
+                            <SlidersHorizontal className="h-2.5 w-2.5 text-darkroom-warm" />
+                          ) : (
+                            <Layers className="h-2.5 w-2.5" />
+                          )}
+                          {it.stack_role === "recipe" ? (it.stack_count > 1 ? String(it.stack_count) : tr("调色", "Edit")) : stackLabel}
                         </span>
                       )}
 

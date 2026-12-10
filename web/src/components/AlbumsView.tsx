@@ -14,6 +14,7 @@ import {
   ImagePlus,
   Images,
   Languages,
+  Layers,
   Link2,
   Loader2,
   Monitor,
@@ -22,6 +23,7 @@ import {
   Pencil,
   Plus,
   Share2,
+  SlidersHorizontal,
   Sun,
   Trash2,
   Upload,
@@ -43,12 +45,15 @@ import {
   filterMediaFiles,
   hasDraggedFiles,
   MEDIA_ACCEPT,
-  uploadFilesInBatches,
+  UploadProgress,
+  uploadFilesWithProgress,
 } from "../upload";
 
 interface AlbumsViewProps {
   /** Account the cache belongs to, so album contents never leak across sign-ins. */
   cacheScope?: string;
+  /** Bumped when an asset/virtual copy changes in the Lightbox so the open album refreshes immediately. */
+  reloadKey?: number;
   albums: Album[];
   sharedLinks: SharedLink[];
   activeUserId: string;
@@ -73,11 +78,12 @@ const INPUT =
 const TILE_ACTION =
   "inline-flex items-center gap-1 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur transition hover:bg-black/75";
 
-const fileName = (a: Asset) => a.rel_path.split("/").pop() ?? a.rel_path;
+const fileName = (a: Asset) => (a.rel_path.split("/").pop() ?? a.rel_path).replace(/#vc-[^/]+$/, "");
 const toDownload = (list: Asset[]) => list.map((a) => ({ id: a.id, original_filename: fileName(a) }));
 
 export function AlbumsView({
   cacheScope = "local",
+  reloadKey = 0,
   albums,
   sharedLinks,
   activeUserId,
@@ -123,12 +129,11 @@ export function AlbumsView({
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [dragCount, setDragCount] = useState(0);
   const [hoveredAlbumId, setHoveredAlbumId] = useState<string | null>(null);
-  const [importProgress, setImportProgress] = useState<{
+  const [importProgress, setImportProgress] = useState<(UploadProgress & {
     albumId: string;
     albumTitle: string;
-    done: number;
-    total: number;
-  } | null>(null);
+  }) | null>(null);
+  const importAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -189,7 +194,7 @@ export function AlbumsView({
       // index follows your eyes: vision-index this album first
       api("/vision/prioritize", { body: { album_id: activeAlbumId } }).catch(() => {});
     }
-  }, [activeAlbumId, loadAlbumAssets]);
+  }, [activeAlbumId, reloadKey, loadAlbumAssets]);
 
   const resolveVaultId = useCallback(
     (album: Album) => album.vault_id ?? vaults.find((v) => v.kind === "shared")?.id ?? vaults[0]?.id ?? null,
@@ -208,33 +213,73 @@ export function AlbumsView({
         onToast(tr("还没有可用的图库，无法上传照片", "No vault available for upload"));
         return;
       }
-      setImportProgress({ albumId: album.id, albumTitle: album.title, done: 0, total: files.length });
+      const ctrl = new AbortController();
+      importAbortRef.current = ctrl;
+      setImportProgress({
+        albumId: album.id,
+        albumTitle: album.title,
+        done: 0,
+        failed: 0,
+        total: files.length,
+        bytesLoaded: 0,
+        bytesTotal: files.reduce((s, f) => s + f.size, 0),
+        fraction: 0,
+        currentFile: files[0]?.name ?? "",
+        phase: "uploading",
+      });
       try {
-        const uploaded = await uploadFilesInBatches({
+        const result = await uploadFilesWithProgress({
           vaultId,
           files,
           actorUserId: activeUserId || undefined,
           albumId: album.id,
-          onProgress: (done, total) =>
-            setImportProgress({ albumId: album.id, albumTitle: album.title, done, total }),
+          signal: ctrl.signal,
+          onProgress: (p) =>
+            setImportProgress({ albumId: album.id, albumTitle: album.title, ...p }),
+          onAssetUploaded: (asset) => {
+            if (activeAlbumId === album.id) {
+              setAlbumAssets((prev) => (prev.some((a) => a.id === asset.id) ? prev : [asset, ...prev]));
+            }
+          },
         });
         const skipNote =
           skipped > 0
             ? tr(`（已跳过 ${n(skipped)} 个非媒体文件）`, ` (skipped ${n(skipped)} non-media)`)
             : "";
-        onToast(
-          tr(
-            `已将 ${n(uploaded.length)} 个文件导入相册“${album.title}”${skipNote}`,
-            `Imported ${n(uploaded.length)} ${uploaded.length === 1 ? "file" : "files"} into “${album.title}”${skipNote}`
-          )
-        );
-        if (activeAlbumId === album.id) {
+        if (result.cancelled) {
+          onToast(
+            result.uploaded.length > 0
+              ? tr(
+                  `已取消导入（已保存 ${n(result.uploaded.length)} 个文件）`,
+                  `Import cancelled (${n(result.uploaded.length)} saved)`
+                )
+              : tr("已取消导入", "Import cancelled")
+          );
+        } else if (result.failed.length > 0) {
+          onToast(
+            tr(
+              `已导入 ${n(result.uploaded.length)} 个文件，${n(result.failed.length)} 个失败${skipNote}`,
+              `Imported ${n(result.uploaded.length)} file(s), ${n(result.failed.length)} failed${skipNote}`
+            )
+          );
+        } else {
+          onToast(
+            tr(
+              `已将 ${n(result.uploaded.length)} 个文件导入相册“${album.title}”${skipNote}`,
+              `Imported ${n(result.uploaded.length)} ${result.uploaded.length === 1 ? "file" : "files"} into “${album.title}”${skipNote}`
+            )
+          );
+        }
+        if (activeAlbumId === album.id && result.uploaded.length > 0) {
           await loadAlbumAssets(album.id);
         }
-        await onRefresh();
+        if (result.uploaded.length > 0) {
+          await onRefresh();
+        }
       } catch (e) {
         onToast(tr(`导入失败：${(e as Error).message}`, `Import failed: ${(e as Error).message}`));
       } finally {
+        importAbortRef.current = null;
         setImportProgress(null);
       }
     },
@@ -955,23 +1000,45 @@ export function AlbumsView({
 
         {importProgress?.albumId === activeAlbum.id && (
           <div className="rounded-2xl border border-accent/30 bg-accent-soft/50 px-4 py-3">
-            <div className="flex items-center justify-between gap-2 text-xs font-medium text-ink">
-              <span className="inline-flex items-center gap-2">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-                {tr(
-                  `正在导入到相册“${importProgress.albumTitle}”…`,
-                  `Importing into “${importProgress.albumTitle}”…`
+            <div className="flex items-center justify-between gap-3 text-xs font-medium text-ink">
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                <span className="truncate">
+                  {importProgress.phase === "processing"
+                    ? tr(
+                        `正在写入“${importProgress.albumTitle}”`,
+                        `Finishing import into “${importProgress.albumTitle}”`
+                      )
+                    : tr(
+                        `正在导入到“${importProgress.albumTitle}”`,
+                        `Importing into “${importProgress.albumTitle}”`
+                      )}
+                </span>
+                {importProgress.currentFile && (
+                  <span className="hidden truncate text-[11px] font-normal text-ink-3 sm:inline">
+                    · {importProgress.currentFile}
+                  </span>
                 )}
               </span>
-              <span className="tabular-nums text-ink-2">
-                {n(importProgress.done)} / {n(importProgress.total)}
+              <span className="flex shrink-0 items-center gap-2.5 tabular-nums text-ink-2">
+                <span>
+                  {n(importProgress.done)} / {n(importProgress.total)}
+                  <span className="ml-1.5 text-ink-3">({Math.round(importProgress.fraction * 100)}%)</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => importAbortRef.current?.abort()}
+                  className="rounded-lg border border-hairline bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-2 transition hover:bg-hover hover:text-ink"
+                >
+                  {tr("取消", "Cancel")}
+                </button>
               </span>
             </div>
             <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-hairline">
               <div
-                className="h-full origin-left rounded-full bg-accent transition-transform duration-300 ease-out"
+                className="h-full origin-left rounded-full bg-accent transition-transform duration-150 ease-out"
                 style={{
-                  transform: `scaleX(${Math.max(0.08, importProgress.done / Math.max(1, importProgress.total))})`,
+                  transform: `scaleX(${Math.max(0.02, importProgress.fraction)})`,
                 }}
               />
             </div>
@@ -1080,6 +1147,32 @@ export function AlbumsView({
                   >
                     <Check className="h-3.5 w-3.5" />
                   </button>
+                  {!selecting && (a.stack_role === "recipe" || (a.stack_count ?? 1) > 1) && (
+                    <span
+                      title={
+                        a.stack_role === "recipe"
+                          ? tr(
+                              `暗房虚拟副本 · 共 ${a.stack_count ?? 2} 个版本（含原片），点开后按 ↑↓ 切换`,
+                              `Darkroom copy · ${a.stack_count ?? 2} versions (incl. original), press ↑↓ to switch`
+                            )
+                          : tr(`共 ${a.stack_count} 个版本，点开后按 ↑↓ 切换`, `${a.stack_count} versions in stack, press ↑↓ to switch`)
+                      }
+                      className={`pointer-events-none absolute bottom-10 right-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur ${
+                        a.stack_role === "recipe" ? "bg-darkroom-bg/80 ring-1 ring-darkroom-warm/50" : "bg-black/60"
+                      }`}
+                    >
+                      {a.stack_role === "recipe" ? (
+                        <SlidersHorizontal className="h-2.5 w-2.5 text-darkroom-warm" />
+                      ) : (
+                        <Layers className="h-2.5 w-2.5" />
+                      )}
+                      {a.stack_role === "recipe"
+                        ? (a.stack_count ?? 1) > 1
+                          ? String(a.stack_count)
+                          : tr("调色", "Edit")
+                        : String(a.stack_count)}
+                    </span>
+                  )}
                   {!selecting && activeAlbum.cover_asset_id === a.id && (
                     <span className="pointer-events-none absolute bottom-10 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur">
                       {tr("封面", "Cover")}
@@ -1268,23 +1361,45 @@ export function AlbumsView({
       {/* Import progress banner on Albums overview */}
       {importProgress && (
         <div className="rounded-2xl border border-accent/30 bg-accent-soft/50 px-4 py-3">
-          <div className="flex items-center justify-between gap-2 text-xs font-medium text-ink">
-            <span className="inline-flex items-center gap-2">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
-              {tr(
-                `正在导入到相册“${importProgress.albumTitle}”…`,
-                `Importing into “${importProgress.albumTitle}”…`
+          <div className="flex items-center justify-between gap-3 text-xs font-medium text-ink">
+            <span className="inline-flex min-w-0 items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+              <span className="truncate">
+                {importProgress.phase === "processing"
+                  ? tr(
+                      `正在写入“${importProgress.albumTitle}”`,
+                      `Finishing import into “${importProgress.albumTitle}”`
+                    )
+                  : tr(
+                      `正在导入到“${importProgress.albumTitle}”`,
+                      `Importing into “${importProgress.albumTitle}”`
+                    )}
+              </span>
+              {importProgress.currentFile && (
+                <span className="hidden truncate text-[11px] font-normal text-ink-3 sm:inline">
+                  · {importProgress.currentFile}
+                </span>
               )}
             </span>
-            <span className="tabular-nums text-ink-2">
-              {n(importProgress.done)} / {n(importProgress.total)}
+            <span className="flex shrink-0 items-center gap-2.5 tabular-nums text-ink-2">
+              <span>
+                {n(importProgress.done)} / {n(importProgress.total)}
+                <span className="ml-1.5 text-ink-3">({Math.round(importProgress.fraction * 100)}%)</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => importAbortRef.current?.abort()}
+                className="rounded-lg border border-hairline bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-2 transition hover:bg-hover hover:text-ink"
+              >
+                {tr("取消", "Cancel")}
+              </button>
             </span>
           </div>
           <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-hairline">
             <div
-              className="h-full origin-left rounded-full bg-accent transition-transform duration-300 ease-out"
+              className="h-full origin-left rounded-full bg-accent transition-transform duration-150 ease-out"
               style={{
-                transform: `scaleX(${Math.max(0.08, importProgress.done / Math.max(1, importProgress.total))})`,
+                transform: `scaleX(${Math.max(0.02, importProgress.fraction)})`,
               }}
             />
           </div>
