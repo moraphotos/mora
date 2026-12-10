@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen, Check, Copy, Eye, FileJson, Globe, KeyRound, Printer, ShieldCheck, Terminal } from "lucide-react";
+import { BookOpen, Check, Copy, Eye, FileJson, Globe, KeyRound, Printer, ShieldCheck, Terminal, Users } from "lucide-react";
 import { api, formatBytes } from "../api";
 import { qrPath } from "../qr";
-import { ApiTokenInfo } from "../types";
+import { ApiTokenInfo, User } from "../types";
 import { useI18n } from "../i18n";
 
 const CARD = "rounded-2xl border border-hairline bg-surface p-5 text-ink";
 const INPUT =
   "w-full rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink outline-none transition placeholder:text-ink-3 focus:border-accent/60";
 const LABEL = "block text-[11px] text-ink-3";
-const BTN_DARK = "rounded-lg bg-ink px-3 py-1.5 text-[11px] font-medium text-canvas transition hover:opacity-90 disabled:opacity-50";
+const BTN_DARK = "rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50";
 const BTN_LIGHT = "rounded-lg border border-hairline bg-surface px-3 py-1.5 text-[11px] font-medium text-ink transition hover:bg-hover disabled:opacity-50";
 const SUCCESS = "bg-emerald-500/10 text-emerald-800 ring-1 ring-emerald-500/20 dark:text-emerald-200";
 const FAILURE = "bg-danger/10 text-danger ring-1 ring-danger/20";
@@ -17,7 +17,7 @@ const FAILURE = "bg-danger/10 text-danger ring-1 ring-danger/20";
 type Toast = (msg: string) => void;
 
 function Dot({ on }: { on: boolean }) {
-  return <span className={`h-2 w-2 shrink-0 rounded-full ${on ? "bg-emerald-500" : "bg-danger"}`} />;
+  return <span className={`h-2 w-2 shrink-0 rounded-full ${on ? "bg-emerald-500" : "bg-ink-3/40"}`} />;
 }
 
 function Field({ label, children, className = "" }: { label: string; children: React.ReactNode; className?: string }) {
@@ -86,12 +86,12 @@ export function AiConfigCard({ onToast }: { onToast: Toast }) {
   return (
     <section className={CARD}>
       <div className="flex items-center gap-2 text-sm font-semibold">
-        <Dot on={!!cfg?.configured} /> {tr("视觉 AI · 自带密钥", "Vision AI · Bring Your Own Key")}
+        <Dot on={!!cfg?.configured} /> {tr("AI 选片与助手", "AI curation & assistant")}
       </div>
       <p className="mt-1 text-[11px] text-ink-3">
         {tr(
           "驱动 ⌘K 命令和“交给 Mora 选片”。请求从这台服务器直接发往你的服务商，密钥加密保存。",
-          "Powers ⌘K and “Curate with AI”. Calls go straight from this server to your provider; the key is sealed at rest.",
+          "Powers ⌘K and “Curate photos”. Calls go straight from this server to your provider; the key is sealed at rest.",
         )}
       </p>
       <form
@@ -275,7 +275,7 @@ export function VaultBackupCard({ onToast }: { onToast: Toast }) {
   return (
     <section className={CARD}>
       <div className="flex items-center gap-2 text-sm font-semibold">
-        <Dot on={configured && !!cfg?.has_key} /> {tr("Mora Vault · 零知识加密备份", "Mora Vault · Zero-Knowledge Backup")}
+        <Dot on={configured && !!cfg?.has_key} /> {tr("加密备份", "Encrypted backup")}
       </div>
       <p className="mt-1 text-[11px] text-ink-3">
         {tr(
@@ -289,7 +289,7 @@ export function VaultBackupCard({ onToast }: { onToast: Toast }) {
           <button
             key={d.id}
             onClick={() => pickDest(d.id)}
-            className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+            className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
               dest === d.id ? "border border-transparent bg-ink text-canvas" : "border border-hairline bg-surface text-ink-2 hover:bg-hover hover:text-ink"
             }`}
           >
@@ -396,27 +396,18 @@ export function VaultBackupCard({ onToast }: { onToast: Toast }) {
         <div className="flex items-center gap-1.5 font-medium">
           <Eye className="h-3.5 w-3.5" /> {tr("远端存储能看到什么", "What remote storage sees")}
         </div>
-        <div className="mt-2 grid grid-cols-4 gap-2 text-center">
-          {(
-            [
-              [tr("可见数据块", "Blobs visible"), (vis?.blobs ?? 0).toLocaleString(locale)],
-              [tr("加密数据", "Encrypted"), formatBytes(vis?.encrypted_bytes ?? 0)],
-              [tr("可见文件名", "Filenames visible"), (vis?.filenames_visible ?? 0).toLocaleString(locale)],
-              [tr("可见缩略图", "Thumbnails visible"), (vis?.thumbnails_visible ?? 0).toLocaleString(locale)],
-            ] as const
-          ).map(([k, v]) => (
-            <div key={k} className="rounded-lg bg-surface-2 py-1.5">
-              <div className="text-sm font-semibold tabular-nums">{v}</div>
-              <div className="text-[10px] text-ink-3">{k}</div>
-            </div>
-          ))}
-        </div>
+        <p className="mt-1.5 text-ink-2">
+          {tr(
+            `远端只存了 ${(vis?.blobs ?? 0).toLocaleString(locale)} 个加密数据块（${formatBytes(vis?.encrypted_bytes ?? 0)}），看不到文件名和缩略图。`,
+            `Remote storage holds ${(vis?.blobs ?? 0).toLocaleString(locale)} encrypted blobs (${formatBytes(vis?.encrypted_bytes ?? 0)}) — no filenames, no thumbnails.`,
+          )}
+        </p>
         <div className="mt-2 text-ink-2">
           {status?.human ?? "—"}
           {status?.progress.last_error && <span className="ml-1 text-danger">· {status.progress.last_error}</span>}
         </div>
         {status?.last_sync_at && (
-          <div className="text-[10.5px] text-ink-3">
+          <div className="text-[11px] text-ink-3">
             {tr("上次同步", "Last sync")} {new Date(status.last_sync_at).toLocaleString(locale)}
           </div>
         )}
@@ -452,7 +443,7 @@ export function VaultBackupCard({ onToast }: { onToast: Toast }) {
               <ShieldCheck className="h-3.5 w-3.5" /> {drill.ok ? tr("已恢复并校验通过", "Restored & verified") : tr("校验失败", "Verification failed")} ·{" "}
               {drill.rel_path}
             </div>
-            <div className="mt-0.5 break-all font-mono text-[10.5px] opacity-80">SHA-256 {drill.sha256}</div>
+            <div className="mt-0.5 break-all font-mono text-[11px] opacity-80">SHA-256 {drill.sha256}</div>
             <div className="mt-0.5 opacity-80">
               {formatBytes(drill.size)} · {tr("清单", "manifest")} {drill.matches_manifest ? "✓" : "✗"}
               {drill.matches_local !== null && ` · ${tr("本地原片", "local original")} ${drill.matches_local ? "✓" : "✗"}`} · {(drill.elapsed_ms / 1000).toFixed(1)} s
@@ -520,7 +511,7 @@ export function MoraLinkCard({ onToast }: { onToast: Toast }) {
   return (
     <section className={CARD}>
       <div className="flex items-center gap-2 text-sm font-semibold">
-        <Dot on={online} /> {tr("Mora Link · 出站隧道", "Mora Link · Outbound Tunnel")}
+        <Dot on={online} /> {tr("远程访问", "Remote access")}
         {st?.enabled && (
           <span className="ml-auto text-[11px] font-normal tabular-nums text-ink-3">
             {tr(`已连接 ${st.connected_channels}/${st.pool_size} 条通道`, `${st.connected_channels}/${st.pool_size} channels connected`)}
@@ -597,7 +588,7 @@ export function MoraLinkCard({ onToast }: { onToast: Toast }) {
           )}
         </div>
       </form>
-      <p className="mt-2.5 text-[10.5px] text-ink-3">
+      <p className="mt-2.5 text-xs text-ink-3">
         {tr(
           "TLS 在中继服务器上终止，运营中继的人能看到传输中的流量；想完全掌控，就自己部署中继。",
           "TLS terminates at the relay server, so whoever runs the relay can see traffic in transit — self-host it for full control.",
@@ -740,7 +731,7 @@ export function ApiTokensCard({ onToast }: { onToast: Toast }) {
             <CopyButton text={created.token} />
           </div>
           <div className="flex items-center gap-2">
-            <code className="min-w-0 flex-1 break-all rounded-lg bg-ink px-2.5 py-1.5 font-mono text-[10.5px] text-canvas ring-1 ring-hairline">{snippet}</code>
+            <code className="min-w-0 flex-1 break-all rounded-lg bg-ink px-2.5 py-1.5 font-mono text-[11px] text-canvas ring-1 ring-hairline">{snippet}</code>
             <CopyButton text={snippet} label={tr("复制命令", "Copy CLI")} />
           </div>
         </div>
@@ -772,7 +763,7 @@ export function ApiTokensCard({ onToast }: { onToast: Toast }) {
                     <td className="py-1.5 pr-3">
                       <div className="flex flex-wrap gap-1">
                         {t.scopes.map((sc) => (
-                          <span key={sc} className="rounded bg-accent-soft px-1.5 py-0.5 font-mono text-[10px] text-accent">
+                          <span key={sc} className="rounded-full bg-accent-soft px-1.5 py-0.5 font-mono text-[11px] text-accent">
                             {sc}
                           </span>
                         ))}
@@ -857,13 +848,134 @@ export function OfficialPlugins() {
               )}
             </span>
             <span className="min-w-0 flex-1 truncate text-ink-2">{(zh ? p.summary?.zh : p.summary?.en) ?? p.summary?.en ?? ""}</span>
-            <span className="shrink-0 text-[10.5px] text-ink-3">
+            <span className="shrink-0 text-[11px] text-ink-3">
               {p.license} · {p.status}
               {p.version ? ` · v${p.version}` : ""}
             </span>
           </div>
         ))}
       </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ household members */
+
+function formatRoleLabel(role: string, tr: (zh: string, en: string) => string): string {
+  switch (role.trim().toLowerCase()) {
+    case "owner":
+    case "admin":
+      return tr("管理员", "Admin");
+    case "co_admin":
+    case "co-admin":
+      return tr("共同管理员", "Co-admin");
+    case "editor":
+      return tr("编辑者", "Editor");
+    case "viewer":
+      return tr("仅查看", "Viewer");
+    case "member":
+      return tr("成员", "Member");
+    default:
+      return role || tr("成员", "Member");
+  }
+}
+
+function roleBadgeStyle(role: string): string {
+  switch (role.trim().toLowerCase()) {
+    case "owner":
+    case "admin":
+      return "bg-accent-soft text-accent";
+    case "co_admin":
+    case "co-admin":
+      return "bg-warm/15 text-warm";
+    default:
+      return "bg-hover text-ink-2";
+  }
+}
+
+export function FamilyMembersCard({ users: usersProp }: { users?: User[] }) {
+  const { tr, locale } = useI18n();
+  const [fetchedUsers, setFetchedUsers] = useState<User[]>([]);
+  const [loading, setLoading] = useState(!usersProp);
+
+  useEffect(() => {
+    if (usersProp) {
+      setLoading(false);
+      return;
+    }
+    let alive = true;
+    api<User[]>("/users")
+      .then((list) => {
+        if (alive) setFetchedUsers(list);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [usersProp]);
+
+  const members = usersProp ?? fetchedUsers;
+
+  return (
+    <section className={CARD}>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold">
+          <Users className="h-4 w-4 text-accent" />
+          {tr("家庭成员", "Household Members")}
+        </h2>
+        {members.length > 0 && (
+          <span className="text-xs tabular-nums text-ink-3">
+            {tr(`${members.length.toLocaleString(locale)} 位成员`, `${members.length.toLocaleString(locale)} ${members.length === 1 ? "member" : "members"}`)}
+          </span>
+        )}
+      </div>
+      <p className="mt-1 text-[11px] text-ink-3">
+        {tr("已加入当前图库的成员与访问权限。", "People who have access to this library and their roles.")}
+      </p>
+
+      {loading ? (
+        <div className="mt-3 space-y-2" aria-hidden>
+          {Array.from({ length: 2 }).map((_, i) => (
+            <div key={i} className="flex items-center gap-3 rounded-xl border border-hairline bg-surface-2 px-3.5 py-2.5">
+              <div className="h-8 w-8 animate-pulse rounded-full bg-hover" />
+              <div className="flex-1 space-y-1.5">
+                <div className="h-3 w-28 animate-pulse rounded-full bg-hover" />
+                <div className="h-2.5 w-40 animate-pulse rounded-full bg-hover" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : members.length === 0 ? (
+        <p className="mt-3 text-xs text-ink-3">{tr("暂无已登记的家庭成员。", "No household members listed yet.")}</p>
+      ) : (
+        <div className="mt-3 divide-y divide-hairline rounded-xl border border-hairline bg-surface-2">
+          {members.map((m) => {
+            const name = m.display_name?.trim() || m.email;
+            const initial = (name[0] ?? "?").toUpperCase();
+            return (
+              <div key={m.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                <div className="flex min-w-0 items-center gap-3">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent-soft text-xs font-semibold text-accent">
+                    {initial}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-ink">{name}</div>
+                    {m.email && m.email !== name && (
+                      <div className="truncate text-[11px] text-ink-3">{m.email}</div>
+                    )}
+                  </div>
+                </div>
+                <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium ${roleBadgeStyle(m.role_label)}`}>
+                  {formatRoleLabel(m.role_label, tr)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }

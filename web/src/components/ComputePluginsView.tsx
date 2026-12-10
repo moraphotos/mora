@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Cpu, Film, FolderSearch, HardDrive, Image, Link2, Plug, Sparkles, Trash2, Upload, UserPlus, Zap } from "lucide-react";
-import { ComputeNodeStatus, PluginRecord, UiControl, Vault, VisionIndexState } from "../types";
+import { Check, Copy, Cpu, Film, FolderSearch, HardDrive, Image, Link2, Plug, Trash2, Upload, UserPlus, Zap } from "lucide-react";
+import { ComputeNodeStatus, PluginRecord, UiControl, User, Vault, VisionIndexState } from "../types";
 import { api, formatBytes } from "../api";
 import { DarkroomCatalog } from "../darkroom";
-import { AiConfigCard, ApiTokensCard, MoraLinkCard, OfficialPlugins, VaultBackupCard } from "./PluginCards";
+import { AiConfigCard, ApiTokensCard, FamilyMembersCard, MoraLinkCard, OfficialPlugins, VaultBackupCard } from "./PluginCards";
 import { kickPipelines } from "./IndexingPill";
 import { useI18n } from "../i18n";
 
@@ -11,6 +11,7 @@ interface Props {
   computeNodes: ComputeNodeStatus[];
   plugins: PluginRecord[];
   vaults: Vault[];
+  users?: User[];
   visionState: VisionIndexState | null;
   catalog: DarkroomCatalog;
   canInvite: boolean;
@@ -27,7 +28,7 @@ interface StackStats {
   edit_orphans: number;
 }
 
-type Tab = "compute" | "ai" | "backup" | "access";
+type Tab = "family" | "ai" | "backup" | "advanced";
 
 const CARD = "rounded-2xl border border-hairline bg-surface p-5 text-ink";
 const H2 = "flex items-center gap-2 text-sm font-semibold";
@@ -35,7 +36,7 @@ const SUB = "mt-1 text-[11px] text-ink-3";
 const INSET = "rounded-xl border border-hairline bg-surface-2";
 const INPUT =
   "rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs text-ink outline-none transition placeholder:text-ink-3 focus:border-accent/60";
-const BTN_DARK = "rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-canvas transition hover:opacity-90 disabled:opacity-50";
+const BTN_DARK = "rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50";
 const BTN_LIGHT =
   "inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs font-medium text-ink transition hover:bg-hover disabled:opacity-50";
 
@@ -43,6 +44,7 @@ export function ComputePluginsView({
   computeNodes,
   plugins,
   vaults,
+  users,
   visionState,
   catalog,
   canInvite,
@@ -53,12 +55,13 @@ export function ComputePluginsView({
 }: Props) {
   const { tr, locale } = useI18n();
   const n = (v: number) => v.toLocaleString(locale);
-  const [tab, setTab] = useState<Tab>("compute");
+  const [tab, setTab] = useState<Tab>("family");
   const [nodeUrl, setNodeUrl] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [dry, setDry] = useState<Record<string, StackStats>>({});
   const [invite, setInvite] = useState<{ url: string; expires_at: string } | null>(null);
   const [inviteHint, setInviteHint] = useState("");
+  const [inviteRole, setInviteRole] = useState<"co_admin" | "editor" | "viewer">("co_admin");
   const [copied, setCopied] = useState(false);
   const lutInput = useRef<HTMLInputElement | null>(null);
 
@@ -107,7 +110,7 @@ export function ComputePluginsView({
   const makeInvite = () =>
     run("invite", async () => {
       const r = await api<{ invite_path: string; expires_at: string }>("/auth/invite", {
-        body: { role: "co_admin", display_hint: inviteHint.trim() || undefined },
+        body: { role: inviteRole, display_hint: inviteHint.trim() || undefined },
       });
       const url = `${window.location.origin}${r.invite_path}`;
       setInvite({ url, expires_at: r.expires_at });
@@ -146,10 +149,10 @@ export function ComputePluginsView({
   const onlineNodes = computeNodes.filter((x) => x.online).length;
 
   const TABS: { id: Tab; label: string }[] = [
-    { id: "compute", label: tr("算力与索引", "Compute & Indexing") },
+    { id: "family", label: tr("家庭成员", "Family") },
     { id: "ai", label: tr("AI 与插件", "AI & Plugins") },
-    { id: "backup", label: tr("备份与远程", "Backup & Link") },
-    { id: "access", label: tr("API 与家庭成员", "API & Family") },
+    { id: "backup", label: tr("备份与远程访问", "Backup & Remote") },
+    { id: "advanced", label: tr("高级", "Advanced") },
   ];
 
   /* ---------------------------------------------------------------- Compute & Indexing */
@@ -182,7 +185,7 @@ export function ComputePluginsView({
           onClick={() => run("vision4", () => onStartVisionIndex(false, 4))}
           className={BTN_LIGHT}
         >
-          <Sparkles className="h-3.5 w-3.5 text-violet-500 dark:text-violet-300" /> {tr("GPU 视觉索引（4 路并发）", "GPU vision index (4× concurrency)")}
+          {tr("加快索引", "Index faster")}
         </button>
         <button disabled={busy === "prewarm-thumbs"} onClick={() => prewarm("thumbs")} className={BTN_LIGHT}>
           <Image className="h-3.5 w-3.5 text-accent" /> {tr("预热缩略图", "Prewarm thumbnails")}
@@ -225,11 +228,11 @@ export function ComputePluginsView({
                       {h?.node_name ?? node.name}
                       <span className="font-normal text-ink-3">{node.online ? `${node.latency_ms} ms` : tr("离线", "offline")}</span>
                     </div>
-                    <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-3">{node.endpoint_url}</div>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">{node.endpoint_url}</div>
                   </div>
                   <button
                     onClick={() => run(`rm-${node.id}`, async () => (await api(`/compute/nodes/${node.id}`, { method: "DELETE" }), await onRefresh()))}
-                    className="mora-mutate rounded p-1 text-ink-3 transition hover:bg-danger/10 hover:text-danger"
+                    className="mora-mutate rounded-lg p-1 text-ink-3 transition hover:bg-danger/10 hover:text-danger"
                     title={tr("移除节点", "Remove node")}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -244,7 +247,7 @@ export function ComputePluginsView({
                       </span>
                     </div>
                     <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-hover">
-                      <div className="h-full rounded-full bg-gradient-to-r from-accent to-violet-500" style={{ width: `${vram}%` }} />
+                      <div className="h-full rounded-full bg-accent" style={{ width: `${vram}%` }} />
                     </div>
                   </div>
                 )}
@@ -304,9 +307,9 @@ export function ComputePluginsView({
                 <div className="min-w-0">
                   <div className="font-semibold">
                     {v.name}{" "}
-                    {v.read_only_fs && <span className="ml-1 rounded bg-hover px-1.5 text-[10px] font-normal text-ink-3">{tr("只读", "read-only")}</span>}
+                    {v.read_only_fs && <span className="ml-1 rounded-full bg-hover px-1.5 text-[11px] font-normal text-ink-3">{tr("只读", "read-only")}</span>}
                   </div>
-                  <div className="truncate font-mono text-[10.5px] text-ink-3">{v.root_path ?? tr("托管图库", "Managed library")}</div>
+                  <div className="truncate font-mono text-[11px] text-ink-3">{v.root_path ?? tr("托管图库", "Managed library")}</div>
                 </div>
                 {v.root_path && (
                   <div className="mora-mutate flex shrink-0 gap-1.5">
@@ -331,7 +334,7 @@ export function ComputePluginsView({
                   ).map(([k, val]) => (
                     <div key={k}>
                       <div className="text-sm font-semibold tabular-nums">{n(val)}</div>
-                      <div className="text-[10px] text-ink-3">{k}</div>
+                      <div className="text-[11px] text-ink-3">{k}</div>
                     </div>
                   ))}
                 </div>
@@ -348,7 +351,7 @@ export function ComputePluginsView({
   const pluginsCard = (
     <section className={CARD}>
       <h2 className={H2}>
-        <Plug className="h-4 w-4 text-violet-500 dark:text-violet-300" /> {tr("已安装插件", "Installed Plugins")}
+        <Plug className="h-4 w-4 text-ink-3" /> {tr("已安装插件", "Installed Plugins")}
       </h2>
       <div className="mt-3 divide-y divide-hairline">
         {plugins.length === 0 && catalog.stages.every((s) => s.kind !== "custom") && (
@@ -369,7 +372,7 @@ export function ComputePluginsView({
             <div key={s.id} className="flex items-center gap-3 py-2.5 text-xs">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
               <span className="font-medium">{s.name}</span>
-              <span className="rounded bg-warm/15 px-1.5 py-0.5 font-mono text-[10px] text-warm">@mora_filter</span>
+              <span className="rounded-full bg-warm/15 px-1.5 py-0.5 font-mono text-[11px] text-warm">@mora_filter</span>
               <span className="truncate text-ink-3">{s.description}</span>
             </div>
           ))}
@@ -421,19 +424,31 @@ export function ComputePluginsView({
       <h2 className={H2}>
         <UserPlus className="h-4 w-4 text-emerald-600 dark:text-emerald-400" /> {tr("邀请家庭成员", "Invite Family")}
       </h2>
-      <p className={SUB}>{tr("一次性链接 · 加入后成为共享图库的共同管理员。", "One-time link · joins as co-admin of the shared library.")}</p>
-      <div className="mt-3 flex gap-2">
+      <p className={SUB}>
+        {tr("生成一次性邀请链接，家人打开后即可按所选角色加入共享图库。", "One-time link — joins the shared library with the selected role.")}
+      </p>
+      <div className="mt-3 flex flex-wrap gap-2">
         <input
           value={inviteHint}
           onChange={(e) => setInviteHint(e.target.value)}
           placeholder={tr("称呼提示（可选）", "Name hint (optional)")}
-          className={`flex-1 ${INPUT}`}
+          className={`min-w-[160px] flex-1 ${INPUT}`}
         />
+        <select
+          aria-label={tr("角色", "Role")}
+          value={inviteRole}
+          onChange={(e) => setInviteRole(e.target.value as "co_admin" | "editor" | "viewer")}
+          className={INPUT}
+        >
+          <option value="co_admin">{tr("共同管理员", "Co-admin")}</option>
+          <option value="editor">{tr("编辑者", "Editor")}</option>
+          <option value="viewer">{tr("仅查看", "Viewer")}</option>
+        </select>
         <button
           disabled={!canInvite || busy === "invite"}
           onClick={makeInvite}
           title={canInvite ? "" : tr("以所有者或共同管理员身份登录后才能邀请", "Sign in as an owner or co-admin to invite")}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-700 disabled:opacity-40"
         >
           <Link2 className="h-3.5 w-3.5" /> {tr("生成链接", "Create link")}
         </button>
@@ -451,7 +466,7 @@ export function ComputePluginsView({
         </button>
       )}
       {invite && (
-        <div className="mt-1 text-[10.5px] text-ink-3">
+        <div className="mt-1 text-[11px] text-ink-3">
           {tr("过期时间", "Expires")} {new Date(invite.expires_at).toLocaleString(locale)}
         </div>
       )}
@@ -462,13 +477,7 @@ export function ComputePluginsView({
     <div className="mx-auto max-w-5xl space-y-5 pb-16 text-ink">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">{tr("设置与算力", "Settings & Compute")}</h1>
-          <p className="mt-0.5 text-xs text-ink-3">
-            {tr(
-              "GPU 节点、索引流水线、AI 与插件、加密备份、远程访问和家庭成员。",
-              "GPU nodes, indexing pipelines, AI & plugins, encrypted backup, remote access and family members.",
-            )}
-          </p>
+          <h1 className="text-xl font-semibold tracking-tight">{tr("设置", "Settings")}</h1>
         </div>
       </div>
 
@@ -490,11 +499,10 @@ export function ComputePluginsView({
         </div>
       </div>
 
-      {tab === "compute" && (
+      {tab === "family" && (
         <>
-          {pipelines}
-          {gpuNodes}
-          {vaultsCard}
+          <FamilyMembersCard users={users} />
+          {inviteCard}
         </>
       )}
 
@@ -514,10 +522,12 @@ export function ComputePluginsView({
         </>
       )}
 
-      {tab === "access" && (
+      {tab === "advanced" && (
         <>
+          {pipelines}
+          {gpuNodes}
+          {vaultsCard}
           <ApiTokensCard onToast={onToast} />
-          {inviteCard}
         </>
       )}
     </div>
@@ -561,12 +571,12 @@ function PluginRow({
         <span className={`h-2 w-2 shrink-0 rounded-full ${enabled && (online || !plugin.endpoint_url) ? "bg-emerald-500" : "bg-danger"}`} />
         <div className="min-w-0 flex-1">
           <div className="truncate font-medium">{plugin.name}</div>
-          <div className="truncate text-[10.5px] text-ink-3">
+          <div className="truncate text-[11px] text-ink-3">
             v{plugin.version} · {plugin.capabilities.join(" · ")}
           </div>
         </div>
         {schema.length > 0 && (
-          <button onClick={() => setOpen((v) => !v)} className="mora-mutate rounded-lg px-2 py-1 text-[11px] text-ink-2 transition hover:bg-hover">
+          <button onClick={() => setOpen((v) => !v)} className="mora-mutate rounded-lg px-2 py-1 text-xs text-ink-2 transition hover:bg-hover">
             {open ? tr("收起", "Close") : tr("配置", "Configure")}
           </button>
         )}
@@ -580,7 +590,7 @@ function PluginRow({
           className={`mora-mutate relative h-5 w-9 shrink-0 rounded-full transition ${enabled ? "bg-emerald-500" : "bg-hairline-strong"}`}
           title={enabled ? tr("停用", "Disable") : tr("启用", "Enable")}
         >
-          <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${enabled ? "left-[18px]" : "left-0.5"}`} />
+          <span className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform duration-150 ease-out ${enabled ? "translate-x-4" : "translate-x-0"}`} />
         </button>
       </div>
       {open && (
@@ -614,7 +624,7 @@ function PluginRow({
           <div className="sm:col-span-2">
             <button
               onClick={() => patch({ config }, tr(`已保存 ${plugin.name} 的默认设置`, `Saved ${plugin.name} defaults`))}
-              className="rounded-lg bg-ink px-3 py-1.5 text-[11px] font-medium text-canvas transition hover:opacity-90"
+              className="rounded-lg bg-ink px-3 py-1.5 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98]"
             >
               {tr("保存", "Save")}
             </button>

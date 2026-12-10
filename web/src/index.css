@@ -13,13 +13,29 @@
   --border-strong: rgba(23, 24, 38, 0.16);
   --text-primary: #171826;
   --text-secondary: #525566;
-  --text-muted: #8a8d9e;
+  --text-muted: #767a8c;
   --accent: #4e60ec;
   --accent-soft: rgba(78, 96, 236, 0.11);
   --warm: #e07a38;
   --danger: #dc4b45;
   --bar-bg: rgba(23, 24, 38, 0.94);
   --bar-fg: #ffffff;
+
+  /* Always-dark surfaces (lightbox, darkroom drawer, batch bars, contact sheet) */
+  --darkroom-bg: #0b0c10;
+  --darkroom-panel: #14161d;
+  --darkroom-elevated: #1a1c24;
+  --darkroom-tray: #16130f;
+  --darkroom-warm: #ffa563;
+  --darkroom-warm-soft: #ffc696;
+  --darkroom-ink: #161722;
+  --darkroom-danger: #ff7870;
+  --darkroom-parchment: #e8dcc8;
+
+  /* Motion tokens */
+  --ease-quick: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
 }
 
 .dark {
@@ -32,7 +48,7 @@
   --border-strong: rgba(255, 255, 255, 0.17);
   --text-primary: #f3f4f8;
   --text-secondary: #a6abb9;
-  --text-muted: #6e7485;
+  --text-muted: #7c8294;
   --accent: #7382ff;
   --accent-soft: rgba(115, 130, 255, 0.16);
   --warm: #ffa563;
@@ -56,6 +72,17 @@
   --color-accent-soft: var(--accent-soft);
   --color-warm: var(--warm);
   --color-danger: var(--danger);
+  --color-bar: var(--bar-bg);
+  --color-bar-fg: var(--bar-fg);
+  --color-darkroom-bg: var(--darkroom-bg);
+  --color-darkroom-panel: var(--darkroom-panel);
+  --color-darkroom-elevated: var(--darkroom-elevated);
+  --color-darkroom-tray: var(--darkroom-tray);
+  --color-darkroom-warm: var(--darkroom-warm);
+  --color-darkroom-warm-soft: var(--darkroom-warm-soft);
+  --color-darkroom-ink: var(--darkroom-ink);
+  --color-darkroom-danger: var(--darkroom-danger);
+  --color-darkroom-parchment: var(--darkroom-parchment);
 }
 
 .leaflet-container {
@@ -78,6 +105,12 @@ body,
 }
 .mora-scroll::-webkit-scrollbar {
   display: none;
+}
+
+/* Global keyboard focus ring (invisible on mouse click, crisp on Tab) */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* Darkroom sliders (always rendered on dark darkroom drawer) */
@@ -105,7 +138,7 @@ body,
   border-radius: 9999px;
   background: #fff;
   box-shadow: 0 0 0 3px rgba(255, 165, 99, 0.35);
-  transition: transform 0.12s;
+  transition: transform 120ms var(--ease-quick);
 }
 .mora-range::-moz-range-thumb {
   width: 12px;
@@ -114,15 +147,18 @@ body,
   border-radius: 9999px;
   background: #fff;
   box-shadow: 0 0 0 3px rgba(255, 165, 99, 0.35);
+  transition: transform 120ms var(--ease-quick);
 }
-.mora-range:active::-webkit-slider-thumb {
-  transform: scale(1.25);
+.mora-range:active::-webkit-slider-thumb,
+.mora-range:active::-moz-range-thumb {
+  transform: scale(1.22);
 }
 
+/* Calm, purposeful motion primitives */
 @keyframes mora-rise {
   from {
     opacity: 0;
-    transform: translate(-50%, 12px);
+    transform: translate(-50%, 8px);
   }
   to {
     opacity: 1;
@@ -130,7 +166,160 @@ body,
   }
 }
 .mora-toast {
-  animation: mora-rise 0.22s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  animation: mora-rise 180ms var(--ease-out-expo) both;
+}
+
+@keyframes mora-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes mora-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes mora-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes mora-modal-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+@keyframes mora-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes mora-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mora-backdrop[data-state="open"] {
+  animation: mora-fade-in 180ms var(--ease-out-expo) both;
+}
+.mora-backdrop[data-state="closed"] {
+  animation: mora-fade-out 130ms var(--ease-in) both;
+}
+.mora-dialog[data-state="open"] {
+  animation: mora-modal-in 200ms var(--ease-out-expo) both;
+}
+.mora-dialog[data-state="closed"] {
+  animation: mora-modal-out 130ms var(--ease-in) both;
+}
+.mora-popover {
+  animation: mora-popover-in 150ms var(--ease-out-expo) both;
+}
+.mora-view-enter {
+  /* `backwards`, not `both`: a transform left on the view after the animation would anchor every
+     `position: fixed` overlay inside it (dialogs, drop zones, lightbox) to the view instead of the window. */
+  animation: mora-view-in 180ms var(--ease-out-expo) backwards;
+}
+
+/* Lightbox shell: `backwards` so no transform lingers to re-anchor its `fixed` loupe patch. */
+.mora-shell[data-state="open"] {
+  animation: mora-modal-in 220ms var(--ease-out-expo) backwards;
+}
+.mora-shell[data-state="closed"] {
+  animation: mora-modal-out 130ms var(--ease-in) forwards;
+}
+
+/* Lightbox drawers: slide up on phones, grow in width beside the stage on desktop. */
+@keyframes mora-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+@keyframes mora-sheet-out {
+  to {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+@keyframes mora-drawer-in {
+  from {
+    width: 0;
+    opacity: 0.4;
+  }
+}
+@keyframes mora-drawer-out {
+  to {
+    width: 0;
+    opacity: 0.4;
+  }
+}
+.mora-drawer {
+  overflow: hidden;
+}
+.mora-drawer[data-state="open"] {
+  animation: mora-sheet-in 200ms var(--ease-out-expo) backwards;
+}
+.mora-drawer[data-state="closed"] {
+  animation: mora-sheet-out 170ms var(--ease-in) forwards;
+}
+@media (min-width: 1024px) {
+  .mora-drawer {
+    width: var(--drawer-w);
+    transition: width 200ms var(--ease-out-expo);
+  }
+  .mora-drawer[data-state="open"] {
+    animation-name: mora-drawer-in;
+  }
+  .mora-drawer[data-state="closed"] {
+    animation-name: mora-drawer-out;
+  }
+}
+
+/* Map photo drawer: slides in from the right edge of the map frame. */
+@keyframes mora-slide-in-right {
+  from {
+    opacity: 0.6;
+    transform: translateX(100%);
+  }
+}
+@keyframes mora-slide-out-right {
+  to {
+    opacity: 0.6;
+    transform: translateX(100%);
+  }
+}
+.mora-slide-right[data-state="open"] {
+  animation: mora-slide-in-right 220ms var(--ease-out-expo) backwards;
+}
+.mora-slide-right[data-state="closed"] {
+  animation: mora-slide-out-right 160ms var(--ease-in) forwards;
 }
 
 /* Developing tray: the physical GPU render fades in over the instant WebGL LUT. */
@@ -143,23 +332,22 @@ body,
   }
 }
 .mora-develop {
-  animation: mora-develop 900ms cubic-bezier(0.22, 1, 0.36, 1);
-  transition: opacity 900ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-@keyframes mora-fade-out {
-  0%,
-  70% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-.mora-developed-label {
-  animation: mora-fade-out 1.5s ease-out forwards;
+  animation: mora-develop 650ms var(--ease-out-expo);
+  transition: opacity 650ms var(--ease-out-expo);
 }
 
 /* Read-only public demo: anything that writes is hidden. */
 [data-demo] .mora-mutate {
   display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

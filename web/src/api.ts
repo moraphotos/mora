@@ -70,6 +70,7 @@ export const media = {
     `/api/v1/assets/${id}/original${share ? `?share=${encodeURIComponent(share)}` : ""}`,
   stream: (id: string, share?: string) =>
     `/api/v1/assets/${id}/stream${share ? `?share=${encodeURIComponent(share)}` : ""}`,
+  shareZip: (token: string) => `/api/v1/share/${encodeURIComponent(token)}/download.zip`,
 };
 
 export function downloadBlob(blob: Blob, filename: string) {
@@ -101,6 +102,34 @@ export function downloadAssets(items: { id: string; original_filename?: string }
     if (idx === 0) run();
     else setTimeout(run, idx * 220);
   });
+}
+
+/** Download multiple assets or an entire album as a server-streamed uncompressed ZIP; falls back gracefully on 404. */
+export async function downloadZip(
+  body: { asset_ids?: string[]; album_id?: string; filename?: string },
+  fallbackItems?: { id: string; original_filename?: string }[]
+): Promise<boolean> {
+  if (!body.album_id && body.asset_ids && body.asset_ids.length === 1 && fallbackItems?.length === 1) {
+    downloadUrl(media.original(fallbackItems[0].id), fallbackItems[0].original_filename);
+    return true;
+  }
+  const res = await fetch("/api/v1/download/zip", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.status === 404 && fallbackItems?.length) {
+    downloadAssets(fallbackItems);
+    return false;
+  }
+  if (!res.ok) throw await errorOf(res);
+  const blob = await res.blob();
+  const disp = res.headers.get("content-disposition") ?? "";
+  const m = disp.match(/filename="?([^"]+)"?/i);
+  const name = m?.[1] || body.filename || "mora-photos.zip";
+  downloadBlob(blob, name.endsWith(".zip") ? name : `${name}.zip`);
+  return true;
 }
 
 export function formatBytes(n: number): string {

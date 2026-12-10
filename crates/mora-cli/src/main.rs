@@ -48,6 +48,10 @@ enum Commands {
         #[arg(long, env = "MORA_WEB_DIST")]
         web_dist: Option<PathBuf>,
 
+        /// Optional offline map directory (`planet.pmtiles`, `fonts/`, `sprites/`), served at `/maps`
+        #[arg(long, env = "MORA_MAP_DIR")]
+        map_dir: Option<PathBuf>,
+
         /// LAN/Cloud GPU compute endpoint(s), e.g. http://192.168.31.25:8120
         #[arg(
             long = "gpu-endpoint",
@@ -298,6 +302,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             db,
             cache_dir,
             web_dist,
+            map_dir,
             gpu_endpoints,
             scan_dir,
             nas_gpu_root,
@@ -362,6 +367,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 mora_server::ServerConfig {
                     cache_dir,
                     web_dist,
+                    map_dir,
                     nas_gpu_root,
                     gpu_token,
                     auth_disabled,

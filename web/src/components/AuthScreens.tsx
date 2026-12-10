@@ -1,5 +1,5 @@
 import { FormEvent, ReactNode, useEffect, useState } from "react";
-import { Languages, Monitor, Moon, Sun } from "lucide-react";
+import { Languages, Loader2, Monitor, Moon, Sun } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import { useTheme } from "../theme";
@@ -31,17 +31,15 @@ export function ThemeLangDock({ className = "", stretch = false }: { className?:
 
 /* ------------------------------------------------------------------ auth screens */
 
-function Shell({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
-  const { tr } = useI18n();
+function Shell({ title, subtitle, children }: { title: string; subtitle?: string; children: ReactNode }) {
   return (
-    <div className="relative flex min-h-screen items-center justify-center bg-canvas px-5 text-ink">
+    <div className="relative flex min-h-screen items-center justify-center bg-canvas px-5 py-16 text-ink">
       <ThemeLangDock className="absolute right-4 top-4" />
       <div className="w-full max-w-[360px]">
         <img src="/mora-icon.svg" alt="Mora" className="h-11 w-11 rounded-2xl shadow-sm" />
         <h1 className="mt-6 text-[22px] font-semibold tracking-tight">{title}</h1>
-        <p className="mt-1 text-[13px] leading-relaxed text-ink-2">{subtitle}</p>
+        {subtitle && <p className="mt-1 text-[13px] leading-relaxed text-ink-2">{subtitle}</p>}
         <div className="mt-7">{children}</div>
-        <p className="mt-10 text-[11px] text-ink-3">{tr("Mora Photos · 家庭图库，存在你自己的硬盘上。", "Mora Photos · your family library, on your own disks.")}</p>
       </div>
     </div>
   );
@@ -51,10 +49,10 @@ function Field(props: React.InputHTMLAttributes<HTMLInputElement> & { label: str
   const { label, ...rest } = props;
   return (
     <label className="block">
-      <span className="text-[11px] font-medium text-ink-2">{label}</span>
+      <span className="text-xs font-medium text-ink-2">{label}</span>
       <input
         {...rest}
-        className="mt-1 w-full rounded-xl border border-hairline-strong bg-surface px-3.5 py-2.5 text-sm text-ink outline-none transition placeholder:text-ink-3 focus:border-accent focus:ring-4 focus:ring-accent-soft"
+        className="mt-1 w-full rounded-lg border border-hairline-strong bg-surface px-3.5 py-2.5 text-sm text-ink outline-none transition placeholder:text-ink-3 focus:border-accent focus:ring-4 focus:ring-accent-soft"
       />
     </label>
   );
@@ -79,13 +77,14 @@ function useSubmit(fn: () => Promise<unknown>, onDone: () => void) {
   return { error, busy, submit };
 }
 
-function Submit({ busy, children }: { busy: boolean; children: ReactNode }) {
+function Submit({ busy, busyLabel, children }: { busy: boolean; busyLabel?: string; children: ReactNode }) {
   return (
     <button
       disabled={busy}
-      className="mt-2 w-full rounded-xl bg-ink py-2.5 text-sm font-medium text-canvas transition hover:opacity-90 disabled:opacity-50"
+      className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-ink py-2.5 text-sm font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
     >
-      {busy ? "…" : children}
+      {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+      {busy ? busyLabel ?? children : children}
     </button>
   );
 }
@@ -104,11 +103,16 @@ export function SetupScreen({ onDone }: { onDone: () => void }) {
   return (
     <Shell
       title={tr("欢迎使用 Mora Photos", "Welcome to Mora Photos")}
-      subtitle={tr("为这个家庭图库创建管理员账号，之后可以邀请家人加入。", "Create the owner account for this household library. You can invite family members afterwards.")}
+      subtitle={tr("创建管理员账号以开始使用，之后可以随时邀请家人加入。", "Create the owner account to get started. You can invite family members afterwards.")}
     >
       <form onSubmit={submit} className="space-y-3">
         <Field label={tr("用户名", "Username")} value={username} onChange={(e) => setUsername(e.target.value)} autoFocus required autoComplete="username" />
-        <Field label={tr("显示名称", "Display name")} value={displayName} onChange={(e) => setDisplayName(e.target.value)} placeholder={username || "Lucas"} />
+        <Field
+          label={tr("显示名称", "Display name")}
+          value={displayName}
+          onChange={(e) => setDisplayName(e.target.value)}
+          placeholder={username || tr("例如：小陈", "Your name")}
+        />
         <Field
           label={tr("密码（至少 8 位）", "Password (8+ characters)")}
           type="password"
@@ -119,7 +123,9 @@ export function SetupScreen({ onDone }: { onDone: () => void }) {
           autoComplete="new-password"
         />
         <Err error={error} />
-        <Submit busy={busy}>{tr("创建管理员账号", "Create owner account")}</Submit>
+        <Submit busy={busy} busyLabel={tr("正在创建…", "Creating…")}>
+          {tr("创建管理员账号", "Create owner account")}
+        </Submit>
       </form>
     </Shell>
   );
@@ -131,12 +137,14 @@ export function LoginScreen({ onDone }: { onDone: () => void }) {
   const [password, setPassword] = useState("");
   const { error, busy, submit } = useSubmit(() => api("/auth/login", { body: { login, password } }), onDone);
   return (
-    <Shell title={tr("登录", "Sign in")} subtitle={tr("你的家庭照片图库。", "Your household photo library.")}>
+    <Shell title={tr("登录 Mora Photos", "Sign in to Mora Photos")}>
       <form onSubmit={submit} className="space-y-3">
         <Field label={tr("用户名或邮箱", "Username or email")} value={login} onChange={(e) => setLogin(e.target.value)} autoFocus required autoComplete="username" />
         <Field label={tr("密码", "Password")} type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" />
         <Err error={error} />
-        <Submit busy={busy}>{tr("登录", "Sign in")}</Submit>
+        <Submit busy={busy} busyLabel={tr("正在登录…", "Signing in…")}>
+          {tr("登录", "Sign in")}
+        </Submit>
       </form>
     </Shell>
   );
@@ -180,18 +188,32 @@ export function InviteScreen({ token, onDone }: { token: string; onDone: () => v
     );
   }
 
-  const role = invite?.role.replace("_", "-") ?? "";
+  const roleLabels: Record<string, [string, string]> = {
+    owner: ["管理员", "Owner"],
+    co_admin: ["共同管理员", "Co-admin"],
+    editor: ["家庭成员", "Editor"],
+    member: ["家庭成员", "Member"],
+    viewer: ["只读成员", "Viewer"],
+  };
+  const rolePair = invite?.role ? roleLabels[invite.role] : undefined;
+  const role = rolePair ? tr(rolePair[0], rolePair[1]) : invite?.role ?? "";
   const until = invite ? new Date(invite.expires_at).toLocaleDateString(locale) : "";
   return (
     <Shell
-      title={tr("你收到了一份邀请", "You're invited")}
+      title={tr("收到家庭图库邀请", "You're invited")}
       subtitle={
         invite
-          ? tr(`以 ${role} 身份加入这个家庭的 Mora 图库，链接有效期至 ${until}。`, `Join this family's Mora library as ${role}. Link valid until ${until}.`)
+          ? tr(`将以“${role}”身份加入图库，邀请有效期至 ${until}。`, `Join this library as ${role}. Link valid until ${until}.`)
           : tr("正在核对邀请…", "Checking your invite…")
       }
     >
-      {invite && (
+      {!invite ? (
+        <div className="space-y-3" aria-hidden>
+          <div className="h-14 animate-pulse rounded-lg bg-surface-2" />
+          <div className="h-14 animate-pulse rounded-lg bg-surface-2" />
+          <div className="h-14 animate-pulse rounded-lg bg-surface-2" />
+        </div>
+      ) : (
         <form onSubmit={submit} className="space-y-3">
           <Field label={tr("你的名字", "Your name")} value={name} onChange={(e) => setName(e.target.value)} autoFocus required />
           <Field label={tr("邮箱（可选）", "Email (optional)")} type="email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" />
@@ -205,7 +227,9 @@ export function InviteScreen({ token, onDone }: { token: string; onDone: () => v
             autoComplete="new-password"
           />
           <Err error={error} />
-          <Submit busy={busy}>{tr("加入图库", "Join the library")}</Submit>
+          <Submit busy={busy} busyLabel={tr("正在加入…", "Joining…")}>
+            {tr("加入图库", "Join the library")}
+          </Submit>
         </form>
       )}
     </Shell>

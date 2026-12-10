@@ -14,24 +14,30 @@ import {
   Eye,
   EyeOff,
   Film,
+  FlipHorizontal2,
+  FlipVertical2,
   Heart,
   Info,
   LayoutGrid,
   Layers,
   Link2,
   Pin,
+  Redo2,
   RotateCcw,
+  RotateCw,
   Save,
   ScanSearch,
   Share2,
   SlidersHorizontal,
   Square,
+  Star,
   SunMedium,
   Trash2,
+  Undo2,
   Upload,
   X,
 } from "lucide-react";
-import { Album, Asset, ComputeNodeStatus, Stage, StackDetail, StackLayer, UiControl, formatCamera } from "../types";
+import { Album, Asset, ComputeNodeStatus, Stage, StackDetail, StackLayer, TimelineItem, UiControl, formatCamera } from "../types";
 import { api, apiBlob, downloadBlob, downloadUrl, isTyping, media, RenderResult } from "../api";
 import {
   BUILTIN_STAGES,
@@ -44,6 +50,7 @@ import {
   extractRecipe,
   filmStockOf,
   hasActiveEdits,
+  isGeometryDefault,
   mergeStages,
   prettyStock,
   recipeClipboard,
@@ -52,9 +59,11 @@ import {
   useRecipeClipboard,
 } from "../darkroom";
 import { useI18n } from "../i18n";
+import { assetCache, fetchAssetCached, fetchStackCached, invalidateAsset, prefetchNeighbor, stackCache } from "../cache";
 import { WebGLLutCanvas, preloadLut } from "./WebGLLutCanvas";
 import { AssetInfoPanel } from "./AssetInfoPanel";
 import { FaceBoxes } from "./FaceBoxes";
+import { useDismiss, usePresence, useStageGestures } from "../ui";
 
 interface Props {
   ids: string[];
@@ -69,17 +78,76 @@ interface Props {
   onDelete: (asset: Asset, scope: "stack" | "layer") => void;
   onLutsChanged: () => void;
   onJumpToEntity: (entityId: string) => void;
+  onJumpToAlbum?: (albumId: string) => void;
   onToast: (msg: string) => void;
   readOnly?: boolean;
   /** `?stock=` / `#recipe=` deep link: applied once, when the first photo's stack has loaded. */
   deepLink?: { stock: string | null; stages: Stage[] | null } | null;
+  /** The grid row for an id, so the viewer can paint instantly before `/assets/{id}` returns. */
+  getSeed?: (id: string) => TimelineItem | undefined;
+  /** Mount state from the parent's `usePresence`, so closing fades out instead of cutting. */
+  presence?: "open" | "closed";
+}
+
+/** A display-only `Asset` built from a timeline row; replaced by the real record as soon as it arrives. */
+function seedAsset(s: TimelineItem): Asset {
+  return {
+    id: s.id,
+    vault_id: s.vault_id ?? "",
+    uploaded_by_user_id: "",
+    rel_path: s.original_filename,
+    mime_type: "",
+    media_type: s.media_type,
+    width: s.width,
+    height: s.height,
+    camera_make: null,
+    camera_model: s.camera_model,
+    exif: {},
+    latitude: null,
+    longitude: null,
+    is_favorite: s.is_favorite,
+    is_archived: false,
+    rating: 0,
+    caption: "",
+    ocr_text: "",
+    dominant_color: s.dominant_color,
+    quality_score: null,
+    is_blurry: false,
+    vision_indexed_at: null,
+    tags: [],
+    has_recipe: s.has_recipe,
+    taken_at: s.captured_at || null,
+    trashed_at: null,
+    trashed_by_user_id: null,
+    trash_reason: null,
+    created_at: s.captured_at,
+    stack_id: s.stack_id,
+    stack_role: s.stack_role,
+    duration_ms: s.duration_ms,
+    trip_folder: s.trip_folder,
+    stack_count: s.stack_count,
+    has_raw: s.has_raw,
+    has_edit: s.has_edit,
+  };
 }
 
 type CompareView = "single" | "split2" | "split3";
 type Panel = "darkroom" | "info" | null;
 type Tr = (zh: string, en: string) => string;
 
-const BUILTIN_IDS = ["raw_develop", "spektrafilm", "cube_lut", "film_frame"];
+const BUILTIN_IDS = ["geometry", "raw_develop", "spektrafilm", "cube_lut", "film_frame"];
+
+const CROP_PRESETS: { id: string; zh: string; en: string; ar: number | null }[] = [
+  { id: "free", zh: "原比例", en: "Free", ar: null },
+  { id: "1:1", zh: "1:1", en: "1:1", ar: 1 },
+  { id: "4:3", zh: "4:3", en: "4:3", ar: 4 / 3 },
+  { id: "3:2", zh: "3:2", en: "3:2", ar: 3 / 2 },
+  { id: "16:9", zh: "16:9", en: "16:9", ar: 16 / 9 },
+  { id: "4:5", zh: "4:5", en: "4:5", ar: 4 / 5 },
+];
+
+const cloneStages = (list: Stage[]): Stage[] => list.map((s) => ({ ...s, params: { ...s.params } }));
+const stagesEqual = (a: Stage[], b: Stage[]): boolean => JSON.stringify(a) === JSON.stringify(b);
 
 /* ------------------------------------------------------------------ copy */
 
@@ -118,9 +186,9 @@ const ZH_LABEL: Record<string, string> = {
   wb_tint_shift: "色调偏移",
   halation: "高光光晕",
   grain: "胶片颗粒",
-  grain_seed: "颗粒种子",
+  grain_seed: "颗粒纹理样式",
   pro_mist: "黑柔滤镜",
-  dir_couplers: "DIR 耦合剂",
+  dir_couplers: "色彩串扰抑制",
   enlarger_y: "放大机黄滤 (CC)",
   enlarger_m: "放大机品滤 (CC)",
   print_exposure: "相纸曝光",
@@ -204,7 +272,7 @@ function Divider({ value, onChange }: { value: number; onChange: (v: number) => 
       }}
     >
       <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-white/90 shadow-[0_0_8px_rgba(0,0,0,0.7)]" />
-      <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/70 bg-black/60 text-[10px] text-white backdrop-blur">
+      <div className="absolute left-1/2 top-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/70 bg-black/60 text-[11px] text-white backdrop-blur">
         ↔
       </div>
     </div>
@@ -243,7 +311,7 @@ function Slider({
     <div className="space-y-0.5">
       <div className="flex items-center justify-between text-[11.5px]" onDoubleClick={reset} title={tr("双击恢复默认", "Double-click to reset")}>
         <span className="select-none text-white/75">{label}</span>
-        <span className={`select-none font-mono text-[10.5px] tabular-nums ${changed ? "text-[#FFC696]" : "text-white/35"}`}>
+        <span className={`select-none font-mono text-[11px] tabular-nums ${changed ? "text-darkroom-warm-soft" : "text-white/35"}`}>
           {min < 0 && value > 0 ? "+" : ""}
           {value.toFixed(digits)}
         </span>
@@ -265,14 +333,20 @@ function Slider({
 
 function Toggle({ on, onClick }: { on: boolean; onClick: () => void }) {
   return (
-    <button onClick={onClick} className={`relative h-5 w-9 shrink-0 rounded-full transition ${on ? "bg-[#FFA563]" : "bg-white/15"}`}>
-      <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all ${on ? "left-[18px]" : "left-0.5"}`} />
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      onClick={onClick}
+      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors duration-150 ${on ? "bg-darkroom-warm" : "bg-white/15"}`}
+    >
+      <span className={`absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white transition-transform duration-150 ease-out ${on ? "translate-x-4" : "translate-x-0"}`} />
     </button>
   );
 }
 
 const SELECT_CLS =
-  "w-full rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/25 [&>option]:bg-[#14161D]";
+  "w-full rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-xs text-white outline-none focus:border-white/25 [&>option]:bg-darkroom-panel";
 
 /** Any stage control (slider / select / toggle / text), labelled in the active language. */
 function ControlRow({ c, value, onLive, onCommit }: { c: UiControl; value: unknown; onLive: (v: unknown) => void; onCommit: (v?: unknown) => void }) {
@@ -330,12 +404,16 @@ function Accordion({ title, tag, children }: { title: string; tag?: string; chil
   const [open, setOpen] = useState(false);
   return (
     <div className="border-t border-white/8">
-      <button onClick={() => setOpen((v) => !v)} className="flex w-full items-center gap-2 px-4 py-3 text-left text-[12px] font-medium text-white/85 hover:bg-white/[0.03]">
-        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-white/40 transition ${open ? "" : "-rotate-90"}`} />
+      <button onClick={() => setOpen((v) => !v)} className="flex w-full items-center gap-2 px-4 py-3 text-left text-xs font-medium text-white/85 transition hover:bg-white/[0.03]">
+        <ChevronDown className={`h-3.5 w-3.5 shrink-0 text-white/45 transition-transform duration-200 ${open ? "" : "-rotate-90"}`} />
         <span className="flex-1 truncate">{title}</span>
-        {tag && <span className="max-w-[45%] truncate rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] font-normal text-white/50">{tag}</span>}
+        {tag && <span className="max-w-[45%] truncate rounded-full bg-white/[0.06] px-2 py-0.5 text-[11px] font-normal text-white/55">{tag}</span>}
       </button>
-      {open && <div className="space-y-3.5 px-4 pb-4 pt-0.5">{children}</div>}
+      <div className={`grid transition-[grid-template-rows,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"}`}>
+        <div className="overflow-hidden">
+          <div className="space-y-3.5 px-4 pb-4 pt-0.5">{children}</div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -343,7 +421,7 @@ function Accordion({ title, tag, children }: { title: string; tag?: string; chil
 function SectionTitle({ children, right }: { children: ReactNode; right?: ReactNode }) {
   return (
     <div className="mb-2.5 flex items-center justify-between">
-      <span className="text-[10.5px] font-semibold uppercase tracking-[0.08em] text-white/45">{children}</span>
+      <span className="text-xs font-medium text-white/60">{children}</span>
       {right}
     </div>
   );
@@ -364,21 +442,49 @@ export function LightboxDarkroom({
   onDelete,
   onLutsChanged,
   onJumpToEntity,
+  onJumpToAlbum,
   onToast,
   readOnly = false,
   deepLink = null,
+  getSeed,
+  presence = "open",
 }: Props) {
   const { tr, locale } = useI18n();
   const id = ids[index];
-  const [asset, setAsset] = useState<Asset | null>(null);
-  const [stack, setStack] = useState<StackDetail | null>(null);
+  const [assetState, setAsset] = useState<Asset | null>(null);
+  const [stackState, setStack] = useState<StackDetail | null>(null);
+  // Paint at once: the fetched record, else the cached one, else the grid row; only a cold deep link waits.
+  const asset = useMemo<Asset | null>(() => {
+    if (assetState?.id === id) return assetState;
+    const cached = assetCache.get(id);
+    if (cached) return cached;
+    const seed = getSeed?.(id);
+    return seed ? seedAsset(seed) : null;
+  }, [assetState, id, getSeed]);
+  const stack = useMemo<StackDetail | null>(() => {
+    if (!asset) return null;
+    if (stackState?.stack_id === asset.stack_id) return stackState;
+    return stackCache.get(asset.stack_id) ?? null;
+  }, [stackState, asset]);
   const [layerId, setLayerId] = useState<string | null>(null);
   /** No drawer by default: a pure full-bleed viewer. Only an explicit `?stock=` link opens the darkroom. */
   const [panel, setPanel] = useState<Panel>(() => (deepLink?.stock ? "darkroom" : null));
-  const [menu, setMenu] = useState<"download" | "share" | "more" | null>(null);
+  const [menu, setMenu] = useState<"download" | "actions" | "share" | "export" | "more" | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const closeMenu = useCallback(() => setMenu(null), []);
+  useDismiss(menuRef, !!menu, closeMenu);
   const [shareUrl, setShareUrl] = useState<string | null>(null);
+  const [shareTitle, setShareTitle] = useState("");
+  const [shareAllowDownload, setShareAllowDownload] = useState(true);
+  const [shareExpiry, setShareExpiry] = useState<string>("30");
+  const [exportMaxDim, setExportMaxDim] = useState<number>(0);
+  const [exportFormat, setExportFormat] = useState<"jpeg" | "webp" | "png">("jpeg");
+  const [exportQuality, setExportQuality] = useState<number>(92);
   const [stages, setStages] = useState<Stage[]>([]);
   const stagesRef = useRef<Stage[]>([]);
+  const [undoStack, setUndoStack] = useState<Stage[][]>([]);
+  const [redoStack, setRedoStack] = useState<Stage[][]>([]);
+  const dragStartStagesRef = useRef<Stage[] | null>(null);
   const [hoverStock, setHoverStock] = useState<string | null>(null);
   /** The user has started working in the darkroom for this layer: preview the develop source in WebGL. */
   const [engaged, setEngaged] = useState(false);
@@ -420,12 +526,15 @@ export function LightboxDarkroom({
     setShareUrl(null);
     setVideoMode("direct");
     setVideoReady(false);
-    api<Asset>(`/assets/${id}`)
+    setLayerId(id);
+    // Known stack id (cache or grid row): fetch the stack alongside the asset instead of after it.
+    const knownStack = (assetCache.get(id) ?? getSeed?.(id))?.stack_id;
+    const early = knownStack ? fetchStackCached(knownStack) : null;
+    fetchAssetCached(id)
       .then(async (a) => {
         if (!alive) return;
         setAsset(a);
-        setLayerId(a.id);
-        const st = await api<StackDetail>(`/stacks/${a.stack_id}`).catch(() => null);
+        const st = await (early && a.stack_id === knownStack ? early : fetchStackCached(a.stack_id));
         if (alive) setStack(st);
       })
       .catch((e) => onToast(tr(`无法打开照片：${e.message}`, `Cannot open photo: ${e.message}`)));
@@ -434,6 +543,19 @@ export function LightboxDarkroom({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  // Once the index settles, warm the neighbours so ← / → flip to a ready 1440px preview.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      for (const k of [index + 1, index - 1, index + 2]) {
+        const nid = ids[k];
+        if (!nid) continue;
+        const s = getSeed?.(nid);
+        prefetchNeighbor(nid, s?.stack_id, s?.media_type === "video");
+      }
+    }, 80);
+    return () => clearTimeout(t);
+  }, [index, ids, getSeed]);
 
   const layers = stack?.layers ?? [];
   const layer: Asset | null = layers.find((l) => l.id === layerId) ?? asset;
@@ -470,6 +592,9 @@ export function LightboxDarkroom({
     setRender(null);
     setEngaged(false);
     setHoverStock(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    dragStartStagesRef.current = null;
     setAll(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layer?.id, stack?.stack_id]);
@@ -590,26 +715,90 @@ export function LightboxDarkroom({
     if (develop) renderPipeline(next);
   }
 
-  /** Patch one stage by plugin id. Editing a RAW slider switches the RAW stage on. */
-  function editStage(plugin: string, change: { enabled?: boolean; params?: Record<string, unknown> }, develop: boolean) {
-    setEngaged(true);
-    setAll(
-      stagesRef.current.map((s) =>
-        s.plugin === plugin
-          ? {
-              ...s,
-              enabled: change.enabled ?? (plugin === "raw_develop" && change.params ? true : s.enabled),
-              params: { ...s.params, ...(change.params ?? {}) },
-            }
-          : s
-      ),
-      develop
-    );
+  /** Push one snapshot onto the 30-step darkroom undo history (clears redo). */
+  function pushUndo(prev: Stage[]) {
+    const snap = cloneStages(prev);
+    setUndoStack((s) => [...s.slice(-29), snap]);
+    setRedoStack([]);
   }
 
-  const live = (plugin: string, key: string) => (v: unknown) => editStage(plugin, { params: { [key]: v } }, false);
-  const commit = (plugin: string, key: string) => (v?: unknown) =>
-    v === undefined ? renderPipeline(stagesRef.current) : editStage(plugin, { params: { [key]: v } }, true);
+  function undoDarkroom() {
+    if (!undoStack.length) return;
+    const prev = undoStack[undoStack.length - 1];
+    const cur = cloneStages(stagesRef.current);
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s.slice(-29), cur]);
+    dragStartStagesRef.current = null;
+    setEngaged(hasActiveEdits(prev, catalog));
+    setAll(prev, true);
+  }
+
+  function redoDarkroom() {
+    if (!redoStack.length) return;
+    const next = redoStack[redoStack.length - 1];
+    const cur = cloneStages(stagesRef.current);
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s.slice(-29), cur]);
+    dragStartStagesRef.current = null;
+    setEngaged(hasActiveEdits(next, catalog));
+    setAll(next, true);
+  }
+
+  /** Patch one stage by plugin id. Editing a RAW slider switches the RAW stage on. */
+  function editStage(
+    plugin: string,
+    change: { enabled?: boolean; params?: Record<string, unknown> },
+    develop: boolean,
+    recordSnapshot = develop
+  ) {
+    const prev = dragStartStagesRef.current ?? stagesRef.current;
+    setEngaged(true);
+    const next = stagesRef.current.map((s) =>
+      s.plugin === plugin
+        ? {
+            ...s,
+            enabled: change.enabled ?? (plugin === "raw_develop" && change.params ? true : s.enabled),
+            params: { ...s.params, ...(change.params ?? {}) },
+          }
+        : s
+    );
+    if (recordSnapshot) {
+      dragStartStagesRef.current = null;
+      if (!stagesEqual(prev, next)) pushUndo(prev);
+    }
+    setAll(next, develop);
+  }
+
+  const live = (plugin: string, key: string) => (v: unknown) => {
+    if (!dragStartStagesRef.current) dragStartStagesRef.current = cloneStages(stagesRef.current);
+    editStage(plugin, { params: { [key]: v } }, false, false);
+  };
+  const commit = (plugin: string, key: string) => (v?: unknown) => {
+    if (v === undefined) {
+      const start = dragStartStagesRef.current;
+      dragStartStagesRef.current = null;
+      if (start && !stagesEqual(start, stagesRef.current)) pushUndo(start);
+      renderPipeline(stagesRef.current);
+    } else {
+      editStage(plugin, { params: { [key]: v } }, true, true);
+    }
+  };
+
+  /** Patch lossless geometry params; auto-toggles enabled when non-default. */
+  function updateGeometry(patchParams: Record<string, unknown>, develop: boolean) {
+    if (!develop && !dragStartStagesRef.current) dragStartStagesRef.current = cloneStages(stagesRef.current);
+    const curGeo = stagesRef.current.find((s) => s.plugin === "geometry");
+    const nextParams = { ...(curGeo?.params ?? defaultParams(BUILTIN_STAGES[0])), ...patchParams };
+    const enabled = !isGeometryDefault(nextParams);
+    editStage("geometry", { enabled, params: nextParams }, develop, develop);
+  }
+
+  function commitGeometry() {
+    const start = dragStartStagesRef.current;
+    dragStartStagesRef.current = null;
+    if (start && !stagesEqual(start, stagesRef.current)) pushUndo(start);
+    renderPipeline(stagesRef.current);
+  }
 
   function chooseStock(stock: string | null) {
     if (stock) editStage("spektrafilm", { enabled: true, params: { film_stock: stock } }, true);
@@ -621,9 +810,13 @@ export function LightboxDarkroom({
   }
 
   function resetAll() {
+    const prev = stagesRef.current;
+    const next = defaultStages(catalog, null);
+    if (!stagesEqual(prev, next)) pushUndo(prev);
+    dragStartStagesRef.current = null;
     abortRef.current?.abort();
     setRendering(false);
-    setAll(defaultStages(catalog, null));
+    setAll(next);
     setEngaged(false);
     setHoverStock(null);
     setView("single");
@@ -632,7 +825,19 @@ export function LightboxDarkroom({
     onToast(tr("已恢复原图", "Back to the original"));
   }
 
-  /* ---------------- live WebGL parameters */
+  /* ---------------- live WebGL & geometry parameters */
+  const geoStage = stages.find((s) => s.plugin === "geometry");
+  const geoRotate = ((Math.round(Number(geoStage?.params.rotate_deg ?? 0)) % 360) + 360) % 360;
+  const geoStraighten = Number(geoStage?.params.straighten ?? 0);
+  const geoFlipH = !!geoStage?.params.flip_h;
+  const geoFlipV = !!geoStage?.params.flip_v;
+  const geoCropX = Number(geoStage?.params.crop_x ?? 0);
+  const geoCropY = Number(geoStage?.params.crop_y ?? 0);
+  const geoCropW = Number(geoStage?.params.crop_w ?? 1);
+  const geoCropH = Number(geoStage?.params.crop_h ?? 1);
+  const geoCropped = geoCropW < 0.999 || geoCropH < 0.999 || geoCropX > 0.001 || geoCropY > 0.001;
+  const geoActive = !!geoStage?.enabled && !isGeometryDefault(geoStage.params);
+  const effRatio = geoRotate === 90 || geoRotate === 270 ? 1 / ratio : ratio;
   const filmStage = stages.find((s) => s.plugin === "spektrafilm" && s.enabled);
   const rawStage = stages.find((s) => s.plugin === "raw_develop");
   const rawOn = !!rawStage?.enabled;
@@ -648,14 +853,41 @@ export function LightboxDarkroom({
   const liveWarmth = Number(filmStage?.params.wb_temp_shift ?? 0);
   const gpuFresh = !!render && render.key === stagesKey(stages) && !hoverStock && hasEdits;
 
+  const liveGeoStyle = useMemo<React.CSSProperties | undefined>(() => {
+    if (!geoActive || gpuFresh || peekOriginal || !darkroomOn) return undefined;
+    const rad = (Math.abs(geoStraighten) * Math.PI) / 180;
+    const s = Math.abs(geoStraighten) >= 0.05 ? Math.cos(rad) + Math.max(effRatio, 1 / effRatio) * Math.sin(rad) : 1;
+    const parts = [
+      geoRotate + geoStraighten !== 0 ? `rotate(${geoRotate + geoStraighten}deg)` : "",
+      s !== 1 ? `scale(${s.toFixed(3)})` : "",
+      geoFlipH ? "scaleX(-1)" : "",
+      geoFlipV ? "scaleY(-1)" : "",
+    ].filter(Boolean);
+    return {
+      transform: parts.length ? parts.join(" ") : undefined,
+      clipPath: geoCropped
+        ? `inset(${(geoCropY * 100).toFixed(2)}% ${Math.max(0, (1 - geoCropX - geoCropW) * 100).toFixed(2)}% ${Math.max(0, (1 - geoCropY - geoCropH) * 100).toFixed(2)}% ${(geoCropX * 100).toFixed(2)}%)`
+        : undefined,
+    };
+  }, [geoActive, gpuFresh, peekOriginal, darkroomOn, geoRotate, geoStraighten, geoFlipH, geoFlipV, geoCropped, geoCropX, geoCropY, geoCropW, geoCropH, effRatio]);
+
   /* ---------------- actions */
   const currentName = (asset?.rel_path.split("/").pop() ?? "photo").replace(/\.[^.]+$/, "");
 
   async function patchAsset(targetId: string, p: Record<string, unknown>, msg?: string) {
+    // Optimistic update so star ratings / favorites react immediately.
+    if (targetId === asset?.id && asset) setAsset({ ...asset, ...(p as Partial<Asset>) });
+    if (stack) {
+      setStack({
+        ...stack,
+        layers: stack.layers.map((l) => (l.id === targetId ? { ...l, ...(p as Partial<StackLayer>) } : l)),
+      });
+    }
     try {
       const updated = await api<Asset>(`/assets/${targetId}`, { method: "PATCH", body: { actor_user_id: activeUserId, ...p } });
+      invalidateAsset(targetId, updated.stack_id);
       if (targetId === asset?.id) setAsset(updated);
-      setStack((st) => (st ? { ...st, layers: st.layers.map((l) => (l.id === updated.id ? { ...l, ...updated } : l)) } : st));
+      if (stack) setStack({ ...stack, layers: stack.layers.map((l) => (l.id === updated.id ? { ...l, ...updated } : l)) });
       if (msg) onToast(msg);
       onChanged();
     } catch (e) {
@@ -674,23 +906,31 @@ export function LightboxDarkroom({
     patchAsset(
       coverLayer.id,
       { is_archived: !hidden },
-      hidden ? tr("已恢复到时间线", "Back on the timeline") : tr("已从时间线隐藏，可在侧边栏「已隐藏」找回", "Hidden from timeline — find it in Hidden")
+      hidden ? tr("已恢复到时间线", "Back on the timeline") : tr("已从时间线隐藏，可在侧边栏“已隐藏”找回", "Hidden from timeline — find it in Hidden")
     );
   }
 
   function downloadLayer(l: Asset) {
     setMenu(null);
     downloadUrl(media.original(l.id), fileName(l));
-    onToast(tr(`正在下载「${fileName(l)}」`, `Downloading “${fileName(l)}”`));
+    onToast(tr(`正在下载“${fileName(l)}”`, `Downloading “${fileName(l)}”`));
   }
 
   async function pinCover() {
-    if (!stack || !layer) return;
-    const st = await api<StackDetail>(`/stacks/${stack.stack_id}/pin`, { body: { asset_id: layer.id } });
-    setStack(st);
-    const pinned = st.layers.find((l) => l.id === layer.id);
-    onToast(tr(`已将「${pinned ? layerLabel(pinned, tr) : ""}」设为封面`, `Pinned “${pinned ? layerLabel(pinned, tr) : ""}” as stack cover`));
-    onChanged();
+    if (!stack || !layer || busy) return;
+    setBusy("pin");
+    try {
+      const st = await api<StackDetail>(`/stacks/${stack.stack_id}/pin`, { body: { asset_id: layer.id } });
+      invalidateAsset(layer.id, stack.stack_id);
+      setStack(st);
+      const pinned = st.layers.find((l) => l.id === layer.id);
+      onToast(tr(`已将“${pinned ? layerLabel(pinned, tr) : ""}”设为封面`, `Pinned “${pinned ? layerLabel(pinned, tr) : ""}” as stack cover`));
+      onChanged();
+    } catch (e) {
+      onToast(tr(`设为封面失败：${(e as Error).message}`, `Pin cover failed: ${(e as Error).message}`));
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function saveVirtualCopy() {
@@ -707,10 +947,11 @@ export function LightboxDarkroom({
           grain_seed: Number(filmStage?.params.grain_seed ?? 42) || 42,
         },
       });
-      const st = await api<StackDetail>(`/stacks/${stack.stack_id}`);
-      setStack(st);
+      invalidateAsset(develop.id, stack.stack_id);
+      const st = await fetchStackCached(stack.stack_id, true);
+      if (st) setStack(st);
       setLayerId(created.id);
-      onToast(tr(`已保存虚拟副本「${name}」`, `Saved “${name}” as a Virtual Copy`));
+      onToast(tr(`已保存虚拟副本“${name}”`, `Saved “${name}” as a Virtual Copy`));
       onChanged();
     } catch (e) {
       onToast(tr(`保存虚拟副本失败：${(e as Error).message}`, `Virtual copy failed: ${(e as Error).message}`));
@@ -719,18 +960,31 @@ export function LightboxDarkroom({
     }
   }
 
-  async function exportJpeg() {
+  async function exportImage() {
     setBusy("export");
+    setMenu(null);
     try {
-      const r = await apiBlob("/darkroom/pipeline", {
+      const body: Record<string, unknown> = {
         asset_id: develop.id,
         use_exact_asset: develop.exact,
         stages: activeStages(stages),
         mode: "export",
-      });
+        max_dim: exportMaxDim,
+        format: exportFormat,
+      };
+      if (exportFormat !== "png") {
+        body.quality = exportQuality;
+        body.jpeg_quality = exportQuality;
+      }
+      const r = await apiBlob("/darkroom/pipeline", body);
       URL.revokeObjectURL(r.url);
-      downloadBlob(r.blob, `${currentName}_${filmStockOf(stages) ?? "mora"}.jpg`);
-      onToast(tr("已导出全尺寸 JPG（内嵌 Mora 配方 XMP）", "Exported full-res JPEG with embedded Mora recipe (XMP)"));
+      const ext = exportFormat === "jpeg" ? "jpg" : exportFormat;
+      downloadBlob(r.blob, `${currentName}_${filmStockOf(stages) ?? "mora"}.${ext}`);
+      onToast(
+        exportFormat === "jpeg"
+          ? tr("已导出 JPEG（已保留调色配方）", "Exported JPEG with recipe")
+          : tr(`已导出 ${ext.toUpperCase()}`, `Exported ${ext.toUpperCase()}`)
+      );
     } catch (e) {
       onToast(tr(`导出失败：${(e as Error).message}`, `Export failed: ${(e as Error).message}`));
     } finally {
@@ -744,7 +998,7 @@ export function LightboxDarkroom({
       const r = await apiBlob("/darkroom/bake-lut", { stages: activeStages(stages), format: "cube", size: 33 });
       URL.revokeObjectURL(r.url);
       downloadBlob(r.blob, `${filmStockOf(stages) ?? "mora"}_33.cube`);
-      onToast(tr("已导出 33³ .cube LUT", "Baked 33³ .cube LUT"));
+      onToast(tr("已导出 .cube LUT 文件", "Exported .cube LUT"));
     } catch (e) {
       onToast(tr(`LUT 导出失败：${(e as Error).message}`, `LUT bake failed: ${(e as Error).message}`));
     } finally {
@@ -757,7 +1011,7 @@ export function LightboxDarkroom({
     fd.append("file", file, file.name);
     try {
       const meta = await api<{ id: string; name: string }>("/luts", { method: "POST", body: fd });
-      onToast(tr(`已上传 LUT「${meta.name}」`, `Uploaded LUT “${meta.name}”`));
+      onToast(tr(`已上传 LUT“${meta.name}”`, `Uploaded LUT “${meta.name}”`));
       onLutsChanged();
       setPanel("darkroom");
       editStage("cube_lut", { enabled: true, params: { lut_id: meta.id } }, true);
@@ -832,14 +1086,15 @@ export function LightboxDarkroom({
   }
 
   async function createShareLink() {
-    if (!asset) return;
+    if (!asset || busy) return;
+    setBusy("share");
     try {
       const link = await api<{ token: string }>("/share-links", {
         body: {
-          title: fileName(asset),
+          title: shareTitle.trim() || fileName(asset),
           asset_id: asset.id,
-          allow_download: true,
-          expires_in_days: 14,
+          allow_download: shareAllowDownload,
+          expires_in_days: shareExpiry ? Number(shareExpiry) : null,
           created_by_user_id: activeUserId,
         },
       });
@@ -849,6 +1104,8 @@ export function LightboxDarkroom({
       onToast(tr("分享链接已复制", "Share link copied"));
     } catch (e) {
       onToast((e as Error).message);
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -863,6 +1120,7 @@ export function LightboxDarkroom({
     const c = recipeClipboard.get();
     setMenu(null);
     if (!c) return;
+    pushUndo(stagesRef.current);
     setPanel("darkroom");
     setEngaged(true);
     setAll(mergeStages(catalog, c.stages), true);
@@ -876,10 +1134,11 @@ export function LightboxDarkroom({
     if (/\.cube$/i.test(f.name)) return uploadCube(f);
     try {
       const st = await extractRecipe(f);
+      pushUndo(stagesRef.current);
       setPanel("darkroom");
       setEngaged(true);
       setAll(mergeStages(catalog, st), true);
-      onToast(tr(`已从 ${f.name} 取得胶片配方`, `Stole the film recipe from ${f.name}`));
+      onToast(tr(`已套用 ${f.name} 的胶片配方`, `Applied film recipe from ${f.name}`));
     } catch (err) {
       onToast(tr(`${f.name} 里没有 Mora 配方：${(err as Error).message}`, `No Mora recipe in ${f.name}: ${(err as Error).message}`));
     }
@@ -935,29 +1194,73 @@ export function LightboxDarkroom({
         if (!darkroomOn) return;
         e.preventDefault();
         setPeekOriginal(true);
-      } else if (k.toLowerCase() === "d") togglePanel("darkroom");
+      } else if (k.toLowerCase() === "h" && !readOnly) toggleHidden();
+      else if (k.toLowerCase() === "d") togglePanel("darkroom");
       else if (k.toLowerCase() === "i") togglePanel("info");
       else if (k.toLowerCase() === "l") {
         if (darkroomOn && hasEdits) {
           setLoupe((v) => !v);
           setPatch(null);
         }
-      } else if (k.toLowerCase() === "f" && layer && !readOnly) patchMeta({ is_favorite: !layer.is_favorite });
+      } else if (k.toLowerCase() === "f" && layer && !readOnly) {
+        patchMeta({ is_favorite: !layer.is_favorite });
+      } else if (/^[0-5]$/.test(k) && layer && !readOnly) {
+        const rating = Number(k);
+        patchMeta(
+          { rating },
+          rating ? tr(`已标 ${rating} 星`, `Rated ${rating} star${rating > 1 ? "s" : ""}`) : tr("已清除评分", "Cleared rating")
+        );
+      }
     }
     function onKeyUp(e: KeyboardEvent) {
       if (e.key === " ") setPeekOriginal(false);
     }
+    function onCaptureKey(e: KeyboardEvent) {
+      if (!darkroomOn || isTyping(e)) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const lower = e.key.toLowerCase();
+      if (lower === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redoDarkroom();
+        else undoDarkroom();
+      } else if (!e.shiftKey && lower === "y") {
+        e.preventDefault();
+        redoDarkroom();
+      }
+    }
+    window.addEventListener("keydown", onCaptureKey, true);
     window.addEventListener("keydown", onKey);
     window.addEventListener("keyup", onKeyUp);
     return () => {
+      window.removeEventListener("keydown", onCaptureKey, true);
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("keyup", onKeyUp);
     };
   });
 
+  const singleView = !useGl || !hasEdits || view === "single";
+  const gestures = useStageGestures({
+    enabled: !!layer && !isVideo && singleView && !loupe,
+    onSwipe: (dir) => (dir > 0 ? goNext() : goPrev()),
+    resetKey: `${layer?.id}:${panel}`,
+  });
+  /** The drawer keeps its last content while it slides shut. */
+  const drawerPanel: Panel = panel === "darkroom" && isVideo ? null : panel;
+  const drawer = usePresence(!!drawerPanel, 180);
+  const lastPanelRef = useRef<Panel>(drawerPanel);
+  if (drawerPanel) lastPanelRef.current = drawerPanel;
+  const shownPanel = drawer.mounted ? drawerPanel ?? lastPanelRef.current : null;
+  const sheetPresence = usePresence(!!sheet, 140);
+  const lastSheetRef = useRef(sheet);
+  if (sheet) lastSheetRef.current = sheet;
+  const shownSheet = sheet ?? (sheetPresence.mounted ? lastSheetRef.current : null);
+
   if (!asset || !layer) {
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0C10] text-xs text-white/50">{tr("正在打开…", "Opening…")}</div>
+      <div data-state={presence} className="mora-backdrop fixed inset-0 z-50 flex items-center justify-center bg-darkroom-bg text-xs text-white/50">
+        {tr("正在打开…", "Opening…")}
+      </div>
     );
   }
 
@@ -1016,18 +1319,55 @@ export function LightboxDarkroom({
     return n;
   })();
 
+  const activeCropPreset = (() => {
+    if (!geoCropped) return "free";
+    const curAr = (geoCropW * effRatio) / Math.max(0.001, geoCropH);
+    const match = CROP_PRESETS.find((p) => p.ar !== null && Math.abs(curAr - p.ar) / p.ar < 0.025);
+    return match?.id ?? null;
+  })();
+
+  function applyCropPreset(ar: number | null) {
+    if (ar === null) {
+      updateGeometry({ crop_x: 0, crop_y: 0, crop_w: 1, crop_h: 1 }, true);
+      return;
+    }
+    const round4 = (n: number) => Math.round(n * 10000) / 10000;
+    let cw = 1;
+    let ch = 1;
+    let cx = 0;
+    let cy = 0;
+    if (effRatio > ar) {
+      cw = round4(Math.max(0.05, Math.min(1, ar / effRatio)));
+      cx = round4((1 - cw) / 2);
+    } else {
+      ch = round4(Math.max(0.05, Math.min(1, effRatio / ar)));
+      cy = round4((1 - ch) / 2);
+    }
+    updateGeometry({ crop_x: cx, crop_y: cy, crop_w: cw, crop_h: ch }, true);
+  }
+
+  const geoTag =
+    [
+      geoRotate ? `${geoRotate}°` : null,
+      Math.abs(geoStraighten) >= 0.05 ? `${geoStraighten > 0 ? "+" : ""}${geoStraighten.toFixed(1)}°` : null,
+      geoFlipH || geoFlipV ? tr("翻转", "Flip") : null,
+      geoCropped ? (activeCropPreset && activeCropPreset !== "free" ? activeCropPreset : tr("已裁剪", "Cropped")) : null,
+    ]
+      .filter(Boolean)
+      .join(" · ") || tr("默认", "Default");
+
   const paperTag = paper !== "auto" ? optLabel(paperCtl?.options?.find((o) => o.value === paper) ?? { value: paper, label: paper }, tr) : null;
   const frameTag = frameStyle ? FRAME_STYLES.find((f) => f.value === frameStyle) : null;
   const paperFrameTag = [paperTag, frameTag ? tr(frameTag.zh, frameTag.en) : null].filter(Boolean).join(" · ") || tr("默认", "Default");
 
-  const topBtn = "inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[12px] text-white/70 transition hover:bg-white/10 hover:text-white";
-  const menuCls = "absolute right-0 top-full z-50 mt-1.5 min-w-[220px] rounded-xl border border-white/10 bg-[#1A1C24] p-1 text-[12px] text-white shadow-2xl";
+  const topBtn = "inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs text-white/75 transition hover:bg-white/10 hover:text-white active:scale-[0.98]";
+  const menuCls = "mora-popover absolute right-0 top-full z-50 mt-1.5 min-w-[220px] rounded-xl border border-white/10 bg-darkroom-elevated p-1 text-xs text-white shadow-2xl";
   const menuItem = "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-white/85 hover:bg-white/10 disabled:opacity-35";
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#0B0C10] text-white">
+    <div data-state={presence} className="mora-backdrop fixed inset-0 z-50 flex flex-col bg-darkroom-bg text-white">
       {/* ---------------- Top bar */}
-      <header className="relative z-40 flex shrink-0 items-center justify-between gap-3 border-b border-white/8 bg-[#0B0C10]/90 px-3 py-2 backdrop-blur">
+      <header className="relative z-40 flex shrink-0 items-center justify-between gap-3 border-b border-white/8 bg-darkroom-bg/90 px-3 py-2 backdrop-blur">
         <div className="flex min-w-0 items-center gap-2">
           <button onClick={onClose} className="rounded-lg p-1.5 text-white/70 hover:bg-white/10 hover:text-white" title={tr("返回 (Esc)", "Back (Esc)")}>
             <ArrowLeft className="h-4 w-4" />
@@ -1039,8 +1379,8 @@ export function LightboxDarkroom({
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          {/* Download */}
-          <div className="relative">
+          {/* Download stays one click away (a menu only when the stack has several files). */}
+          <div ref={menu === "download" ? menuRef : undefined} className="relative">
             <button
               onClick={() => (layers.length > 1 ? setMenu((m) => (m === "download" ? null : "download")) : downloadLayer(layer))}
               className={topBtn}
@@ -1052,77 +1392,42 @@ export function LightboxDarkroom({
             </button>
             {menu === "download" && (
               <div className={menuCls}>
-                <div className="px-2.5 pb-1 pt-1.5 text-[10.5px] text-white/40">{tr("下载这一组中的文件", "Download from this stack")}</div>
+                <div className="px-2.5 pb-1 pt-1.5 text-[11px] text-white/40">{tr("下载这一组中的文件", "Download from this stack")}</div>
                 {layers.map((l) => (
                   <button key={l.id} onClick={() => downloadLayer(l)} className={menuItem}>
                     <Download className="h-3.5 w-3.5 text-white/40" />
                     <span className="flex-1 truncate">{layerLabel(l, tr)}</span>
-                    {l.id === layer.id && <span className="text-[10px] text-[#FFC696]">{tr("当前", "Current")}</span>}
+                    {l.id === layer.id && <span className="text-[11px] text-darkroom-warm-soft">{tr("当前", "Current")}</span>}
                   </button>
                 ))}
               </div>
             )}
           </div>
 
-          {/* Hide from timeline */}
-          <button onClick={toggleHidden} className={`mora-mutate ${topBtn}`} title={hidden ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}>
-            {hidden ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
-            <span className="hidden lg:inline">{hidden ? tr("恢复显示", "Unhide") : tr("隐藏", "Hide")}</span>
-          </button>
+          {layer.rating > 0 && (
+            <span
+              className="mr-1 hidden items-center gap-0.5 rounded-full bg-white/[0.07] px-2 py-1 text-[11px] font-medium text-darkroom-warm sm:inline-flex"
+              title={tr(`${layer.rating} 星评分（按 1–5 修改，0 清除）`, `${layer.rating}-star rating (1–5 to rate, 0 to clear)`)}
+            >
+              {Array.from({ length: layer.rating }, (_, i) => (
+                <Star key={i} className="h-3 w-3" fill="currentColor" />
+              ))}
+            </span>
+          )}
 
           <button
             onClick={() => patchMeta({ is_favorite: !layer.is_favorite })}
-            className={`mora-mutate rounded-lg p-2 transition hover:bg-white/10 ${layer.is_favorite ? "text-[#FF6B63]" : "text-white/70 hover:text-white"}`}
+            className={`mora-mutate rounded-lg p-2 transition hover:bg-white/10 active:scale-[0.96] ${layer.is_favorite ? "text-darkroom-danger" : "text-white/70 hover:text-white"}`}
             title={layer.is_favorite ? tr("取消收藏 (F)", "Unfavorite (F)") : tr("收藏 (F)", "Favorite (F)")}
           >
             <Heart className="h-4 w-4" fill={layer.is_favorite ? "currentColor" : "none"} />
-          </button>
-
-          {/* Share */}
-          <div className="mora-mutate relative">
-            <button onClick={() => setMenu((m) => (m === "share" ? null : "share"))} className="rounded-lg p-2 text-white/70 transition hover:bg-white/10 hover:text-white" title={tr("分享", "Share")}>
-              <Share2 className="h-4 w-4" />
-            </button>
-            {menu === "share" && (
-              <div className={`${menuCls} w-72 space-y-2 p-3`}>
-                <div className="text-[12px] font-medium">{tr("分享这张照片", "Share this photo")}</div>
-                <p className="text-[11px] leading-relaxed text-white/50">{tr("生成一个 14 天有效、可下载原图的公开链接。", "Creates a public link, valid for 14 days, with original download.")}</p>
-                {shareUrl ? (
-                  <div className="flex gap-1.5">
-                    <input readOnly value={shareUrl} onFocus={(e) => e.currentTarget.select()} className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1.5 text-[11px] text-white/80 outline-none" />
-                    <button
-                      onClick={() => navigator.clipboard?.writeText(shareUrl).then(() => onToast(tr("已复制", "Copied")))}
-                      className="rounded-lg bg-white/10 px-2.5 text-[11px] hover:bg-white/20"
-                    >
-                      {tr("复制", "Copy")}
-                    </button>
-                  </div>
-                ) : (
-                  <button onClick={createShareLink} className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-white/10 py-1.5 text-[12px] font-medium hover:bg-white/20">
-                    <Link2 className="h-3.5 w-3.5" /> {tr("生成并复制链接", "Create & copy link")}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <button
-            onClick={() => onDelete(asset, "stack")}
-            className="mora-mutate rounded-lg p-2 text-white/70 transition hover:bg-white/10 hover:text-[#FF8A80]"
-            title={tr("移入回收站 (⌫) · ⇧⌫ 仅当前图层", "Move to Trash (⌫) · ⇧⌫ this layer only")}
-          >
-            <Trash2 className="h-4 w-4" />
           </button>
 
           <span className="mx-1.5 h-5 w-px bg-white/12" />
 
           <button
             onClick={() => togglePanel("info")}
-            className={
-              panel === "info"
-                ? "inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2 py-1.5 text-[12px] text-white transition"
-                : topBtn
-            }
+            className={panel === "info" ? "inline-flex items-center gap-1.5 rounded-lg bg-white/12 px-2 py-1.5 text-xs text-white transition" : topBtn}
             title={tr("信息 (I)", "Info (I)")}
           >
             <Info className="h-4 w-4" />
@@ -1131,10 +1436,10 @@ export function LightboxDarkroom({
           {!isVideo && (
             <button
               onClick={() => togglePanel("darkroom")}
-              className={`ml-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] font-medium transition ${
+              className={`ml-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition active:scale-[0.98] ${
                 panel === "darkroom"
-                  ? "border-[#FFA563] bg-[#FFA563] text-[#161722]"
-                  : "border-[#FFA563]/40 bg-[#FFA563]/15 text-[#FFC696] hover:bg-[#FFA563]/25"
+                  ? "border-darkroom-warm bg-darkroom-warm text-darkroom-ink"
+                  : "border-darkroom-warm/40 bg-darkroom-warm/15 text-darkroom-warm-soft hover:bg-darkroom-warm/25"
               }`}
               title={tr("胶片暗房 (D)", "Film Darkroom (D)")}
             >
@@ -1142,16 +1447,144 @@ export function LightboxDarkroom({
               <span className="hidden sm:inline">{tr("暗房", "Darkroom")}</span>
             </button>
           )}
+
+          {/* ··· Hide, Share, Delete */}
+          <div ref={menu === "actions" || menu === "share" ? menuRef : undefined} className="mora-mutate relative ml-0.5">
+            <button
+              onClick={() => setMenu((m) => (m === "actions" || m === "share" ? null : "actions"))}
+              className={`rounded-lg p-2 transition hover:bg-white/10 hover:text-white ${menu === "actions" || menu === "share" ? "bg-white/10 text-white" : "text-white/70"}`}
+              title={tr("更多", "More")}
+              aria-label={tr("更多", "More")}
+            >
+              <Ellipsis className="h-4 w-4" />
+            </button>
+            {menu === "actions" && (
+              <div className={menuCls}>
+                <button
+                  onClick={() => {
+                    setMenu(null);
+                    toggleHidden();
+                  }}
+                  className={menuItem}
+                >
+                  {hidden ? <Eye className="h-3.5 w-3.5 text-white/45" /> : <EyeOff className="h-3.5 w-3.5 text-white/45" />}
+                  <span className="flex-1">{hidden ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}</span>
+                  <span className="text-[11px] text-white/35">H</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setShareTitle(fileName(asset));
+                    setShareUrl(null);
+                    setMenu("share");
+                  }}
+                  className={menuItem}
+                >
+                  <Share2 className="h-3.5 w-3.5 text-white/45" />
+                  <span className="flex-1">{tr("创建分享链接…", "Share link…")}</span>
+                </button>
+                <div className="mx-1.5 my-1 h-px bg-white/8" />
+                <button
+                  onClick={() => {
+                    setMenu(null);
+                    onDelete(asset, "stack");
+                  }}
+                  className={`${menuItem} text-darkroom-danger`}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span className="flex-1">{tr("移入回收站", "Move to Trash")}</span>
+                  <span className="text-[11px] text-white/35">⌫</span>
+                </button>
+                {layers.length > 1 && (
+                  <button
+                    onClick={() => {
+                      setMenu(null);
+                      onDelete(layer, "layer");
+                    }}
+                    className={`${menuItem} text-darkroom-danger`}
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span className="flex-1 truncate">{tr(`仅删除“${layerLabel(layers.find((l) => l.id === layer.id) ?? layers[0], tr)}”`, `Delete “${layerLabel(layers.find((l) => l.id === layer.id) ?? layers[0], tr)}” only`)}</span>
+                    <span className="text-[11px] text-white/35">⇧⌫</span>
+                  </button>
+                )}
+              </div>
+            )}
+            {menu === "share" && (
+              <div className={`${menuCls} w-72 space-y-2.5 p-3`}>
+                <div className="text-xs font-medium">{tr("分享这张照片", "Share this photo")}</div>
+                {shareUrl ? (
+                  <div className="space-y-2">
+                    <div className="flex gap-1.5">
+                      <input
+                        readOnly
+                        value={shareUrl}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1.5 text-[11px] text-white/85 outline-none"
+                      />
+                      <button
+                        onClick={() => navigator.clipboard?.writeText(shareUrl).then(() => onToast(tr("已复制", "Copied")))}
+                        className="rounded-lg bg-white/12 px-2.5 text-xs font-medium hover:bg-white/20"
+                      >
+                        {tr("复制", "Copy")}
+                      </button>
+                    </div>
+                    <button
+                      onClick={() => setShareUrl(null)}
+                      className="text-[11px] text-white/55 transition hover:text-white"
+                    >
+                      {tr("重新设置并生成", "Configure another link")}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-white/55">{tr("分享标题", "Title")}</span>
+                      <input
+                        value={shareTitle}
+                        onChange={(e) => setShareTitle(e.target.value)}
+                        placeholder={fileName(asset)}
+                        className="w-full rounded-lg border border-white/10 bg-white/[0.05] px-2.5 py-1.5 text-xs text-white placeholder-white/35 outline-none focus:border-white/25"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-white/80">{tr("允许下载原图", "Allow original download")}</span>
+                      <Toggle on={shareAllowDownload} onClick={() => setShareAllowDownload((v) => !v)} />
+                    </div>
+                    <label className="block space-y-1">
+                      <span className="text-[11px] text-white/55">{tr("有效期", "Expires")}</span>
+                      <select
+                        value={shareExpiry}
+                        onChange={(e) => setShareExpiry(e.target.value)}
+                        className={SELECT_CLS}
+                      >
+                        <option value="7">{tr("7 天", "7 days")}</option>
+                        <option value="30">{tr("30 天", "30 days")}</option>
+                        <option value="90">{tr("90 天", "90 days")}</option>
+                        <option value="">{tr("永久", "Never")}</option>
+                      </select>
+                    </label>
+                    <button
+                      disabled={busy === "share"}
+                      onClick={createShareLink}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-darkroom-warm py-2 text-xs font-semibold text-darkroom-ink transition hover:bg-darkroom-warm-soft active:scale-[0.98] disabled:opacity-45"
+                    >
+                      <Link2 className="h-3.5 w-3.5" />
+                      {busy === "share" ? tr("正在生成…", "Creating…") : tr("生成分享链接", "Create Link")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </header>
 
-      {menu && <div className="fixed inset-0 z-30" onClick={() => setMenu(null)} />}
-
-      <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
+      <div data-state={presence} className="mora-shell flex min-h-0 flex-1 flex-col lg:flex-row">
         {/* ---------------- Stage */}
         <div
           ref={stageRef}
-          className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden"
+          className={`relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden ${isVideo ? "" : "touch-none"}`}
+          {...gestures.handlers}
           onDragOver={(e) => e.preventDefault()}
           onDrop={onDropFile}
         >
@@ -1186,15 +1619,15 @@ export function LightboxDarkroom({
                     setVideoMode("error");
                   }
                 }}
-                className="max-h-[calc(100vh-140px)] max-w-full rounded-md bg-black"
+                className="max-h-[calc(100vh-140px)] max-w-full rounded-lg bg-black"
               />
               {!videoReady && videoMode !== "error" && (
                 <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 rounded-full bg-black/75 px-3.5 py-1.5 text-xs text-white/90 backdrop-blur">
-                  {videoMode === "transcode" ? tr("正在转码适配浏览器 (H.264)…", "Transcoding for this browser (H.264)…") : tr("正在缓冲视频…", "Buffering video…")}
+                  {videoMode === "transcode" ? tr("正在转换视频格式以适配当前浏览器…", "Converting video for playback…") : tr("正在缓冲视频…", "Buffering video…")}
                 </div>
               )}
               {videoMode === "error" && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-md bg-black/80 p-6 text-center text-sm text-white/85">
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-black/80 p-6 text-center text-sm text-white/85">
                   <p>{tr("当前浏览器无法直接解码该视频格式", "This browser can't decode this video format")}</p>
                   <button onClick={() => downloadLayer(layer)} className="rounded-lg bg-white/15 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-white/25">
                     {tr("下载原始视频", "Download original video")}
@@ -1204,8 +1637,9 @@ export function LightboxDarkroom({
             </div>
           ) : (
             <div
-              className={`relative overflow-hidden rounded-[3px] shadow-[0_20px_80px_rgba(0,0,0,0.6)] ${loupe && useGl ? "cursor-crosshair" : ""}`}
-              style={{ width: box.w, height: box.h }}
+              ref={gestures.bindTarget}
+              className={`relative overflow-hidden rounded-[4px] shadow-[0_20px_80px_rgba(0,0,0,0.6)] transition-[width,height,transform] duration-200 ease-out ${loupe && useGl ? "cursor-crosshair" : ""}`}
+              style={{ width: box.w, height: box.h, ...gestures.style }}
               onClick={loupeAt}
             >
               {/* Instant placeholder: the 480px thumb is already warm from the timeline. */}
@@ -1223,13 +1657,13 @@ export function LightboxDarkroom({
                 />
               )}
               {slowLoad && sourceUrl && (
-                <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur">
+                <div className="pointer-events-none absolute left-1/2 top-3 z-10 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-[11px] text-white/85 backdrop-blur">
                   {tr("正在加载高清预览…", "Loading hi-res preview…")}
                 </div>
               )}
               {!sourceUrl && (
                 <div className="absolute inset-x-0 bottom-3 z-10 flex justify-center">
-                  <button onClick={() => downloadLayer(layer)} className="rounded-full bg-black/70 px-3 py-1 text-[10.5px] text-white/85 backdrop-blur hover:bg-black/85">
+                  <button onClick={() => downloadLayer(layer)} className="rounded-full bg-black/70 px-3 py-1 text-[11px] text-white/85 backdrop-blur hover:bg-black/85">
                     {tr("无法加载高清预览 · 下载原图", "Preview unavailable · download original")}
                   </button>
                 </div>
@@ -1237,17 +1671,19 @@ export function LightboxDarkroom({
               {useGl ? (
                 <>
                   {sourceUrl && (
-                    <WebGLLutCanvas
-                      imageUrl={sourceUrl}
-                      lutUrl={showFilm ? lutUrl : null}
-                      exposureEv={showFilm ? liveEv : 0}
-                      contrast={showFilm ? liveContrast : 0}
-                      warmth={showFilm ? liveWarmth : 0}
-                      onImageSize={onSourceSize}
-                      onLoad={onSourceLoaded}
-                      onError={onSourceError}
-                      className="absolute inset-0 h-full w-full"
-                    />
+                    <div className="absolute inset-0 h-full w-full transition-transform duration-75" style={liveGeoStyle}>
+                      <WebGLLutCanvas
+                        imageUrl={sourceUrl}
+                        lutUrl={showFilm ? lutUrl : null}
+                        exposureEv={showFilm ? liveEv : 0}
+                        contrast={showFilm ? liveContrast : 0}
+                        warmth={showFilm ? liveWarmth : 0}
+                        onImageSize={onSourceSize}
+                        onLoad={onSourceLoaded}
+                        onError={onSourceError}
+                        className="absolute inset-0 h-full w-full"
+                      />
+                    </div>
                   )}
                   {render && showFilm && (
                     <img
@@ -1258,14 +1694,6 @@ export function LightboxDarkroom({
                       className="mora-develop absolute inset-0 h-full w-full object-contain"
                       style={{ opacity: gpuFresh ? 1 : 0, transition: gpuFresh ? undefined : "none" }}
                     />
-                  )}
-                  {developed > 0 && gpuFresh && showFilm && (
-                    <div
-                      key={developed}
-                      className="mora-developed-label pointer-events-none absolute right-3 top-3 z-10 rounded-full bg-black/50 px-2.5 py-0.5 text-[10px] tracking-wide text-white/85 backdrop-blur"
-                    >
-                      {tr("已显影 · 81 波长", "Developed · 81-wavelength")}
-                    </div>
                   )}
                   {effectiveView === "split3" && editLayer && (
                     <img
@@ -1302,7 +1730,7 @@ export function LightboxDarkroom({
                       key={sourceUrl}
                       src={sourceUrl}
                       alt=""
-                      className="absolute inset-0 h-full w-full object-contain"
+                      className={`absolute inset-0 h-full w-full object-contain transition-opacity duration-200 ease-out ${hiResLoaded ? "opacity-100" : "opacity-0"}`}
                       onLoad={(e) => {
                         onSourceSize(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight);
                         onSourceLoaded();
@@ -1318,27 +1746,53 @@ export function LightboxDarkroom({
             </div>
           )}
 
-          {/* status pill */}
-          {darkroomOn && (
-            <div className="pointer-events-none absolute bottom-16 left-4 flex items-center gap-2 rounded-full bg-black/55 px-3 py-1 text-[10.5px] text-white/75 backdrop-blur">
-              <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  !hasEdits && !hoverStock ? "bg-white/40" : rendering ? "animate-pulse bg-[#FFA563]" : gpuFresh ? "bg-emerald-400" : "bg-sky-400"
+          {/* Calm status pill: only shown while peeking original or actively refining */}
+          {darkroomOn && (peekOriginal || rendering) && (
+            <div className="pointer-events-none absolute bottom-16 left-4 rounded-full bg-black/60 px-3 py-1 text-[11px] text-white/85 backdrop-blur">
+              {peekOriginal ? tr("原图", "Original") : tr("正在渲染细节…", "Refining…")}
+            </div>
+          )}
+
+          {/* Compare + 1:1 loupe: a light floating pill on the canvas, out of the drawer header */}
+          {darkroomOn && hasEdits && (
+            <div
+              className={`mora-popover absolute right-4 z-30 flex items-center gap-0.5 rounded-full bg-black/60 p-1 text-white shadow-lg ring-1 ring-white/10 backdrop-blur-md ${
+                layers.length > 1 ? "bottom-16" : "bottom-4"
+              }`}
+            >
+              {(
+                [
+                  ["single", Square, tr("单图", "Single")],
+                  ["split2", Columns2, tr("分屏", "Split")],
+                  ["split3", Columns3, tr("三屏", "3-Way")],
+                ] as const
+              ).map(([v, Icon, label]) => (
+                <button
+                  key={v}
+                  disabled={v === "split3" && !canThreeWay}
+                  onClick={() => setView(v)}
+                  title={v === "split3" && !canThreeWay ? tr("三屏需要 RAW 和 Lightroom 修图两个图层", "3-Way needs RAW + Lightroom edit layers") : label}
+                  aria-pressed={effectiveView === v}
+                  className={`rounded-full p-1.5 transition disabled:opacity-25 ${effectiveView === v ? "bg-white/20 text-white" : "text-white/60 hover:text-white"}`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                </button>
+              ))}
+              <span className="mx-0.5 h-4 w-px bg-white/15" />
+              <button
+                onClick={() => {
+                  setLoupe((v) => !v);
+                  setPatch(null);
+                }}
+                aria-pressed={loupe}
+                title={tr("1:1 放大镜：点击照片查看真实颗粒 (L)", "1:1 loupe: click the photo for physical grain (L)")}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold transition ${
+                  loupe ? "bg-darkroom-warm text-darkroom-ink" : "text-white/70 hover:text-white"
                 }`}
-              />
-              {peekOriginal
-                ? tr("原图", "Original")
-                : !hasEdits && !hoverStock
-                  ? tr("原图 · 未应用滤镜", "Original · no filter")
-                  : rendering
-                    ? tr("GPU 正在显影：光晕 · 颗粒 · 扩散…", "GPU developing halation · grain · diffusion…")
-                    : gpuFresh
-                      ? `${render!.device} · ${render!.ms} ms${render!.cache ? ` · ${render!.cache}` : ""}`
-                      : hoverStock
-                        ? tr(`WebGL 预览 · ${shortStock(stockLabel(hoverStock))}`, `WebGL preview · ${shortStock(stockLabel(hoverStock))}`)
-                        : onlineGpu
-                          ? tr("WebGL 实时预览 · 松手后显影", "WebGL live preview · release to develop")
-                          : tr("WebGL 实时预览 · 无在线 GPU", "WebGL live preview · no GPU online")}
+              >
+                <ScanSearch className="h-3.5 w-3.5" />
+                1:1
+              </button>
             </div>
           )}
 
@@ -1351,7 +1805,7 @@ export function LightboxDarkroom({
                   key={l.id}
                   onClick={() => setLayerId(l.id)}
                   className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 transition ${
-                    l.id === layer.id ? "bg-white text-[#171826]" : "text-white/70 hover:bg-white/10 hover:text-white"
+                    l.id === layer.id ? "bg-white text-darkroom-ink" : "text-white/70 hover:bg-white/10 hover:text-white"
                   }`}
                 >
                   {l.id === stack?.cover_asset_id && <Pin className="h-2.5 w-2.5" />}
@@ -1359,39 +1813,53 @@ export function LightboxDarkroom({
                 </button>
               ))}
               {layer.id !== stack?.cover_asset_id && (
-                <button onClick={pinCover} className="mora-mutate ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-[#4E60EC] px-2.5 py-1 font-medium">
+                <button
+                  disabled={busy === "pin"}
+                  onClick={pinCover}
+                  className="mora-mutate ml-1 inline-flex shrink-0 items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 font-medium text-white transition hover:bg-white/25 disabled:opacity-45"
+                >
                   <Pin className="h-3 w-3" /> {tr("设为封面", "Pin as Cover")}
                 </button>
               )}
-              <span className="mx-2 shrink-0 text-[10px] text-white/35">↑ ↓</span>
+              <span className="mx-2 shrink-0 text-[11px] text-white/40">↑ ↓</span>
             </div>
           )}
 
           {/* 100% loupe patch */}
-          {patch && (
-            <div
-              className="fixed z-40 overflow-hidden rounded-xl border border-white/25 bg-black shadow-2xl"
-              style={{
-                left: Math.min(window.innerWidth - 400, Math.max(8, patch.x + 16)),
-                top: Math.min(window.innerHeight - 400, Math.max(8, patch.y - 192)),
-                width: 384,
-                height: 384,
-              }}
-            >
-              {patch.url && <img src={patch.url} alt="" className="h-full w-full [image-rendering:pixelated]" />}
-              <div className="absolute left-2 top-2 rounded-full bg-black/60 px-2 py-0.5 text-[10px]">
-                {patch.loading ? tr("正在显影 1:1…", "Developing 1:1…") : tr("100% · 真实颗粒与光晕", "100% · physical grain & halation")}
+          {patch && (() => {
+            const sz = Math.min(384, window.innerWidth - 24);
+            return (
+              <div
+                className="fixed z-40 overflow-hidden rounded-xl border border-white/25 bg-black shadow-2xl"
+                style={{
+                  left: Math.min(window.innerWidth - sz - 12, Math.max(12, patch.x + 16)),
+                  top: Math.min(window.innerHeight - sz - 12, Math.max(12, patch.y - sz / 2)),
+                  width: sz,
+                  height: sz,
+                }}
+              >
+                {patch.url && <img src={patch.url} alt="" className="h-full w-full [image-rendering:pixelated]" />}
+                <div className="absolute left-2 top-2 rounded-full bg-black/65 px-2.5 py-0.5 text-[11px] text-white/85">
+                  {patch.loading ? tr("正在加载 100% 细节…", "Loading 100%…") : "100%"}
+                </div>
+                <button onClick={() => setPatch(null)} className="absolute right-2 top-2 rounded-full bg-black/65 p-1 text-white">
+                  <X className="h-3 w-3" />
+                </button>
               </div>
-              <button onClick={() => setPatch(null)} className="absolute right-2 top-2 rounded-full bg-black/60 p-1">
-                <X className="h-3 w-3" />
-              </button>
-            </div>
-          )}
+            );
+          })()}
         </div>
 
         {/* ---------------- Info drawer */}
-        {panel === "info" && (
-          <aside className="flex max-h-[50vh] w-full flex-col border-t border-white/8 bg-[#14161D] lg:max-h-none lg:w-[340px] lg:border-l lg:border-t-0">
+        {/* Drawers slide (width on desktop, up from the bottom on phones); the stage box glides with them. */}
+        {shownPanel && (
+          <div
+            data-state={drawer.state}
+            className="mora-drawer flex min-h-0 shrink-0 flex-col"
+            style={{ "--drawer-w": shownPanel === "info" ? "340px" : "360px" } as React.CSSProperties}
+          >
+        {shownPanel === "info" && (
+          <aside className="flex max-h-[50vh] w-full min-h-0 flex-1 flex-col border-t border-white/8 bg-darkroom-panel lg:max-h-none lg:w-[340px] lg:border-l lg:border-t-0">
             <div className="flex items-center justify-between border-b border-white/8 px-4 py-2.5">
               <span className="text-[13px] font-semibold">{tr("信息", "Info")}</span>
               <button onClick={() => setPanel(null)} className="rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white" title={tr("关闭 (Esc)", "Close (Esc)")}>
@@ -1407,54 +1875,41 @@ export function LightboxDarkroom({
                 onClose();
                 onJumpToEntity(eid);
               }}
+              onJumpToAlbum={
+                onJumpToAlbum
+                  ? (aid) => {
+                      onClose();
+                      onJumpToAlbum(aid);
+                    }
+                  : undefined
+              }
               onToast={onToast}
             />
           </aside>
         )}
 
         {/* ---------------- Darkroom drawer */}
-        {darkroomOn && (
-          <aside className="flex max-h-[55vh] w-full flex-col border-t border-white/8 bg-[#14161D] lg:max-h-none lg:w-[360px] lg:border-l lg:border-t-0">
+        {shownPanel === "darkroom" && (
+          <aside className="flex max-h-[55vh] w-full min-h-0 flex-1 flex-col border-t border-white/8 bg-darkroom-panel lg:max-h-none lg:w-[360px] lg:border-l lg:border-t-0">
             {/* 1 · header */}
-            <div className="flex items-center gap-1.5 border-b border-white/8 px-3 py-2.5">
-              <Film className="ml-1 h-4 w-4 text-[#FFA563]" />
+            <div className="flex items-center gap-1 border-b border-white/8 px-3 py-2.5">
+              <Film className="ml-1 h-4 w-4 text-darkroom-warm" />
               <span className="mr-auto text-[13px] font-semibold">{tr("胶片暗房", "Film Darkroom")}</span>
-              {hasEdits && (
-                <div className="flex rounded-lg bg-white/[0.06] p-0.5">
-                  {(
-                    [
-                      ["single", Square, tr("单图", "Single")],
-                      ["split2", Columns2, tr("分屏", "Split")],
-                      ["split3", Columns3, tr("三屏", "3-Way")],
-                    ] as const
-                  ).map(([v, Icon, label]) => (
-                    <button
-                      key={v}
-                      disabled={v === "split3" && !canThreeWay}
-                      onClick={() => setView(v)}
-                      title={v === "split3" && !canThreeWay ? tr("三屏需要 RAW 和 Lightroom 修图两个图层", "3-Way needs RAW + Lightroom edit layers") : label}
-                      className={`rounded-md p-1.5 transition disabled:opacity-25 ${effectiveView === v ? "bg-white/15 text-white" : "text-white/50 hover:text-white"}`}
-                    >
-                      <Icon className="h-3.5 w-3.5" />
-                    </button>
-                  ))}
-                </div>
-              )}
               <button
-                disabled={!hasEdits}
-                onClick={() => {
-                  setLoupe((v) => !v);
-                  setPatch(null);
-                }}
-                title={tr("1:1 放大镜：点击照片查看真实颗粒 (L)", "1:1 loupe: click the photo for physical grain (L)")}
-                className={`rounded-lg px-1.5 py-1 text-[11px] font-semibold transition disabled:opacity-30 ${
-                  loupe ? "bg-[#FFA563] text-[#161722]" : "text-white/60 hover:bg-white/10 hover:text-white"
-                }`}
+                disabled={undoStack.length === 0}
+                onClick={undoDarkroom}
+                title={tr("撤销 (⌘Z)", "Undo (⌘Z)")}
+                className="rounded-lg p-1 text-white/60 transition hover:bg-white/10 hover:text-white disabled:opacity-25"
               >
-                <span className="inline-flex items-center gap-1">
-                  <ScanSearch className="h-3.5 w-3.5" />
-                  1:1
-                </span>
+                <Undo2 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                disabled={redoStack.length === 0}
+                onClick={redoDarkroom}
+                title={tr("重做 (⇧⌘Z)", "Redo (⇧⌘Z)")}
+                className="rounded-lg p-1 text-white/60 transition hover:bg-white/10 hover:text-white disabled:opacity-25"
+              >
+                <Redo2 className="h-3.5 w-3.5" />
               </button>
               <button
                 disabled={!hasEdits}
@@ -1473,23 +1928,20 @@ export function LightboxDarkroom({
             <div className="mora-scroll min-h-0 flex-1 overflow-y-auto">
               {/* 2 · film stock */}
               <section className="px-4 pb-4 pt-3.5">
-                <SectionTitle right={<span className="text-[10.5px] text-white/30">{tr("悬停即预览", "Hover to preview")}</span>}>
-                  {tr("胶片风格", "Film Stock")}
-                </SectionTitle>
+                <SectionTitle>{tr("胶片风格", "Film Stock")}</SectionTitle>
                 <div className="grid grid-cols-2 gap-1.5" onMouseLeave={() => setHoverStock(null)}>
                   <button
                     onClick={() => chooseStock(null)}
                     onMouseEnter={() => setHoverStock(null)}
                     className={`rounded-xl border p-2 text-left transition ${
-                      !filmStage ? "border-[#FFA563]/70 bg-[#FFA563]/12" : "border-white/8 bg-white/[0.03] hover:border-white/20"
+                      !filmStage ? "border-darkroom-warm/70 bg-darkroom-warm/12" : "border-white/8 bg-white/[0.03] hover:border-white/20"
                     }`}
                   >
                     <div className="mb-1.5 h-1.5 rounded-full bg-gradient-to-r from-white/10 via-white/30 to-white/10" />
-                    <div className="flex items-center gap-1 text-[12px] font-medium">
+                    <div className="flex items-center gap-1 text-xs font-medium">
                       {tr("原图", "Original")}
-                      {!filmStage && <Check className="h-3 w-3 text-[#FFA563]" />}
+                      {!filmStage && <Check className="h-3 w-3 text-darkroom-warm" />}
                     </div>
-                    <div className="truncate text-[10.5px] text-white/45">{tr("无滤镜", "No filter")}</div>
                   </button>
                   {curated.map((s) => (
                     <StockCard
@@ -1534,7 +1986,7 @@ export function LightboxDarkroom({
                           key={k}
                           onClick={() => setStockFilter(k)}
                           className={`rounded-full px-2.5 py-0.5 text-[11px] transition ${
-                            stockFilter === k ? "bg-white text-[#161722]" : "bg-white/[0.06] text-white/60 hover:text-white"
+                            stockFilter === k ? "bg-white text-darkroom-ink" : "bg-white/[0.06] text-white/60 hover:text-white"
                           }`}
                         >
                           {label}
@@ -1555,7 +2007,7 @@ export function LightboxDarkroom({
                             }}
                             onClick={() => chooseStock(s.value)}
                             className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
-                              on ? "bg-[#FFA563]/15 text-[#FFC696] ring-1 ring-[#FFA563]/60" : "text-white/75 hover:bg-white/[0.07] hover:text-white"
+                              on ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60" : "text-white/75 hover:bg-white/[0.07] hover:text-white"
                             }`}
                           >
                             <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: `linear-gradient(135deg, ${tone[0]}, ${tone[1]} 55%, ${tone[2]})` }} />
@@ -1636,17 +2088,127 @@ export function LightboxDarkroom({
                     )}
                   </>
                 ) : (
-                  <p className="text-[10.5px] text-white/35">{tr("选择一款胶片后可调色温、颗粒与光晕。", "Pick a film stock to unlock Warmth, Grain and Halation.")}</p>
+                  <p className="text-[11px] text-white/45">{tr("选择胶片后可调色温、颗粒与光晕。", "Choose a film stock to adjust warmth, grain, and halation.")}</p>
                 )}
               </section>
 
               {/* 4 · accordions */}
+              <Accordion title={tr("裁剪与旋转", "Crop & Rotate")} tag={geoTag}>
+                <div className="grid grid-cols-4 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => updateGeometry({ rotate_deg: String((geoRotate - 90 + 360) % 360) }, true)}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg bg-white/[0.06] py-1.5 text-xs text-white/80 transition hover:bg-white/12 hover:text-white active:scale-[0.98]"
+                    title={tr("逆时针旋转 90°", "Rotate 90° left")}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span className="text-[11px]">-90°</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateGeometry({ rotate_deg: String((geoRotate + 90) % 360) }, true)}
+                    className="inline-flex items-center justify-center gap-1 rounded-lg bg-white/[0.06] py-1.5 text-xs text-white/80 transition hover:bg-white/12 hover:text-white active:scale-[0.98]"
+                    title={tr("顺时针旋转 90°", "Rotate 90° right")}
+                  >
+                    <RotateCw className="h-3.5 w-3.5" />
+                    <span className="text-[11px]">+90°</span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={geoFlipH}
+                    onClick={() => updateGeometry({ flip_h: !geoFlipH }, true)}
+                    className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs transition active:scale-[0.98] ${
+                      geoFlipH ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60" : "bg-white/[0.06] text-white/80 hover:bg-white/12 hover:text-white"
+                    }`}
+                    title={tr("水平翻转", "Flip horizontal")}
+                  >
+                    <FlipHorizontal2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={geoFlipV}
+                    onClick={() => updateGeometry({ flip_v: !geoFlipV }, true)}
+                    className={`inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs transition active:scale-[0.98] ${
+                      geoFlipV ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60" : "bg-white/[0.06] text-white/80 hover:bg-white/12 hover:text-white"
+                    }`}
+                    title={tr("垂直翻转", "Flip vertical")}
+                  >
+                    <FlipVertical2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                <Slider
+                  label={tr("水平校正 (°)", "Straighten (°)")}
+                  value={geoStraighten}
+                  min={-45}
+                  max={45}
+                  step={0.5}
+                  def={0}
+                  onLive={(v) => updateGeometry({ straighten: v }, false)}
+                  onCommit={(v) => (v === undefined ? commitGeometry() : updateGeometry({ straighten: v }, true))}
+                />
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11.5px] text-white/75">{tr("裁剪比例", "Aspect Ratio")}</span>
+                    {geoCropped && (
+                      <button
+                        type="button"
+                        onClick={() => updateGeometry({ crop_x: 0, crop_y: 0, crop_w: 1, crop_h: 1 }, true)}
+                        className="rounded-lg px-1.5 py-0.5 text-[11px] text-darkroom-warm-soft transition hover:bg-white/10"
+                      >
+                        {tr("还原裁剪", "Reset crop")}
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1">
+                    {CROP_PRESETS.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => applyCropPreset(p.ar)}
+                        className={`rounded-lg px-2 py-1.5 text-xs transition ${
+                          activeCropPreset === p.id
+                            ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60"
+                            : "bg-white/[0.05] text-white/75 hover:bg-white/10 hover:text-white"
+                        }`}
+                      >
+                        {tr(p.zh, p.en)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {geoCropW < 0.999 && (
+                  <Slider
+                    label={tr("水平构图位置", "Horizontal Offset")}
+                    value={geoCropX}
+                    min={0}
+                    max={Math.max(0.005, Number((1 - geoCropW).toFixed(4)))}
+                    step={0.005}
+                    def={Number(((1 - geoCropW) / 2).toFixed(4))}
+                    onLive={(v) => updateGeometry({ crop_x: v }, false)}
+                    onCommit={(v) => (v === undefined ? commitGeometry() : updateGeometry({ crop_x: v }, true))}
+                  />
+                )}
+                {geoCropH < 0.999 && (
+                  <Slider
+                    label={tr("垂直构图位置", "Vertical Offset")}
+                    value={geoCropY}
+                    min={0}
+                    max={Math.max(0.005, Number((1 - geoCropH).toFixed(4)))}
+                    step={0.005}
+                    def={Number(((1 - geoCropH) / 2).toFixed(4))}
+                    onLive={(v) => updateGeometry({ crop_y: v }, false)}
+                    onCommit={(v) => (v === undefined ? commitGeometry() : updateGeometry({ crop_y: v }, true))}
+                  />
+                )}
+              </Accordion>
+
               <Accordion title={tr("相纸与边框", "Paper & Frame")} tag={paperFrameTag}>
                 {paperCtl && filmStage ? (
                   <ControlRow c={paperCtl} value={filmStage.params.print_paper} onLive={live("spektrafilm", "print_paper")} onCommit={commit("spektrafilm", "print_paper")} />
-                ) : (
-                  <p className="text-[10.5px] text-white/35">{tr("相纸随胶片生效，请先选择胶片。", "Print paper applies with a film stock.")}</p>
-                )}
+                ) : null}
                 <div className="space-y-1.5">
                   <span className="text-[11.5px] text-white/75">{tr("边框样式", "Frame")}</span>
                   <div className="grid grid-cols-3 gap-1">
@@ -1659,7 +2221,7 @@ export function LightboxDarkroom({
                             : editStage("film_frame", { enabled: false }, true)
                         }
                         className={`truncate rounded-lg px-1.5 py-1.5 text-[11px] transition ${
-                          frameStyle === f.value ? "bg-[#FFA563]/15 text-[#FFC696] ring-1 ring-[#FFA563]/60" : "bg-white/[0.05] text-white/70 hover:bg-white/10"
+                          frameStyle === f.value ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60" : "bg-white/[0.05] text-white/70 hover:bg-white/10"
                         }`}
                       >
                         {tr(f.zh, f.en)}
@@ -1715,17 +2277,17 @@ export function LightboxDarkroom({
               </Accordion>
 
               <Accordion title={tr("专业光学与暗房工具", "Pro Optics & Lab")} tag={changedCount ? tr(`${changedCount} 项调整`, `${changedCount} changed`) : tr("默认", "Default")}>
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-white/35">{tr("RAW 显影", "RAW Develop")}</div>
+                <div className="text-[11px] font-medium text-white/55">{tr("RAW 显影", "RAW Develop")}</div>
                 {proRaw.map((c) => (
                   <ControlRow key={c.key} c={c} value={rawStage?.params[c.key]} onLive={live("raw_develop", c.key)} onCommit={commit("raw_develop", c.key)} />
                 ))}
-                <div className="pt-1 text-[10px] font-semibold uppercase tracking-wider text-white/35">{tr("胶片与放大机", "Film & Enlarger")}</div>
-                {filmStage ? (
-                  proFilm.map((c) => (
-                    <ControlRow key={c.key} c={c} value={filmStage.params[c.key]} onLive={live("spektrafilm", c.key)} onCommit={commit("spektrafilm", c.key)} />
-                  ))
-                ) : (
-                  <p className="text-[10.5px] text-white/35">{tr("选择胶片后可用。", "Available once a film stock is selected.")}</p>
+                {filmStage && (
+                  <>
+                    <div className="pt-1 text-[11px] font-medium text-white/55">{tr("胶片与放大机", "Film & Enlarger")}</div>
+                    {proFilm.map((c) => (
+                      <ControlRow key={c.key} c={c} value={filmStage.params[c.key]} onLive={live("spektrafilm", c.key)} onCommit={commit("spektrafilm", c.key)} />
+                    ))}
+                  </>
                 )}
                 {customSpecs.map((cs) => {
                   const st = stages.find((s) => s.plugin === cs.id);
@@ -1734,7 +2296,7 @@ export function LightboxDarkroom({
                       <div className="flex items-center justify-between gap-2">
                         <div className="min-w-0">
                           <div className="truncate text-[11.5px] font-medium">{cs.name}</div>
-                          {cs.description && <div className="truncate text-[10.5px] text-white/40">{cs.description}</div>}
+                          {cs.description && <div className="truncate text-[11px] text-white/40">{cs.description}</div>}
                         </div>
                         <Toggle on={!!st?.enabled} onClick={() => editStage(cs.id, { enabled: !st?.enabled, params: { ...defaultParams(cs), ...(st?.params ?? {}) } }, true)} />
                       </div>
@@ -1758,24 +2320,26 @@ export function LightboxDarkroom({
             </div>
 
             {/* 5 · sticky footer */}
-            <div className="relative flex items-center gap-2 border-t border-white/8 bg-[#14161D] p-3">
+            <div ref={menu === "more" || menu === "export" ? menuRef : undefined} className="relative flex items-center gap-2 border-t border-white/8 bg-darkroom-panel p-3">
               <button
                 disabled={busy === "vc" || !stack || !hasEdits}
                 onClick={saveVirtualCopy}
                 title={hasEdits ? undefined : tr("先选择胶片或做一处调整", "Pick a film or make an adjustment first")}
-                className="mora-mutate inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#FFA563] py-2.5 text-[12px] font-semibold text-[#161722] transition hover:bg-[#FFB57E] disabled:opacity-40"
+                className="mora-mutate inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-darkroom-warm py-2.5 text-xs font-semibold text-darkroom-ink transition hover:bg-darkroom-warm-soft active:scale-[0.98] disabled:opacity-40"
               >
                 <Save className="h-3.5 w-3.5" />
                 {busy === "vc" ? tr("正在保存…", "Saving…") : tr("保存为虚拟副本", "Save Copy")}
               </button>
               <button
                 disabled={busy === "export" || !onlineGpu}
-                onClick={exportJpeg}
+                onClick={() => setMenu((m) => (m === "export" ? null : "export"))}
                 title={onlineGpu ? undefined : tr("需要在线 GPU 节点", "Needs an online GPU node")}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-white/[0.08] px-3.5 py-2.5 text-[12px] font-medium text-white/90 transition hover:bg-white/[0.14] disabled:opacity-40"
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2.5 text-xs font-medium transition active:scale-[0.98] disabled:opacity-40 ${
+                  menu === "export" ? "bg-white/20 text-white" : "bg-white/[0.08] text-white/90 hover:bg-white/[0.14]"
+                }`}
               >
-                <Film className="h-3.5 w-3.5" />
-                {busy === "export" ? tr("显影中…", "Developing…") : tr("导出 JPG", "Export JPG")}
+                <Download className="h-3.5 w-3.5" />
+                {busy === "export" ? tr("显影中…", "Developing…") : tr("导出", "Export")}
               </button>
               <button
                 onClick={() => setMenu((m) => (m === "more" ? null : "more"))}
@@ -1784,18 +2348,99 @@ export function LightboxDarkroom({
               >
                 <Ellipsis className="h-4 w-4" />
               </button>
+              {menu === "export" && (
+                <div className="mora-popover absolute bottom-full right-3 z-50 mb-1.5 w-72 space-y-3 rounded-xl border border-white/10 bg-darkroom-elevated p-3 text-xs text-white shadow-2xl">
+                  <div className="font-medium text-white">{tr("导出选项", "Export Options")}</div>
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-white/55">{tr("尺寸", "Size")}</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          [0, tr("原尺寸", "Full")],
+                          [4096, "4096 px"],
+                          [2048, "2048 px"],
+                        ] as const
+                      ).map(([dim, label]) => (
+                        <button
+                          key={dim}
+                          type="button"
+                          onClick={() => setExportMaxDim(dim)}
+                          className={`rounded-lg py-1.5 text-xs transition ${
+                            exportMaxDim === dim
+                              ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60"
+                              : "bg-white/[0.06] text-white/75 hover:bg-white/12 hover:text-white"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-white/55">{tr("格式", "Format")}</div>
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          ["jpeg", "JPEG"],
+                          ["webp", "WebP"],
+                          ["png", "PNG"],
+                        ] as const
+                      ).map(([fmt, label]) => (
+                        <button
+                          key={fmt}
+                          type="button"
+                          onClick={() => setExportFormat(fmt)}
+                          className={`rounded-lg py-1.5 text-xs transition ${
+                            exportFormat === fmt
+                              ? "bg-darkroom-warm/15 text-darkroom-warm-soft ring-1 ring-darkroom-warm/60"
+                              : "bg-white/[0.06] text-white/75 hover:bg-white/12 hover:text-white"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {exportFormat !== "png" && (
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-white/55">{tr("画质", "Quality")}</span>
+                        <span className="font-mono tabular-nums text-darkroom-warm-soft">{exportQuality}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={75}
+                        max={100}
+                        step={1}
+                        value={exportQuality}
+                        onChange={(e) => setExportQuality(Number(e.target.value))}
+                        className="mora-range w-full"
+                      />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy === "export"}
+                    onClick={exportImage}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-darkroom-warm py-2 text-xs font-semibold text-darkroom-ink transition hover:bg-darkroom-warm-soft active:scale-[0.98] disabled:opacity-45"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    {busy === "export" ? tr("显影中…", "Developing…") : tr("开始导出", "Export")}
+                  </button>
+                </div>
+              )}
               {menu === "more" && (
-                <div className="absolute bottom-full right-3 z-50 mb-1.5 min-w-[220px] rounded-xl border border-white/10 bg-[#1A1C24] p-1 text-[12px] shadow-2xl">
+                <div className="mora-popover absolute bottom-full right-3 z-50 mb-1.5 min-w-[220px] rounded-xl border border-white/10 bg-darkroom-elevated p-1 text-xs shadow-2xl">
                   <button onClick={copyRecipe} className={menuItem}>
                     <Copy className="h-3.5 w-3.5 text-white/45" />
                     <span className="flex-1">{tr("复制配方", "Copy Recipe")}</span>
-                    <span className="text-[10.5px] text-white/35">⌘C</span>
+                    <span className="text-[11px] text-white/35">⌘C</span>
                   </button>
                   {clip && (
                     <button onClick={pasteRecipe} className={`mora-mutate ${menuItem}`}>
                       <ClipboardPaste className="h-3.5 w-3.5 text-white/45" />
                       <span className="flex-1 truncate">{tr(`粘贴配方 · ${clip.label}`, `Paste Recipe · ${clip.label}`)}</span>
-                      <span className="text-[10.5px] text-white/35">⌘V</span>
+                      <span className="text-[11px] text-white/35">⌘V</span>
                     </button>
                   )}
                   <button
@@ -1804,7 +2449,7 @@ export function LightboxDarkroom({
                       const url = recipeLink(layer.id, stages);
                       navigator.clipboard
                         ?.writeText(url)
-                        .then(() => onToast(tr("配方链接已复制 · 打开即是这张照片加这款胶片", "Recipe link copied — opens this photo with exactly this film")))
+                        .then(() => onToast(tr("已复制配方链接", "Recipe link copied")))
                         .catch(() => onToast(url));
                     }}
                     className={menuItem}
@@ -1817,15 +2462,17 @@ export function LightboxDarkroom({
             </div>
           </aside>
         )}
+          </div>
+        )}
       </div>
 
-      {sheet && (
-        <div className="fixed inset-0 z-[60] flex flex-col bg-black/90 p-6 backdrop-blur" onClick={() => setSheet(null)}>
+      {shownSheet && (
+        <div data-state={sheetPresence.state} className="mora-backdrop fixed inset-0 z-[60] flex flex-col bg-black/90 p-6 backdrop-blur" onClick={() => setSheet(null)}>
           <div className="mb-3 flex items-center justify-between text-xs" onClick={(e) => e.stopPropagation()}>
-            <span className="font-semibold">{sheet.title}</span>
+            <span className="font-semibold">{shownSheet.title}</span>
             <div className="flex gap-2">
               <button
-                onClick={() => downloadBlob(sheet.blob, `${currentName}_${sheet.title.split(" ")[0].toLowerCase()}.webp`)}
+                onClick={() => downloadBlob(shownSheet.blob, `${currentName}_${shownSheet.title.split(" ")[0].toLowerCase()}.webp`)}
                 className="rounded-lg bg-white/10 px-3 py-1.5 hover:bg-white/20"
               >
                 {tr("下载", "Download")}
@@ -1836,7 +2483,7 @@ export function LightboxDarkroom({
             </div>
           </div>
           <div className="flex min-h-0 flex-1 items-center justify-center">
-            <img src={sheet.url} alt={sheet.title} className="max-h-full max-w-full object-contain" onClick={(e) => e.stopPropagation()} />
+            <img src={shownSheet.url} alt={shownSheet.title} className="max-h-full max-w-full object-contain" onClick={(e) => e.stopPropagation()} />
           </div>
         </div>
       )}
@@ -1864,7 +2511,7 @@ function StockCard({
       onMouseEnter={onHover}
       onClick={onClick}
       className={`rounded-xl border p-2 text-left transition ${
-        active ? "border-[#FFA563]/70 bg-[#FFA563]/12" : "border-white/8 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]"
+        active ? "border-darkroom-warm/70 bg-darkroom-warm/12" : "border-white/8 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.06]"
       }`}
     >
       <div className="mb-1.5 flex h-1.5 overflow-hidden rounded-full">
@@ -1874,9 +2521,9 @@ function StockCard({
       </div>
       <div className="flex items-center gap-1 truncate text-[12px] font-medium">
         <span className="truncate">{name}</span>
-        {active && <Check className="h-3 w-3 shrink-0 text-[#FFA563]" />}
+        {active && <Check className="h-3 w-3 shrink-0 text-darkroom-warm" />}
       </div>
-      <div className="truncate text-[10.5px] text-white/45">{vibe}</div>
+      <div className="truncate text-[11px] text-white/45">{vibe}</div>
     </button>
   );
 }
@@ -1898,7 +2545,7 @@ function ToolBtn({
     <button
       disabled={busy || disabled}
       onClick={onClick}
-      className={`${mutate ? "mora-mutate " : ""}inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/[0.05] px-2 py-2 text-[11px] text-white/80 transition hover:bg-white/12 disabled:opacity-35 ${busy ? "animate-pulse" : ""}`}
+      className={`${mutate ? "mora-mutate " : ""}inline-flex items-center justify-center gap-1.5 rounded-lg bg-white/[0.05] px-2 py-2 text-xs text-white/80 transition hover:bg-white/12 disabled:opacity-35 ${busy ? "animate-pulse" : ""}`}
     >
       {children}
     </button>
@@ -1908,8 +2555,8 @@ function ToolBtn({
 function CompareLabel({ left, text, accent }: { left: string; text: string; accent?: boolean }) {
   return (
     <div
-      className={`pointer-events-none absolute bottom-3 z-10 ml-3 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10px] font-medium backdrop-blur ${
-        accent ? "bg-[#FFA563]/85 text-[#161722]" : "bg-black/60"
+      className={`pointer-events-none absolute bottom-3 z-10 ml-3 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] font-medium backdrop-blur ${
+        accent ? "bg-darkroom-warm/85 text-darkroom-ink" : "bg-black/60"
       }`}
       style={{ left }}
     >

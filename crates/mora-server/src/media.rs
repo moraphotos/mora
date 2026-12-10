@@ -651,13 +651,17 @@ pub struct WalkedFile {
 }
 
 /// Walk a vault root. If it is the archive root (has `Albums/` or `Edited_JPG/`),
-/// only those buckets are scanned.
+/// only those buckets plus Mora's own `Uploads/` are scanned.
 pub fn walk_media(root: &Path) -> Vec<WalkedFile> {
-    let buckets: Vec<PathBuf> = stack::BUCKETS
+    let mut buckets: Vec<PathBuf> = stack::BUCKETS
         .iter()
         .map(|b| root.join(b))
         .filter(|p| p.is_dir())
         .collect();
+    let uploads = root.join("Uploads");
+    if !buckets.is_empty() && uploads.is_dir() {
+        buckets.push(uploads);
+    }
     let starts = if buckets.is_empty() {
         vec![root.to_path_buf()]
     } else {
@@ -1589,6 +1593,9 @@ mod tests {
             "Edited_JPG/2024NZ/L1000310_edited.jpg",
             "RawDownload/x.dng",
             "#recycle/y.jpg",
+            "Uploads/IMG_0001.MOV",
+            "Uploads/@eaDir/IMG_0001.MOV/SYNOPHOTO_THUMB_M.jpg",
+            "Uploads/.mora-upload-1.part",
         ] {
             let f = dir.join(p);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -1600,7 +1607,8 @@ mod tests {
             rels,
             vec![
                 "Albums/2024NZ/L1000310.DNG",
-                "Edited_JPG/2024NZ/L1000310_edited.jpg"
+                "Edited_JPG/2024NZ/L1000310_edited.jpg",
+                "Uploads/IMG_0001.MOV"
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

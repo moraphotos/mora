@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Wand2 } from "lucide-react";
 import { api } from "../api";
 import { CurateScope } from "../types";
 import { useI18n } from "../i18n";
+import { useDismiss } from "../ui";
 
 interface Estimate {
   stack_count: number;
@@ -45,6 +46,8 @@ export function CurateWithAI({
   const [instruction, setInstruction] = useState("");
   const [running, setRunning] = useState(false);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const ref = useRef<HTMLDivElement | null>(null);
+  useDismiss(ref, open, () => setOpen(false));
 
   async function toggle() {
     if (open) return setOpen(false);
@@ -73,26 +76,26 @@ export function CurateWithAI({
   }
 
   const n = (v: number) => v.toLocaleString(locale);
-  const panel = dark ? "bg-[#1B1F30] text-white ring-white/10" : "bg-surface text-ink ring-hairline-strong";
+  const panel = dark ? "bg-darkroom-elevated text-white ring-white/10" : "bg-surface text-ink ring-hairline-strong";
   const muted = dark ? "text-white/55" : "text-ink-3";
   const field = dark ? "border-white/12 bg-black/30 text-white placeholder:text-white/35" : "border-hairline bg-surface text-ink placeholder:text-ink-3";
 
   return (
-    <div className="mora-mutate relative">
+    <div ref={ref} className="mora-mutate relative">
       <button
         disabled={!scope}
         onClick={toggle}
         className={
           dark
-            ? "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 transition hover:bg-white/12 disabled:opacity-40"
-            : "inline-flex items-center gap-1.5 rounded-xl border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink transition hover:bg-hover disabled:opacity-40"
+            ? "inline-flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-white/10 disabled:opacity-40"
+            : "inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs font-medium text-ink transition hover:bg-hover active:scale-[0.98] disabled:opacity-40"
         }
       >
-        <Wand2 className="h-3.5 w-3.5" /> {tr("交给 Mora 选片", "Curate with AI")}
+        <Wand2 className="h-3.5 w-3.5" /> {tr("交给 Mora 选片", "Curate photos")}
       </button>
       {open && (
         <div
-          className={`absolute z-50 w-80 space-y-2.5 rounded-xl p-3 text-xs shadow-2xl ring-1 ${panel} ${dark ? "bottom-10 left-0" : "right-0 top-11"}`}
+          className={`mora-popover absolute z-50 w-72 sm:w-80 space-y-2.5 rounded-xl p-3 text-xs shadow-2xl ring-1 ${panel} ${dark ? "bottom-10 right-0" : "right-0 top-11"}`}
         >
           {!estimate ? (
             <div className={muted}>{tr("估算中…", "Estimating…")}</div>
@@ -100,14 +103,14 @@ export function CurateWithAI({
             <>
               <div>
                 {tr(
-                  `审阅 ${n(receipt.reviewed_count)} 组 · ${n(receipt.grid_count)} 张拼格 · ${usd(receipt.estimated_usd)}`,
-                  `Reviewed ${n(receipt.reviewed_count)} stacks · ${n(receipt.grid_count)} grids · ${usd(receipt.estimated_usd)}`,
+                  `已审阅 ${n(receipt.reviewed_count)} 张照片 · 花费约 ${usd(receipt.estimated_usd)}`,
+                  `Reviewed ${n(receipt.reviewed_count)} photos · ~${usd(receipt.estimated_usd)}`,
                 )}
               </div>
               <div className={muted}>
                 {tr(
-                  `${n(receipt.proposals_created)} 条提议已送入审阅箱，更新了 ${n(receipt.captions_updated)} 条描述`,
-                  `${n(receipt.proposals_created)} proposals sent to the Review Inbox · ${n(receipt.captions_updated)} captions updated`,
+                  `生成 ${n(receipt.proposals_created)} 条整理建议，已送入审片箱`,
+                  `${n(receipt.proposals_created)} suggestions sent to the Review Inbox`,
                 )}
               </div>
               <button
@@ -115,24 +118,24 @@ export function CurateWithAI({
                   setOpen(false);
                   onOpenInbox();
                 }}
-                className="w-full rounded-lg bg-accent py-1.5 font-medium text-white transition hover:opacity-90"
+                className="w-full rounded-lg bg-accent py-1.5 font-medium text-white transition hover:opacity-90 active:scale-[0.98]"
               >
-                {tr("打开审阅箱", "Open Review Inbox")}
+                {tr("打开审片箱", "Open Review Inbox")}
               </button>
             </>
           ) : (
             <>
               <div className="font-medium tabular-nums">
                 {tr(
-                  `${n(estimate.reviewed_count)} 组 · ${n(estimate.grid_count)} 张 2×2 拼格 · 约 ${usd(estimate.estimated_usd)}`,
-                  `${n(estimate.reviewed_count)} stacks · ${n(estimate.grid_count)} 2×2 grids · ~${usd(estimate.estimated_usd)}`,
+                  `将审阅 ${n(estimate.reviewed_count)} 张照片 · 预计约 ${usd(estimate.estimated_usd)}`,
+                  `Will review ${n(estimate.reviewed_count)} photos · ~${usd(estimate.estimated_usd)}`,
                 )}
               </div>
               {estimate.stack_count > estimate.reviewed_count && (
                 <div className={muted}>
                   {tr(
-                    `本次先看最早的 ${n(estimate.reviewed_count)} 组（共 ${n(estimate.stack_count)} 组）`,
-                    `Starting with the earliest ${n(estimate.reviewed_count)} of ${n(estimate.stack_count)} stacks`,
+                    `本次先看最早的 ${n(estimate.reviewed_count)} 张（共 ${n(estimate.stack_count)} 张）`,
+                    `Starting with the earliest ${n(estimate.reviewed_count)} of ${n(estimate.stack_count)} photos`,
                   )}
                 </div>
               )}
@@ -148,7 +151,7 @@ export function CurateWithAI({
                   <button
                     disabled={running || estimate.reviewed_count === 0}
                     onClick={run}
-                    className="w-full rounded-lg bg-accent py-1.5 font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+                    className="w-full rounded-lg bg-accent py-1.5 font-medium text-white transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
                   >
                     {running ? tr("选片中…", "Curating…") : tr("开始选片", "Start curating")}
                   </button>
@@ -161,7 +164,7 @@ export function CurateWithAI({
                   }}
                   className={`w-full rounded-lg border py-1.5 ${dark ? "border-white/15 hover:bg-white/8" : "border-hairline hover:bg-hover"}`}
                 >
-                  {tr("先在“设置与算力”里配置视觉模型", "Set up a vision model in Settings & Compute first")}
+                  {tr("请先在“设置”中配置智能选片服务", "Configure smart curation in Settings first")}
                 </button>
               )}
             </>

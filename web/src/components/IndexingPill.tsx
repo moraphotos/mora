@@ -3,6 +3,7 @@ import { ChevronDown, Pause, Play } from "lucide-react";
 import { PrewarmStatus, VisionIndexState } from "../types";
 import { api, ApiError } from "../api";
 import { useI18n } from "../i18n";
+import { useDismiss } from "../ui";
 
 const KICK = "mora:pipelines";
 
@@ -79,18 +80,13 @@ export function IndexingPill({ state, onState }: { state: VisionIndexState | nul
   const num = (n: number) => n.toLocaleString(locale);
   const [prewarm, refreshPrewarm] = usePrewarm();
 
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
-    window.addEventListener("mousedown", close);
-    return () => window.removeEventListener("mousedown", close);
-  }, [open]);
+  useDismiss(ref, open, () => setOpen(false));
 
   const jobs: Job[] = [];
   if (state && (state.running || state.paused || state.priority_queue)) {
     jobs.push({
       key: "vision",
-      label: tr("GPU 视觉索引", "GPU vision index"),
+      label: tr("正在分析照片", "Analyzing photos"),
       paused: !!state.paused,
       done: state.completed + state.failed,
       total: state.total,
@@ -100,8 +96,8 @@ export function IndexingPill({ state, onState }: { state: VisionIndexState | nul
     });
   }
   for (const [key, label] of [
-    ["thumbs", tr("缩略图预热", "Thumbnail prewarm")],
-    ["videos", tr("视频代理预热", "Video proxy prewarm")],
+    ["thumbs", tr("正在生成缩略图", "Generating thumbnails")],
+    ["videos", tr("正在优化视频播放", "Preparing videos")],
   ] as const) {
     const p = prewarm?.[key];
     if (p && (p.running || p.paused)) {
@@ -133,44 +129,48 @@ export function IndexingPill({ state, onState }: { state: VisionIndexState | nul
 
   return (
     <div ref={ref} className="relative">
-      <div
+      <button
+        type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex cursor-pointer items-center gap-2 overflow-hidden rounded-full border border-emerald-600/25 bg-surface py-1 pl-2.5 pr-1 text-[11px] font-medium text-ink shadow-xs dark:border-emerald-400/25"
+        className="relative inline-flex cursor-pointer items-center gap-2 overflow-hidden rounded-full border border-hairline bg-surface py-1 pl-2.5 pr-1.5 text-[11px] font-medium text-ink shadow-xs transition hover:bg-hover active:scale-[0.98]"
       >
-        <span className="absolute inset-y-0 left-0 bg-emerald-500/10 transition-all dark:bg-emerald-400/12 duration-700" style={{ width: `${pctOf(main)}%` }} />
-        <span className="relative flex h-2 w-2">
-          {!main.paused && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-60" />}
-          <span className={`relative inline-flex h-2 w-2 rounded-full ${main.paused ? "bg-amber-400" : "bg-emerald-500"}`} />
-        </span>
+        <span
+          className="pointer-events-none absolute inset-0 origin-left bg-accent-soft transition-transform duration-500 ease-out"
+          style={{ transform: `scaleX(${pctOf(main) / 100})` }}
+        />
+        <span className={`relative h-1.5 w-1.5 rounded-full ${main.paused ? "bg-warm" : "bg-accent"}`} />
         <span className="relative tabular-nums">
           {main.label}
           {main.paused ? ` · ${tr("已暂停", "Paused")}` : ""} {num(main.done)} / {num(main.total)}
           {speed(main, eta) && <span className="hidden font-normal text-ink-3 md:inline"> · {speed(main, eta)}</span>}
         </span>
-        {jobs.length > 1 && <span className="relative rounded-full bg-hover px-1.5 text-[10px] text-ink-2">+{jobs.length - 1}</span>}
-        {main.failed > 0 && <span className="relative rounded-full bg-danger/12 px-1.5 text-[10px] text-danger">{main.failed}</span>}
+        {jobs.length > 1 && <span className="relative rounded-full bg-hover px-1.5 text-[11px] text-ink-2">+{jobs.length - 1}</span>}
+        {main.failed > 0 && <span className="relative rounded-full bg-danger/12 px-1.5 text-[11px] text-danger">{main.failed}</span>}
         <span className="mora-mutate relative">{pauseBtn(main, "rounded-full p-1 hover:bg-hover")}</span>
-        <ChevronDown className="relative mr-1 h-3 w-3 text-ink-3" />
-      </div>
+        <ChevronDown className="relative h-3 w-3 text-ink-3" />
+      </button>
 
       {open && (
-        <div className="absolute right-0 top-9 z-50 w-80 space-y-3 rounded-2xl border border-hairline bg-surface p-3 text-[11px] text-ink shadow-xl">
+        <div className="mora-popover absolute right-0 top-9 z-50 w-80 space-y-3 rounded-xl border border-hairline bg-surface p-3.5 text-xs text-ink shadow-xl">
           {jobs.map((j) => (
             <div key={j.key}>
               <div className="flex items-center justify-between gap-2">
                 <span className="font-medium">
                   {j.label}
-                  {j.paused && <span className="ml-1 font-normal text-amber-600 dark:text-amber-400">{tr("已暂停", "Paused")}</span>}
+                  {j.paused && <span className="ml-1.5 font-normal text-warm">{tr("已暂停", "Paused")}</span>}
                 </span>
-                <span className="flex items-center gap-1 tabular-nums text-ink-3">
+                <span className="flex items-center gap-1 tabular-nums text-[11px] text-ink-3">
                   {pctOf(j).toFixed(1)}%
                   <span className="mora-mutate">{pauseBtn(j, "rounded-full p-1 text-ink hover:bg-hover")}</span>
                 </span>
               </div>
-              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-hover">
-                <div className={`h-full rounded-full transition-all duration-700 ${j.paused ? "bg-amber-400" : "bg-emerald-500"}`} style={{ width: `${pctOf(j)}%` }} />
+              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-hover">
+                <div
+                  className={`h-full origin-left rounded-full transition-transform duration-500 ease-out ${j.paused ? "bg-warm" : "bg-accent"}`}
+                  style={{ transform: `scaleX(${pctOf(j) / 100})` }}
+                />
               </div>
-              <div className="mt-1 flex justify-between tabular-nums text-ink-3">
+              <div className="mt-1 flex justify-between tabular-nums text-[11px] text-ink-3">
                 <span>
                   {num(j.done)} / {num(j.total)}
                   {j.failed > 0 && <span className="text-danger"> · {tr(`${num(j.failed)} 张失败`, `${num(j.failed)} failed`)}</span>}
@@ -180,19 +180,20 @@ export function IndexingPill({ state, onState }: { state: VisionIndexState | nul
             </div>
           ))}
 
-          {state?.priority_queue ? <div className="text-ink-3">{tr(`${num(state.priority_queue)} 张优先送入视觉索引`, `${num(state.priority_queue)} prioritized for vision`)}</div> : null}
           {failures.length > 0 && (
-            <div className="max-h-56 space-y-1.5 overflow-y-auto border-t border-hairline pt-2">
-              {failures.map((f) => (
-                <div key={f.asset_id + f.at} className="rounded-lg bg-danger/10 px-2.5 py-1.5">
-                  <div className="font-mono text-[10px] text-ink-3">{f.asset_id.slice(0, 18)}</div>
-                  <div className="text-danger">{f.error}</div>
+            <div className="max-h-48 space-y-1.5 overflow-y-auto border-t border-hairline pt-2 text-[11px]">
+              <div className="font-medium text-ink-2">
+                {tr(`最近 ${num(failures.length)} 项处理失败`, `${num(failures.length)} recent failures`)}
+              </div>
+              {failures.slice(0, 5).map((f) => (
+                <div key={f.asset_id + f.at} className="rounded-lg bg-danger/10 px-2.5 py-1.5 text-danger">
+                  {f.error}
                 </div>
               ))}
             </div>
           )}
           {prewarmErrors.map((err) => (
-            <div key={err} className="rounded-lg bg-danger/10 px-2.5 py-1.5 text-danger">
+            <div key={err} className="rounded-lg bg-danger/10 px-2.5 py-1.5 text-[11px] text-danger">
               {err}
             </div>
           ))}

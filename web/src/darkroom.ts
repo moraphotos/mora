@@ -16,6 +16,19 @@ const toggle = (key: string, label: string, def: boolean): UiControl => ({ key, 
 /** Mirrors the GPU node's builtin stage specs; replaced by the live `/v1/manifest` when reachable. */
 export const BUILTIN_STAGES: StageSpec[] = [
   {
+    id: "geometry", name: "Crop & Rotate", kind: "builtin",
+    controls: [
+      { key: "rotate_deg", type: "select", label: "Rotate", default: "0", options: ["0", "90", "180", "270"].map((v) => ({ value: v, label: `${v}°` })) },
+      slider("straighten", "Straighten (°)", -45, 45, 0, 0.1),
+      toggle("flip_h", "Flip Horizontal", false),
+      toggle("flip_v", "Flip Vertical", false),
+      slider("crop_x", "Crop X", 0, 0.95, 0, 0.001),
+      slider("crop_y", "Crop Y", 0, 0.95, 0, 0.001),
+      slider("crop_w", "Crop Width", 0.05, 1, 1, 0.001),
+      slider("crop_h", "Crop Height", 0.05, 1, 1, 0.001),
+    ],
+  },
+  {
     id: "raw_develop", name: "RAW Develop", kind: "builtin",
     controls: [
       select("white_balance", "White Balance", ["camera", "daylight", "cloudy", "tungsten", "auto"], "camera"),
@@ -61,6 +74,7 @@ export const BUILTIN_STAGES: StageSpec[] = [
 ];
 
 export const STAGE_LABEL: Record<string, string> = {
+  geometry: "Crop & Rotate",
   raw_develop: "RAW 16-bit",
   spektrafilm: "SpektraFilm",
   cube_lut: "Cube LUT",
@@ -122,8 +136,9 @@ export async function loadCatalog(plugin: PluginRecord | null, node: ComputeNode
     );
   }
   const applyManifest = (m: any): DarkroomCatalog | null => {
-    const stages: StageSpec[] | undefined = m?.darkroom?.stages;
-    if (!stages?.length) return null;
+    const rawStages: StageSpec[] | undefined = m?.darkroom?.stages;
+    if (!rawStages?.length) return null;
+    const stages = rawStages.some((s) => s.id === "geometry") ? rawStages : [BUILTIN_STAGES[0], ...rawStages];
     const stocks =
       (m.darkroom.film_stocks as { id: string; name: string; slide?: boolean; type?: string }[] | undefined)?.map((f) => ({
         value: f.id,
@@ -160,11 +175,11 @@ export function defaultParams(spec: StageSpec | undefined): Record<string, unkno
 }
 
 /**
- * Default chain: RAW develop (neutral) → SpektraFilm → Cube LUT → Film Frame → custom filters.
+ * Default chain: Geometry (neutral) → RAW develop (neutral) → SpektraFilm → Cube LUT → Film Frame → custom filters.
  * Without a `stock` every look stage starts off, so a freshly opened photo is the untouched original.
  */
 export function defaultStages(catalog: DarkroomCatalog, stock: string | null = null): Stage[] {
-  const order = ["raw_develop", "spektrafilm", "cube_lut", "film_frame"];
+  const order = ["geometry", "raw_develop", "spektrafilm", "cube_lut", "film_frame"];
   const specs = [
     ...order.map((id) => catalog.stages.find((s) => s.id === id)).filter((s): s is StageSpec => !!s),
     ...catalog.stages.filter((s) => !order.includes(s.id)),
@@ -174,6 +189,20 @@ export function defaultStages(catalog: DarkroomCatalog, stock: string | null = n
     enabled: s.id === "raw_develop" || (s.id === "spektrafilm" && !!stock),
     params: s.id === "spektrafilm" && stock ? { ...defaultParams(s), film_stock: stock } : defaultParams(s),
   }));
+}
+
+/** True when geometry params are an identity no-op (no rotate, straighten, flip, or crop). */
+export function isGeometryDefault(params: Record<string, unknown> | undefined): boolean {
+  if (!params) return true;
+  const rot = ((Math.round(Number(params.rotate_deg ?? 0)) % 360) + 360) % 360;
+  const straighten = Number(params.straighten ?? 0);
+  const flipH = !!params.flip_h;
+  const flipV = !!params.flip_v;
+  const cx = Number(params.crop_x ?? 0);
+  const cy = Number(params.crop_y ?? 0);
+  const cw = Number(params.crop_w ?? 1);
+  const ch = Number(params.crop_h ?? 1);
+  return rot === 0 && Math.abs(straighten) < 1e-4 && !flipH && !flipV && cx <= 1e-4 && cy <= 1e-4 && cw >= 1 - 1e-4 && ch >= 1 - 1e-4;
 }
 
 /** Merge a saved / extracted recipe onto the full default chain; no recipe → the original (no film). */
@@ -188,14 +217,19 @@ export function mergeStages(catalog: DarkroomCatalog, saved: unknown): Stage[] {
     const def = base.find((b) => b.plugin === s.plugin);
     return { ...s, params: { ...(def?.params ?? {}), ...s.params } };
   });
-  return [...filled, ...base.filter((b) => !seen.has(b.plugin)).map((b) => ({ ...b, enabled: false }))];
+  const missing = base.filter((b) => !seen.has(b.plugin)).map((b) => ({ ...b, enabled: false }));
+  const geoMissing = missing.filter((b) => b.plugin === "geometry");
+  const restMissing = missing.filter((b) => b.plugin !== "geometry");
+  return [...geoMissing, ...filled, ...restMissing];
 }
 
-/** True only when the chain changes the picture: a film, a LUT, a frame, a custom filter, or a moved RAW slider. */
+/** True only when the chain changes the picture: geometry, a film, a LUT, a frame, a custom filter, or a moved RAW slider. */
 export function hasActiveEdits(stages: Stage[], catalog: DarkroomCatalog): boolean {
   return stages.some((s) => {
     if (!s.enabled) return false;
     switch (s.plugin) {
+      case "geometry":
+        return !isGeometryDefault(s.params);
       case "spektrafilm":
       case "film_frame":
         return true;

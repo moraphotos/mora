@@ -75,13 +75,13 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
       if (!approve) onToast(tr(`已跳过：${kind}`, `Skipped · ${kind}`));
       else if (proposal.kind === "keep_or_drop") {
         const d = n(ids(proposal.payload.drop_ids).length);
-        onToast(tr(`${d} 张已移入共享回收站，30 天内可恢复`, `${d} moved to Shared Trash · restorable for 30 days`));
+        onToast(tr(`${d} 张已移入回收站，30 天内可恢复`, `${d} moved to Trash · restorable for 30 days`));
       } else if (proposal.kind === "story_album") {
         const t = str(proposal.payload.title, tr("故事", "Story"));
-        onToast(tr(`已建相册「${t}」`, `Created album “${t}”`));
+        onToast(tr(`已建相册“${t}”`, `Created album “${t}”`));
       } else if (proposal.kind === "film_recommendation") {
         const stock = prettyStock(str(proposal.payload.stock));
-        onToast(tr(`已为 ${count} 张照片装上 ${stock}（虚拟副本）`, `Loaded ${stock} on ${count} photos as virtual copies`));
+        onToast(tr(`已为 ${count} 张照片应用 ${stock}（原片已保留）`, `Applied ${stock} to ${count} photos (originals kept)`));
       } else onToast(tr(`已对 ${count} 张照片应用“${kind}”`, `Applied ${kind} to ${count} photo(s)`));
       await onRefresh();
     } catch (e) {
@@ -113,8 +113,8 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
       const created = await api<ReviewProposal[]>("/agent/curate", { method: "POST" });
       onToast(
         created.length
-          ? tr(`生成了 ${n(created.length)} 条新提议`, `${n(created.length)} new proposal(s)`)
-          : tr("暂时没有可提议的内容，请先用 GPU 视觉索引整理图库", "Nothing to propose — index the library with GPU Vision first"),
+          ? tr(`生成了 ${n(created.length)} 条新建议`, `${n(created.length)} new suggestion(s)`)
+          : tr("暂时没有新的整理建议，可先在“设置”中分析照片", "No new suggestions yet — analyze your library in Settings first"),
       );
       await onRefresh();
     } catch (e) {
@@ -128,9 +128,9 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight text-ink">{tr("审阅箱", "Review Inbox")}</h1>
+          <h1 className="text-xl font-semibold tracking-tight text-ink">{tr("审片箱", "Review Inbox")}</h1>
           <p className="mt-0.5 text-xs text-ink-3">
-            {tr("选片助手和插件只提议，你批准之前什么都不会改。", "Curators and agents propose; nothing changes until you approve.")} <Kbd>A</Kbd>{" "}
+            {tr("所有整理建议都会先停留在这里，批准前不会改动任何照片。", "Suggestions wait here — nothing changes until you approve.")} <Kbd>A</Kbd>{" "}
             {tr("批准", "approve")} · <Kbd>R</Kbd> {tr("跳过", "skip")} · <Kbd>←</Kbd>
             <Kbd>→</Kbd> {tr("翻看", "browse")}
           </p>
@@ -138,16 +138,19 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
         <button
           disabled={scanning}
           onClick={runLocalScan}
-          className="mora-mutate rounded-xl border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition hover:bg-hover disabled:opacity-50"
+          className="mora-mutate rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition hover:bg-hover active:scale-[0.98] disabled:opacity-50"
         >
-          {scanning ? tr("扫描中…", "Scanning…") : tr("本地快速扫描", "Local quick scan")}
+          {scanning ? tr("筛选中…", "Scanning…") : tr("筛选相似与模糊照片", "Scan duplicates & blur")}
         </button>
       </div>
 
       {!current ? (
-        <div className="rounded-2xl border border-dashed border-hairline-strong bg-surface py-14 text-center text-xs text-ink-3">
-          <Inbox className="mx-auto mb-2 h-6 w-6 text-ink-3" />
-          {tr("审阅箱已清空。打开一趟旅行、一个相册或一组选中的照片，点“交给 Mora 选片”。", "Inbox clear. Open a trip, album or selection and choose “Curate with AI”.")}
+        <div className="flex flex-col items-center justify-center py-20 text-center">
+          <Inbox className="h-8 w-8 text-ink-3" />
+          <p className="mt-3 text-sm font-medium text-ink">{tr("审片箱已清空", "Review Inbox is clear")}</p>
+          <p className="mt-1 text-xs text-ink-3">
+            {tr("打开一趟旅行、一个相册或选中多张照片，点击“交给 Mora 选片”即可生成整理建议。", "Open a trip, album, or selection and choose “Curate photos” to get suggestions.")}
+          </p>
         </div>
       ) : (
         <section className="space-y-3">
@@ -176,10 +179,12 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
             </span>
           </div>
 
-          <article key={current.id} className="overflow-hidden rounded-2xl border border-hairline bg-surface text-ink">
+          <article key={current.id} className="mora-view-enter overflow-hidden rounded-2xl border border-hairline bg-surface text-ink">
             <header className="flex flex-wrap items-baseline justify-between gap-2 px-5 pt-4">
               <h2 className="text-sm font-semibold">{kindTitle(current.kind, tr)}</h2>
-              <span className="text-[11px] text-ink-3">{current.created_by_plugin_id}</span>
+              <span className="text-[11px] text-ink-3">
+                {tr(`${n(current.target_asset_ids.length)} 张照片`, `${n(current.target_asset_ids.length)} photos`)}
+              </span>
             </header>
             <p className="px-5 pt-1 text-xs text-ink-2">{current.rationale}</p>
             <div className="px-5 py-4">
@@ -204,7 +209,7 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
               <button
                 disabled={busy}
                 onClick={() => resolve(current, true)}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
               >
                 <Check className="h-3.5 w-3.5" /> {approveLabel(current, tr)} <Kbd inverted>A</Kbd>
               </button>
@@ -224,7 +229,7 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
                   <span className="ml-2 text-ink-3">{r.rationale}</span>
                 </div>
                 <span
-                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium ${
                     r.status === "approved" ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300" : "bg-hover text-ink-3"
                   }`}
                 >
@@ -241,7 +246,7 @@ export function ReviewInboxView({ reviews, activeUserId, active, onRefresh, onTo
 
 function Kbd({ children, inverted }: { children: React.ReactNode; inverted?: boolean }) {
   return (
-    <kbd className={`mx-0.5 rounded px-1 font-mono text-[10px] ${inverted ? "bg-canvas/20 text-canvas/80" : "bg-hover text-ink-3"}`}>{children}</kbd>
+    <kbd className={`mx-0.5 rounded-[4px] px-1 font-mono text-[11px] ${inverted ? "bg-canvas/20 text-canvas/80" : "bg-hover text-ink-3"}`}>{children}</kbd>
   );
 }
 
@@ -252,7 +257,7 @@ function RedCircleSheet({ p }: { p: ReviewProposal }) {
     ? (p.payload.groups as { keep_ids?: unknown; drop_ids?: unknown; rationale?: unknown }[])
     : [{ keep_ids: p.payload.keep_ids, drop_ids: p.payload.drop_ids ?? p.target_asset_ids }];
   return (
-    <div className="space-y-2 rounded-lg border border-hairline bg-[#16130F] p-3">
+    <div className="space-y-2 rounded-lg border border-hairline bg-darkroom-tray p-3">
       {groups.map((g, gi) => {
         const keep = ids(g.keep_ids);
         const drop = ids(g.drop_ids);
@@ -281,7 +286,7 @@ function RedCircleSheet({ p }: { p: ReviewProposal }) {
                 </div>
               ))}
             </div>
-            {typeof g.rationale === "string" && g.rationale && <div className="font-mono text-[10.5px] text-[#E8DCC8]/55">{g.rationale}</div>}
+            {typeof g.rationale === "string" && g.rationale && <div className="text-xs leading-relaxed text-darkroom-parchment/75">{g.rationale}</div>}
           </div>
         );
       })}
@@ -310,7 +315,7 @@ function StoryAlbum({ p }: { p: ReviewProposal }) {
       )}
       <div className="mora-scroll flex gap-1 overflow-x-auto">
         {picks.map((id) => (
-          <img key={id} src={media.thumb(id, 240)} alt="" className={`h-14 w-auto min-w-[2.5rem] shrink-0 rounded object-cover ${id === cover ? "ring-2 ring-accent" : ""}`} />
+          <img key={id} src={media.thumb(id, 240)} alt="" className={`h-14 w-auto min-w-[2.5rem] shrink-0 rounded-[4px] object-cover ${id === cover ? "ring-2 ring-accent" : ""}`} />
         ))}
       </div>
     </div>
@@ -330,27 +335,37 @@ function FilmRoll({ p }: { p: ReviewProposal }) {
   const live = preview ?? stock;
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-hairline bg-[#16130F] p-2">
+      <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-hairline bg-darkroom-tray p-2">
         {frames.map((id) => (
           <FilmFrame key={id} id={id} stock={live} />
         ))}
       </div>
       <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className="rounded-md bg-ink px-2 py-1 font-medium text-canvas">{prettyStock(stock)}</span>
+        <button
+          type="button"
+          onClick={() => setPreview(null)}
+          className={`rounded-lg px-2 py-1 font-medium transition ${!preview ? "bg-ink text-canvas" : "border border-hairline text-ink-2 hover:text-ink"}`}
+        >
+          {prettyStock(stock)}
+        </button>
         {alternatives.map((a) => (
-          <span
+          <button
+            type="button"
             key={a}
+            onClick={() => setPreview((cur) => (cur === a ? null : a))}
             onMouseEnter={() => setPreview(a)}
             onMouseLeave={() => setPreview(null)}
-            className="cursor-default rounded-md border border-hairline px-2 py-1 text-ink-2 transition hover:border-hairline-strong hover:text-ink"
+            className={`rounded-lg border px-2 py-1 transition ${
+              preview === a ? "border-ink bg-ink text-canvas" : "border-hairline text-ink-2 hover:border-hairline-strong hover:text-ink"
+            }`}
           >
             {prettyStock(a)}
-          </span>
+          </button>
         ))}
         <span className="text-ink-3">
           {preview
-            ? tr(`正在预览 ${prettyStock(preview)}，批准后装的是 ${prettyStock(stock)}`, `Previewing ${prettyStock(preview)} · approve loads ${prettyStock(stock)}`)
-            : tr("悬停画面看原图，悬停胶片名对比效果", "Hover a frame for the original · hover a stock to compare")}
+            ? tr(`正在预览 ${prettyStock(preview)}，批准后应用的是 ${prettyStock(stock)}`, `Previewing ${prettyStock(preview)} · approve applies ${prettyStock(stock)}`)
+            : tr("点选或悬停胶片名可对比效果", "Click or hover a film stock to compare")}
         </span>
       </div>
     </div>
@@ -390,10 +405,10 @@ function LegacyPreview({ p }: { p: ReviewProposal }) {
     <div className="space-y-2">
       {(tags.length > 0 || caption || title || stock) && (
         <div className="flex flex-wrap gap-1.5 text-[11px]">
-          {title && <span className="rounded-md bg-hover px-2 py-0.5 font-medium">{title}</span>}
-          {stock && <span className="rounded-md bg-hover px-2 py-0.5">{prettyStock(stock)}</span>}
+          {title && <span className="rounded-lg bg-hover px-2 py-0.5 font-medium">{title}</span>}
+          {stock && <span className="rounded-lg bg-hover px-2 py-0.5">{prettyStock(stock)}</span>}
           {tags.map((t) => (
-            <span key={t} className="rounded-md bg-hover px-2 py-0.5">
+            <span key={t} className="rounded-lg bg-hover px-2 py-0.5">
               #{t}
             </span>
           ))}

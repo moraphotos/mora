@@ -8,7 +8,9 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use mora_core::{ApiTokenInfo, MoraDb, MoraError, User, VaultKind, VaultRole};
+use std::collections::HashSet;
+
+use mora_core::{ApiTokenInfo, MoraDb, MoraError, SharedLink, User, VaultKind, VaultRole};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -93,6 +95,7 @@ pub fn scope_allows(scopes: &[String], method: &Method, path: &str) -> bool {
             && (p == "/search"
                 || p == "/ai/curate/estimate"
                 || p == "/darkroom/pipeline"
+                || p == "/download/zip"
                 || (p.starts_with("/assets/") && p.ends_with("/darkroom/preview"))));
     let admin_only = seg("/auth/tokens")
         || seg("/auth/invite")
@@ -197,6 +200,54 @@ impl FromRequestParts<AppState> for Actor {
     }
 }
 
+/// Set by [`require_session`] when a request is let in only by a valid `?share=TOKEN`.
+#[derive(Clone)]
+pub struct ShareGrant;
+
+/// Who is reading the library: everyone (auth disabled / demo), a household member
+/// (personal vaults are private to their members), or a share-link visitor whose
+/// asset route [`require_session`] has already validated.
+pub enum Reader {
+    All,
+    Member(String),
+    Share,
+}
+
+impl Reader {
+    /// Vaults this reader may list; `None` means unrestricted.
+    pub fn vault_ids(&self, db: &MoraDb) -> Result<Option<HashSet<String>>, MoraError> {
+        match self {
+            Reader::All => Ok(None),
+            Reader::Member(user) => Ok(Some(db.accessible_vault_ids(user)?.into_iter().collect())),
+            Reader::Share => Ok(Some(HashSet::new())),
+        }
+    }
+
+    pub fn check_vault(&self, db: &MoraDb, vault_id: &str) -> Result<(), ApiError> {
+        match self {
+            Reader::Member(user) if !db.user_can_access_vault(user, vault_id)? => {
+                Err(MoraError::Forbidden("you do not have access to this vault".into()).into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Reader {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if parts.extensions.get::<ShareGrant>().is_some() {
+            return Ok(Reader::Share);
+        }
+        if state.auth_disabled {
+            return Ok(Reader::All);
+        }
+        let actor = Actor::from_request_parts(parts, state).await?;
+        Ok(Reader::Member(actor.user_id))
+    }
+}
+
 pub(crate) fn is_public(method: &Method, path: &str) -> bool {
     let p = path.trim_start_matches("/api/v1");
     p == "/health"
@@ -205,6 +256,7 @@ pub(crate) fn is_public(method: &Method, path: &str) -> bool {
         || p == "/docs"
         || (p.starts_with("/auth/") && !p.starts_with("/auth/tokens"))
         || p.starts_with("/public/")
+        || (p.starts_with("/share/") && p.ends_with("/download.zip"))
         // GPU / plugin workers (LAN, no browser session)
         || p == "/plugins/register"
         || p == "/jobs/claim"
@@ -213,39 +265,52 @@ pub(crate) fn is_public(method: &Method, path: &str) -> bool {
         || (method == Method::POST && p == "/reviews")
 }
 
-/// `GET /assets/{id}/(thumb|original|stream)?share=TOKEN` for public share pages.
-fn share_allows(db: &MoraDb, path: &str, query: &str) -> bool {
-    let Some(token) = query
+/// A share link that exists and has not expired.
+pub fn live_share_link(db: &MoraDb, token: &str) -> Result<SharedLink, MoraError> {
+    let link = db.get_shared_link_by_token(token)?;
+    if link.expires_at.is_some_and(|e| chrono::Utc::now() > e) {
+        return Err(MoraError::Forbidden("shared link has expired".into()));
+    }
+    Ok(link)
+}
+
+pub const SHARE_DOWNLOAD_DISABLED: &str = "downloads are disabled for this share link";
+
+/// `GET /assets/{id}/(thumb|original|stream)?share=TOKEN` for public share pages:
+/// the link covering this asset and whether the route downloads the original.
+fn share_grant(db: &MoraDb, path: &str, query: &str) -> Option<(SharedLink, bool)> {
+    let token = query
         .split('&')
         .filter_map(|kv| kv.split_once('='))
         .find(|(k, _)| *k == "share")
-        .map(|(_, v)| v)
-    else {
-        return false;
-    };
+        .map(|(_, v)| v)?;
     let parts: Vec<&str> = path
         .trim_start_matches("/api/v1/assets/")
         .split('/')
         .collect();
-    let [asset_id, "thumb" | "original" | "stream"] = parts.as_slice() else {
-        return false;
+    let [asset_id, kind @ ("thumb" | "original" | "stream")] = parts.as_slice() else {
+        return None;
     };
-    let Ok(link) = db.get_shared_link_by_token(token) else {
-        return false;
-    };
-    if link.expires_at.is_some_and(|e| chrono::Utc::now() > e) {
-        return false;
-    }
-    if link.asset_id.as_deref() == Some(*asset_id) {
-        return true;
-    }
-    match (&link.album_id, db.get_asset(asset_id)) {
-        (Some(album), Ok(asset)) => db
-            .album_stack_ids(album)
-            .map(|s| s.contains(&asset.stack_id))
-            .unwrap_or(false),
-        _ => false,
-    }
+    let link = live_share_link(db, token).ok()?;
+    let asset = db.get_asset(asset_id).ok();
+    let covered = link.asset_id.as_deref() == Some(*asset_id)
+        || match (&link.album_id, asset.as_ref()) {
+            (Some(album), Some(asset)) => db
+                .album_stack_ids(album)
+                .map(|s| s.contains(&asset.stack_id))
+                .unwrap_or(false),
+            _ => false,
+        };
+    let wants_original_query = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .any(|(k, v)| k == "original" && matches!(v, "1" | "true"));
+    let is_video = asset
+        .as_ref()
+        .map(|a| a.media_type == "video")
+        .unwrap_or(false);
+    let requires_download = *kind == "original" || (*kind == "stream" && (!is_video || wants_original_query));
+    covered.then_some((link, requires_download))
 }
 
 /// Gate every `/api/v1` route behind a session or API token unless auth is disabled.
@@ -283,10 +348,17 @@ pub async fn require_session(
     if state.auth_disabled || public {
         return next.run(req).await;
     }
-    if session_user(&state.db, req.headers()).is_some()
-        || (req.method() == Method::GET
-            && share_allows(&state.db, &path, req.uri().query().unwrap_or("")))
+    if session_user(&state.db, req.headers()).is_some() {
+        return next.run(req).await;
+    }
+    if req.method() == Method::GET
+        && let Some((link, original)) =
+            share_grant(&state.db, &path, req.uri().query().unwrap_or(""))
     {
+        if original && !link.allow_download {
+            return ApiError(MoraError::Forbidden(SHARE_DOWNLOAD_DISABLED.into())).into_response();
+        }
+        req.extensions_mut().insert(ShareGrant);
         return next.run(req).await;
     }
     (

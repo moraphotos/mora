@@ -1,8 +1,11 @@
 import { ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, Download, Eye, EyeOff, Film, Heart, Layers, MapPin, Play, Upload } from "lucide-react";
+import { Check, Film, Heart, Layers, Play, Upload } from "lucide-react";
 import { TimelineItem } from "../types";
 import { formatDuration, isTyping, media } from "../api";
 import { useI18n } from "../i18n";
+import { getScrollPos, setScrollPos } from "../cache";
+import { draggedFileCount, extractDroppedFiles, hasDraggedFiles } from "../upload";
+import { FadeImage, useLongPress } from "../ui";
 
 /* ------------------------------------------------------------------ justified row layout */
 
@@ -98,11 +101,16 @@ function firstVisible(rows: Row[], y: number): number {
 
 /* ------------------------------------------------------------------ component */
 
+export type TimelineDensity = "compact" | "standard" | "large";
+
 export interface VirtualTimelineProps {
   items: TimelineItem[];
   /** Keyboard shortcuts only fire while the grid is the active surface (no lightbox/modal). */
   active: boolean;
-  header?: ReactNode;
+  /** Row height tier for the justified grid. */
+  density?: TimelineDensity;
+  /** Static header, or a render function that receives the touch-friendly select-mode toggle. */
+  header?: ReactNode | ((ctx: { selecting: boolean; toggleSelectMode: () => void }) => ReactNode);
   emptyState?: ReactNode;
   onOpen: (item: TimelineItem, index: number) => void;
   onToggleFavorite?: (item: TimelineItem) => void;
@@ -116,17 +124,16 @@ export interface VirtualTimelineProps {
   renderOverlay?: (item: TimelineItem) => ReactNode;
   /** Current multi-selection, e.g. so ⌘K can act on “these”. */
   onSelectionChange?: (selected: TimelineItem[]) => void;
-  /** Hover quick action: download the original. */
-  onDownload?: (item: TimelineItem) => void;
-  /** Hover quick action: hide from / restore to the timeline. */
-  onToggleHide?: (item: TimelineItem) => void;
-  /** The grid lists hidden photos, so the quick action restores instead of hides. */
-  isHiddenView?: boolean;
+  /** Nothing to show yet because the first load is still in flight: render a skeleton instead of `emptyState`. */
+  loading?: boolean;
+  /** Remember and restore the scroll position under this key (one per view). */
+  scrollKey?: string;
 }
 
 export function VirtualTimeline({
   items,
   active,
+  density = "standard",
   header,
   emptyState,
   onOpen,
@@ -140,9 +147,8 @@ export function VirtualTimeline({
   renderBatchBar,
   renderOverlay,
   onSelectionChange,
-  onDownload,
-  onToggleHide,
-  isHiddenView = false,
+  loading = false,
+  scrollKey,
 }: VirtualTimelineProps) {
   const { tr, locale } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -152,7 +158,11 @@ export function VirtualTimeline({
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<number | null>(null);
   const [dragKind, setDragKind] = useState<"upload" | "recipe" | null>(null);
+  const [dragCount, setDragCount] = useState(0);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
+  /** Explicit select mode (the header's Select button or a long-press): taps toggle instead of opening. */
+  const [selectMode, setSelectMode] = useState(false);
+  const longPress = useLongPress();
   const [headerH, setHeaderH] = useState(0);
   const headerRef = useRef<HTMLDivElement | null>(null);
 
@@ -175,7 +185,24 @@ export function VirtualTimeline({
     return () => ro.disconnect();
   }, []);
 
-  const target = width < 640 ? 120 : width < 1100 ? 180 : 220;
+  const target =
+    density === "compact"
+      ? width < 640
+        ? 96
+        : width < 1100
+          ? 128
+          : 150
+      : density === "large"
+        ? width < 640
+          ? 170
+          : width < 1100
+            ? 240
+            : 300
+        : width < 640
+          ? 120
+          : width < 1100
+            ? 180
+            : 220;
   const undated = tr("未标日期", "Undated");
   const { rows, height } = useMemo(
     () => (width > 0 ? layout(items, width, target, (key) => monthLabel(key, locale, undated)) : { rows: [], height: 0 }),
@@ -192,6 +219,17 @@ export function VirtualTimeline({
     });
   }, [items]);
 
+  // Restore this view's scroll position once there is content tall enough to hold it.
+  const restoredKey = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !scrollKey || restoredKey.current === scrollKey || height <= 0 || items.length === 0) return;
+    restoredKey.current = scrollKey;
+    const top = getScrollPos(scrollKey);
+    el.scrollTop = top;
+    setScrollTop(el.scrollTop);
+  }, [scrollKey, height, items.length]);
+
   const overscan = active ? Math.min(360, Math.round(viewH * 0.4)) : 0;
   const localTop = Math.max(0, scrollTop - headerH);
   const start = rows.length ? firstVisible(rows, localTop - overscan) : 0;
@@ -199,7 +237,13 @@ export function VirtualTimeline({
   for (let r = start; r < rows.length && rows[r].top < localTop + viewH + overscan; r++) visible.push(rows[r]);
 
   const selectedItems = useMemo(() => items.filter((i) => selected.has(i.id)), [items, selected]);
-  const clear = useCallback(() => setSelected(new Set()), []);
+  const clear = useCallback(() => {
+    setSelected(new Set());
+    setSelectMode(false);
+  }, []);
+  const selecting = selectMode || selected.size > 0;
+  const toggleSelectMode = useCallback(() => (selecting ? clear() : setSelectMode(true)), [selecting, clear]);
+
   useEffect(() => onSelectionChange?.(selectedItems), [selectedItems, onSelectionChange]);
 
   function clickTile(e: React.MouseEvent, t: Tile) {
@@ -212,7 +256,7 @@ export function VirtualTimeline({
       });
       return;
     }
-    if (selected.size > 0 || e.metaKey || e.ctrlKey) {
+    if (selecting || e.metaKey || e.ctrlKey) {
       toggle(t);
       return;
     }
@@ -249,13 +293,13 @@ export function VirtualTimeline({
       } else if (mod && e.key.toLowerCase() === "a" && items.length) {
         e.preventDefault();
         setSelected(new Set(items.map((i) => i.id)));
-      } else if (e.key === "Escape" && selected.size) {
+      } else if (e.key === "Escape" && selecting) {
         clear();
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, selectedItems, selected.size, items, onDelete, onCopyRecipe, onPasteRecipe, clear]);
+  }, [active, selectedItems, selecting, items, onDelete, onCopyRecipe, onPasteRecipe, clear]);
 
   /* ---------------- scrubber */
   const railRef = useRef<HTMLDivElement | null>(null);
@@ -287,25 +331,31 @@ export function VirtualTimeline({
 
   /* ---------------- drag & drop: tile = steal recipe from a Mora JPEG, elsewhere = upload */
   function onDragOver(e: React.DragEvent) {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+    const cnt = draggedFileCount(e.dataTransfer);
+    if (cnt > 0) setDragCount(cnt);
     const tile = (e.target as HTMLElement).closest<HTMLElement>("[data-tile]");
     setDropTarget(tile?.dataset.tile ?? null);
     setDragKind(tile && onDropRecipeFile ? "recipe" : onUpload ? "upload" : null);
   }
 
   function onDrop(e: React.DragEvent) {
+    if (!hasDraggedFiles(e.dataTransfer)) return;
     e.preventDefault();
-    const files = Array.from(e.dataTransfer.files ?? []);
     const tileId = (e.target as HTMLElement).closest<HTMLElement>("[data-tile]")?.dataset.tile;
     setDragKind(null);
+    setDragCount(0);
     setDropTarget(null);
-    if (!files.length) return;
-    if (tileId && onDropRecipeFile && /jpe?g$/i.test(files[0].name)) {
+    const rawFiles = Array.from(e.dataTransfer.files ?? []);
+    if (tileId && onDropRecipeFile && rawFiles.length === 1 && /jpe?g$/i.test(rawFiles[0].name)) {
       const targets = selected.has(tileId) ? selectedItems : items.filter((i) => i.id === tileId);
-      onDropRecipeFile(files[0], targets);
+      onDropRecipeFile(rawFiles[0], targets);
     } else if (onUpload) {
-      onUpload(files);
+      extractDroppedFiles(e.dataTransfer).then(({ files }) => {
+        if (files.length) onUpload(files);
+      });
     }
   }
 
@@ -318,6 +368,7 @@ export function VirtualTimeline({
       onDragLeave={(e) => {
         if (!e.currentTarget.contains(e.relatedTarget as Node)) {
           setDragKind(null);
+          setDragCount(0);
           setDropTarget(null);
         }
       }}
@@ -325,13 +376,21 @@ export function VirtualTimeline({
     >
       <div
         ref={scrollRef}
-        onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onScroll={(e) => {
+          const top = e.currentTarget.scrollTop;
+          setScrollTop(top);
+          if (scrollKey && restoredKey.current === scrollKey) setScrollPos(scrollKey, top);
+        }}
         className="mora-scroll relative min-h-0 flex-1 overflow-y-auto"
       >
-        <div ref={headerRef}>{header}</div>
+        <div ref={headerRef}>{typeof header === "function" ? header({ selecting, toggleSelectMode }) : header}</div>
 
         {items.length === 0 ? (
-          emptyState
+          loading ? (
+            <SkeletonGrid rowHeight={target} />
+          ) : (
+            emptyState
+          )
         ) : (
           <div className="relative" style={{ height, width: Math.max(0, width) }}>
             {visible.map((row) =>
@@ -350,7 +409,7 @@ export function VirtualTimeline({
                       <button
                         key={t}
                         onClick={() => onTripClick(t)}
-                        className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[10.5px] text-ink-2 transition hover:border-accent/40 hover:text-accent"
+                        className="rounded-full border border-hairline bg-surface px-2.5 py-0.5 text-[11px] text-ink-2 transition hover:border-accent/40 hover:text-accent"
                       >
                         {t}
                       </button>
@@ -366,8 +425,14 @@ export function VirtualTimeline({
                     <div
                       key={it.id}
                       data-tile={it.id}
-                      onClick={(e) => clickTile(e, t)}
-                      className={`group absolute cursor-pointer overflow-hidden rounded-[6px] transition-[box-shadow,transform] duration-150 ${
+                      {...longPress.bind(() => {
+                        setSelectMode(true);
+                        if (!selected.has(it.id)) toggle(t);
+                      })}
+                      onClick={(e) => {
+                        if (!longPress.consume()) clickTile(e, t);
+                      }}
+                      className={`group absolute cursor-pointer select-none overflow-hidden rounded-[6px] [-webkit-touch-callout:none] transition-[box-shadow,transform] duration-150 ${
                         isSel ? "ring-[3px] ring-accent ring-offset-1 ring-offset-canvas" : ""
                       } ${dropTarget === it.id ? "ring-[3px] ring-warm" : ""}`}
                       style={{
@@ -378,15 +443,15 @@ export function VirtualTimeline({
                         backgroundColor: it.dominant_color ?? "var(--bg-surface-2)",
                       }}
                     >
-                      <img
+                      <FadeImage
                         src={media.thumb(it.id, 480)}
                         alt={it.original_filename}
                         loading="lazy"
                         decoding="async"
                         draggable={false}
-                        className={`h-full w-full object-cover transition duration-200 ${isSel ? "scale-[0.94] rounded" : "group-hover:brightness-[1.04]"}`}
+                        className={`h-full w-full object-cover transition-[transform,filter,opacity] duration-200 ${isSel ? "scale-[0.94] rounded-[4px]" : "group-hover:brightness-[1.03]"}`}
                       />
-                      <div className="pointer-events-none absolute inset-x-0 top-0 h-12 bg-gradient-to-b from-black/35 to-transparent opacity-0 transition group-hover:opacity-100" />
+                      <div className="pointer-events-none absolute inset-x-0 top-0 h-10 bg-gradient-to-b from-black/30 to-transparent opacity-0 transition group-hover:opacity-100" />
 
                       <button
                         onClick={(e) => {
@@ -395,8 +460,10 @@ export function VirtualTimeline({
                         }}
                         className={`absolute left-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition ${
                           isSel
-                            ? "border-accent bg-accent text-white"
-                            : "border-white/80 bg-black/20 text-transparent opacity-0 group-hover:opacity-100"
+                            ? "border-accent bg-accent text-white opacity-100"
+                            : selecting
+                              ? "border-white/85 bg-black/25 text-transparent opacity-100"
+                              : "border-white/80 bg-black/20 text-transparent opacity-0 group-hover:opacity-100"
                         }`}
                         title={tr("选择", "Select")}
                       >
@@ -404,54 +471,33 @@ export function VirtualTimeline({
                       </button>
 
                       {stackLabel && (
-                        <span className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-full bg-black/55 px-1.5 py-[1px] text-[9.5px] font-semibold tracking-wide text-white backdrop-blur-sm">
+                        <span className="pointer-events-none absolute right-1.5 top-1.5 inline-flex items-center gap-0.5 rounded-full bg-black/55 px-1.5 py-[1px] text-[11px] font-medium text-white backdrop-blur-sm">
                           <Layers className="h-2.5 w-2.5" />
                           {stackLabel}
                         </span>
                       )}
 
-                      {/* Bottom-right: hover quick actions, always left of the video duration pill. */}
-                      <div className="absolute bottom-1.5 right-1.5 flex items-center gap-1">
-                        {t.width >= 96 && onDownload && (
-                          <QuickAction title={tr("下载原图", "Download original")} onClick={() => onDownload(it)}>
-                            <Download className="h-3.5 w-3.5" />
-                          </QuickAction>
-                        )}
-                        {t.width >= 96 && onToggleHide && (
-                          <QuickAction
-                            mutate
-                            title={isHiddenView ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}
-                            onClick={() => onToggleHide(it)}
-                          >
-                            {isHiddenView ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                          </QuickAction>
-                        )}
-                        {it.media_type === "video" && (
-                          <span className="pointer-events-none inline-flex items-center gap-1 rounded-full bg-black/55 px-1.5 py-[1px] text-[10px] font-medium text-white backdrop-blur-sm">
-                            <Play className="h-2.5 w-2.5" fill="currentColor" />
-                            {formatDuration(it.duration_ms)}
-                          </span>
-                        )}
-                      </div>
+                      {it.media_type === "video" && (
+                        <span className="pointer-events-none absolute bottom-1.5 right-1.5 inline-flex items-center gap-1 rounded-full bg-black/55 px-1.5 py-[1px] text-[11px] font-medium text-white backdrop-blur-sm">
+                          <Play className="h-2.5 w-2.5" fill="currentColor" />
+                          {formatDuration(it.duration_ms)}
+                        </span>
+                      )}
 
-                      <div className="absolute bottom-1.5 left-1.5 flex items-center gap-1">
-                        {onToggleFavorite && (
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleFavorite(it);
-                            }}
-                            className={`transition ${it.is_favorite ? "text-white" : "text-white/80 opacity-0 group-hover:opacity-100"}`}
-                            title={it.is_favorite ? tr("取消收藏", "Unfavorite") : tr("收藏", "Favorite")}
-                          >
-                            <Heart className="h-3.5 w-3.5 drop-shadow" fill={it.is_favorite ? "currentColor" : "none"} />
-                          </button>
-                        )}
-                        {it.has_recipe && (
-                          <span title={tr("胶片配方", "Film recipe")} className="h-2 w-2 rounded-full bg-[#FFA563] shadow-[0_0_0_1.5px_rgba(0,0,0,0.35)]" />
-                        )}
-                        {it.has_gps && <MapPin className="h-3 w-3 text-white/80 opacity-0 drop-shadow group-hover:opacity-100" />}
-                      </div>
+                      {onToggleFavorite && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleFavorite(it);
+                          }}
+                          className={`absolute bottom-1.5 left-1.5 transition ${
+                            it.is_favorite ? "text-white opacity-100" : "text-white/80 opacity-0 [@media(hover:hover)]:group-hover:opacity-100"
+                          }`}
+                          title={it.is_favorite ? tr("取消收藏", "Unfavorite") : tr("收藏", "Favorite")}
+                        >
+                          <Heart className="h-3.5 w-3.5 drop-shadow" fill={it.is_favorite ? "currentColor" : "none"} />
+                        </button>
+                      )}
 
                       {renderOverlay?.(it)}
                     </div>
@@ -481,7 +527,7 @@ export function VirtualTimeline({
           {years.map((y, k) => (
             <div
               key={y.year}
-              className="absolute right-1 text-[9.5px] font-medium text-ink-3 transition group-hover/rail:text-ink-2"
+              className="absolute right-1 text-[11px] font-medium text-ink-3 transition group-hover/rail:text-ink-2"
               style={{ top: `${(y.top / height) * 100}%`, display: k > 0 && (y.top - years[k - 1].top) / height < 0.025 ? "none" : undefined }}
             >
               {y.year === "0000" ? "—" : y.year}
@@ -500,7 +546,7 @@ export function VirtualTimeline({
           />
           {hoverLabel && (
             <div
-              className="pointer-events-none absolute right-9 whitespace-nowrap rounded-lg bg-[var(--bar-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--bar-fg)] shadow-lg"
+              className="pointer-events-none absolute right-9 whitespace-nowrap rounded-lg bg-bar px-2.5 py-1 text-[11px] font-medium text-bar-fg shadow-lg"
               style={{ top: hoverLabel.y - 12 }}
             >
               {hoverLabel.label}
@@ -511,14 +557,20 @@ export function VirtualTimeline({
 
       {dragKind && (
         <div className="pointer-events-none absolute inset-0 z-30 flex items-end justify-center pb-10">
-          <div className="flex items-center gap-2 rounded-2xl bg-[var(--bar-bg)] px-4 py-2.5 text-xs font-medium text-[var(--bar-fg)] shadow-2xl backdrop-blur">
+          <div className="flex items-center gap-2 rounded-2xl bg-bar px-4 py-2.5 text-xs font-medium text-bar-fg shadow-2xl backdrop-blur">
             {dragKind === "recipe" ? (
               <>
-                <Film className="h-3.5 w-3.5 text-[#FFA563]" /> {tr("拖入 Mora 导出的 JPG，套用它的胶片配方", "Drop a Mora JPEG to steal its film recipe")}
+                <Film className="h-3.5 w-3.5 text-darkroom-warm" /> {tr("拖入含配方的 JPG，即可套用它的胶片风格", "Drop a Mora JPEG to apply its film recipe")}
               </>
             ) : (
               <>
-                <Upload className="h-3.5 w-3.5" /> {tr("松开即可上传到图库", "Drop to upload into the vault")}
+                <Upload className="h-3.5 w-3.5" />{" "}
+                {dragCount > 0
+                  ? tr(
+                      `松开即可将这 ${dragCount.toLocaleString(locale)} 个项目上传到图库`,
+                      `Drop ${dragCount.toLocaleString(locale)} ${dragCount === 1 ? "item" : "items"} to upload into your library`
+                    )
+                  : tr("松开即可上传到图库", "Drop to upload into your library")}
               </>
             )}
           </div>
@@ -530,18 +582,27 @@ export function VirtualTimeline({
   );
 }
 
-function QuickAction({ children, title, onClick, mutate }: { children: ReactNode; title: string; onClick: () => void; mutate?: boolean }) {
+const SKELETON_ROWS = [
+  [1.5, 0.67, 1.5, 1, 1.33],
+  [1, 1.5, 1.5, 0.75],
+  [1.33, 1, 0.67, 1.5, 1.5],
+  [1.5, 1.33, 1, 1.5],
+];
+
+/** Calm placeholder while the first timeline load is in flight: a month header and a few justified rows. */
+function SkeletonGrid({ rowHeight }: { rowHeight: number }) {
   return (
-    <button
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      title={title}
-      aria-label={title}
-      className={`${mutate ? "mora-mutate " : ""}flex h-6 w-6 items-center justify-center rounded-full bg-black/45 text-white/90 opacity-0 backdrop-blur-sm transition hover:bg-black/70 hover:text-white group-hover:opacity-100`}
-    >
-      {children}
-    </button>
+    <div className="space-y-1 pr-9" aria-hidden>
+      <div className="flex h-[52px] items-end pb-2.5">
+        <div className="h-3.5 w-28 animate-pulse rounded-lg bg-surface-2" />
+      </div>
+      {SKELETON_ROWS.map((row, r) => (
+        <div key={r} className="flex gap-1" style={{ height: rowHeight }}>
+          {row.map((ar, t) => (
+            <div key={t} className="animate-pulse rounded-[6px] bg-surface-2" style={{ flexGrow: ar, flexBasis: 0, animationDelay: `${(r * 5 + t) * 60}ms` }} />
+          ))}
+        </div>
+      ))}
+    </div>
   );
 }

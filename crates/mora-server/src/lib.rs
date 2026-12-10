@@ -12,8 +12,10 @@ pub mod prewarm;
 pub mod s3;
 pub mod tools;
 pub mod vault_backup;
+pub mod zip;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
@@ -26,17 +28,18 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router, middleware};
 use mora_core::{
     Album, Asset, AssetDetection, AssetPatch, AuditEntry, ClaimJobsRequest, ComputeNode,
-    EntityCluster, MergeSuggestion, MoraDb, MoraError, NewJob, NewReviewProposal, PluginManifest,
-    ProposalStatus, RecipeNode, SearchFacets, SearchHit, SharedLink, VaultKind, VaultRole,
-    WebhookEndpoint,
+    EntityCluster, MapPoint, MergeSuggestion, MoraDb, MoraError, NewJob, NewReviewProposal,
+    PluginManifest, ProposalStatus, RecipeNode, SearchFacets, SearchHit, SharedLink, VaultKind,
+    VaultRole, WebhookEndpoint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 
-use crate::auth::Actor;
+use crate::auth::{Actor, Reader};
 use crate::indexer::{VisionIndexState, VisionIndexer};
 use crate::media::Gpu;
 
@@ -45,6 +48,8 @@ use crate::media::Gpu;
 pub struct ServerConfig {
     pub cache_dir: PathBuf,
     pub web_dist: Option<PathBuf>,
+    /// Offline OSM basemap (Protomaps PMTiles + glyphs + sprites), served at `/maps`.
+    pub map_dir: Option<PathBuf>,
     /// GPU-side mount of the NAS archive; enables `source_path` instead of uploads.
     pub nas_gpu_root: Option<String>,
     pub gpu_token: Option<String>,
@@ -172,6 +177,8 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         state.indexer.autostart(&state.gpu);
     }
     let big_body = DefaultBodyLimit::max(200 * 1024 * 1024);
+    // 4K MOV/MP4 straight off a phone or camera.
+    let upload_body = DefaultBodyLimit::max(2 * 1024 * 1024 * 1024);
 
     let api = Router::new()
         .route("/health", get(health))
@@ -210,13 +217,14 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         )
         .route(
             "/vaults/{vault_id}/upload",
-            post(upload_to_vault).layer(big_body),
+            post(upload_to_vault).layer(upload_body),
         )
         .route(
             "/vaults/{vault_id}/assets",
             get(list_vault_assets).post(create_asset),
         )
         .route("/timeline", get(list_timeline))
+        .route("/map/points", get(list_map_points))
         .route("/search", get(hybrid_search))
         .route("/search/facets", get(search_facets))
         .route("/assets/batch", post(batch_assets))
@@ -241,6 +249,7 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
             get(list_recipes).post(save_recipe),
         )
         .route("/assets/{asset_id}/detections", get(list_asset_detections))
+        .route("/assets/{asset_id}/albums", get(list_asset_albums))
         .route("/stacks/{stack_id}", get(library::get_stack))
         .route("/stacks/{stack_id}/pin", post(library::pin_stack))
         .route(
@@ -282,15 +291,24 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         )
         .route("/albums", get(list_albums).post(create_album))
         .route("/albums/auto-from-folders", post(auto_folder_albums))
-        .route("/albums/{album_id}", get(get_album).delete(delete_album))
+        .route(
+            "/albums/{album_id}",
+            get(get_album).patch(update_album).delete(delete_album),
+        )
         .route(
             "/albums/{album_id}/assets",
             get(list_album_assets).post(add_album_assets),
         )
         .route(
+            "/albums/{album_id}/assets/remove",
+            post(remove_album_assets),
+        )
+        .route(
             "/albums/{album_id}/assets/{asset_id}",
             delete(remove_album_asset),
         )
+        .route("/download/zip", post(download_zip))
+        .route("/share/{token}/download.zip", get(share_download_zip))
         .route(
             "/share-links",
             get(list_shared_links).post(create_shared_link),
@@ -374,10 +392,19 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
             state.clone(),
             auth::read_only_guard,
         ))
-        .layer(tower_http::compression::CompressionLayer::new())
+        .layer(
+            tower_http::compression::CompressionLayer::new().compress_when(
+                DefaultPredicate::new().and(NotForContentType::const_new("application/zip")),
+            ),
+        )
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state);
+
+    // Outside the compression layer: PMTiles is read with Range requests and its tiles are already gzipped.
+    if let Some(map_dir) = cfg.map_dir {
+        app = app.nest_service("/maps", ServeDir::new(map_dir));
+    }
 
     if let Some(dist_dir) = cfg.web_dist
         && dist_dir.exists()
@@ -436,8 +463,15 @@ struct CreateVaultBody {
     read_only_fs: bool,
 }
 
-async fn list_vaults(State(state): State<AppState>) -> ApiResult<Vec<mora_core::Vault>> {
-    Ok(Json(state.db.list_vaults()?))
+async fn list_vaults(
+    State(state): State<AppState>,
+    reader: Reader,
+) -> ApiResult<Vec<mora_core::Vault>> {
+    let mut vaults = state.db.list_vaults()?;
+    if let Some(ids) = reader.vault_ids(&state.db)? {
+        vaults.retain(|v| ids.contains(&v.id));
+    }
+    Ok(Json(vaults))
 }
 
 async fn create_vault(
@@ -507,88 +541,153 @@ async fn scan_vault(
     Ok(Json(report))
 }
 
-/// Real drag-and-drop multipart file upload into a Vault.
+/// Multipart upload into `Uploads/`. Files whose bytes already live in the vault return
+/// the existing asset; a different file with a taken name is saved as `name (2).ext`.
 async fn upload_to_vault(
     State(state): State<AppState>,
     actor: Actor,
+    reader: Reader,
     Path(vault_id): Path<String>,
     mut multipart: Multipart,
 ) -> ApiResult<Vec<Asset>> {
     let vault = state.db.get_vault(&vault_id)?;
+    reader.check_vault(&state.db, &vault_id)?;
     let root_dir = match vault.root_path {
         Some(ref p) => PathBuf::from(p),
         None => state.cache_dir.join("uploads").join(&vault_id),
     };
-    let upload_subdir = root_dir.join("Uploads");
-    tokio::fs::create_dir_all(&upload_subdir)
+    let upload_dir = root_dir.join("Uploads");
+    tokio::fs::create_dir_all(&upload_dir)
         .await
         .map_err(|e| MoraError::BadRequest(format!("cannot create upload dir: {e}")))?;
 
-    let mut client_actor = None;
-    let mut uploaded_files: Vec<(String, Vec<u8>)> = Vec::new();
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| MoraError::BadRequest(format!("multipart error: {e}")))?
-    {
-        if field.name() == Some("actor_user_id") {
-            client_actor = field.text().await.ok();
-            continue;
-        }
-        let fname = field
-            .file_name()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("upload_{}.jpg", chrono::Utc::now().timestamp_millis()));
-        let safe_name = PathBuf::from(&fname)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("upload.jpg")
-            .to_string();
-        let data = field
-            .bytes()
+    // Hidden `.part` files (skipped by the scanner) until placed; leftovers removed below.
+    let mut parts: Vec<PathBuf> = Vec::new();
+    let result = async {
+        let mut client_actor = None;
+        let mut received = Vec::new();
+        while let Some(mut field) = multipart
+            .next_field()
             .await
-            .map_err(|e| MoraError::BadRequest(format!("read upload error: {e}")))?;
-        if !data.is_empty() {
-            uploaded_files.push((safe_name, data.to_vec()));
+            .map_err(|e| MoraError::BadRequest(format!("multipart error: {e}")))?
+        {
+            if field.name() == Some("actor_user_id") {
+                client_actor = field.text().await.ok();
+                continue;
+            }
+            let fname = field.file_name().map(|s| s.to_string()).unwrap_or_else(|| {
+                format!("upload_{}.jpg", chrono::Utc::now().timestamp_millis())
+            });
+            let safe_name = PathBuf::from(&fname)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.starts_with('.'))
+                .unwrap_or("upload.jpg")
+                .to_string();
+            let part = upload_dir.join(format!(".mora-upload-{}.part", uuid::Uuid::new_v4()));
+            parts.push(part.clone());
+            let (sha256, size) = receive_upload(&mut field, &part).await?;
+            if size > 0 {
+                received.push((part, safe_name, sha256, size));
+            }
         }
-    }
-    let actor_user_id = actor.pick(client_actor);
+        let actor_user_id = actor.pick(client_actor);
 
-    let mut rel_paths = Vec::new();
-    let mut files = Vec::new();
-    for (safe_name, bytes) in uploaded_files {
-        let dest = upload_subdir.join(&safe_name);
-        tokio::fs::write(&dest, &bytes)
-            .await
-            .map_err(|e| MoraError::BadRequest(format!("write failed: {e}")))?;
-        let rel_path = format!("Uploads/{safe_name}");
-        let mtime_ms = std::fs::metadata(&dest)
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        files.push(media::scan_file(
-            &dest,
-            &rel_path,
-            bytes.len() as i64,
-            mtime_ms,
-        ));
-        rel_paths.push(rel_path);
+        let mut saved_ids = Vec::new();
+        let mut fresh = Vec::new();
+        for (part, name, sha256, size) in received {
+            if let Some(existing) = state.db.find_active_asset_by_sha256(&vault_id, &sha256)? {
+                saved_ids.push(existing.id);
+                continue;
+            }
+            let (dest, file_name) = place_upload(&part, &upload_dir, &name)
+                .map_err(|e| MoraError::BadRequest(format!("write failed: {e}")))?;
+            let rel_path = format!("Uploads/{file_name}");
+            let mtime_ms = std::fs::metadata(&dest)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let mut file = media::scan_file(&dest, &rel_path, size as i64, mtime_ms);
+            file.sha256 = Some(sha256);
+            if let Err(e) = state
+                .db
+                .upsert_scanned_batch(&vault_id, &actor_user_id, &[file])
+            {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e.into());
+            }
+            let asset = state.db.get_asset_by_path(&vault_id, &rel_path)?;
+            saved_ids.push(asset.id.clone());
+            fresh.push(asset.id);
+        }
+        Ok::<_, ApiError>((saved_ids, fresh))
     }
-    state
-        .db
-        .upsert_scanned_batch(&vault_id, &actor_user_id, &files)?;
-    state.db.restack_vault(&vault_id)?;
+    .await;
+    for part in &parts {
+        let _ = std::fs::remove_file(part);
+    }
+    let (saved_ids, fresh) = result?;
+    if !fresh.is_empty() {
+        state.db.restack_vault(&vault_id)?;
+    }
 
     let mut saved = Vec::new();
-    for rel in rel_paths {
-        let asset = state.db.get_asset_by_path(&vault_id, &rel)?;
-        // Immediately analyze with GPU Vision if online (best-effort)
-        let _ = media::analyze_asset_with_gpu(&state.gpu, &asset).await;
-        saved.push(state.db.get_asset(&asset.id)?);
+    for id in saved_ids {
+        if fresh.contains(&id) {
+            // Immediately analyze with GPU Vision if online (best-effort)
+            let _ = media::analyze_asset_with_gpu(&state.gpu, &state.db.get_asset(&id)?).await;
+        }
+        saved.push(state.db.get_asset(&id)?);
     }
     Ok(Json(saved))
+}
+
+/// Stream one multipart file to `part` while hashing it: `(sha256 hex, bytes)`.
+async fn receive_upload(
+    field: &mut axum::extract::multipart::Field<'_>,
+    part: &FsPath,
+) -> Result<(String, u64), ApiError> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+    let io_err = |e: std::io::Error| MoraError::BadRequest(format!("write failed: {e}"));
+    let mut out = tokio::fs::File::create(part).await.map_err(io_err)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| MoraError::BadRequest(format!("read upload error: {e}")))?
+    {
+        hasher.update(&chunk);
+        size += chunk.len() as u64;
+        out.write_all(&chunk).await.map_err(io_err)?;
+    }
+    out.flush().await.map_err(io_err)?;
+    Ok((format!("{:x}", hasher.finalize()), size))
+}
+
+/// Move `part` to the first free `name`, `name (2)`, ... in `dir`. The name is claimed
+/// with `create_new` first, so an existing file is never overwritten.
+fn place_upload(part: &FsPath, dir: &FsPath, name: &str) -> std::io::Result<(PathBuf, String)> {
+    for n in 1.. {
+        let candidate = zip::numbered_name(name, n);
+        let dest = dir.join(&candidate);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(_) => {
+                std::fs::rename(part, &dest)?;
+                return Ok((dest, candidate));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("unbounded range")
 }
 
 #[derive(Deserialize)]
@@ -613,9 +712,11 @@ struct CreateAssetBody {
 
 async fn list_vault_assets(
     State(state): State<AppState>,
+    reader: Reader,
     Path(vault_id): Path<String>,
     Query(q): Query<ListAssetsQuery>,
 ) -> ApiResult<Vec<Asset>> {
+    reader.check_vault(&state.db, &vault_id)?;
     Ok(Json(state.db.list_vault_assets(
         &vault_id,
         q.include_trashed,
@@ -640,23 +741,65 @@ struct TimelineQuery {
 
 async fn list_timeline(
     State(state): State<AppState>,
+    reader: Reader,
     Query(q): Query<TimelineQuery>,
 ) -> ApiResult<Vec<Asset>> {
-    Ok(Json(state.db.list_timeline_assets(
+    if let Some(v) = &q.vault_id {
+        reader.check_vault(&state.db, v)?;
+    }
+    let mut assets = state.db.list_timeline_assets(
         q.vault_id.as_deref(),
         q.trashed,
         q.favorites,
         q.archived,
         q.geotagged,
         q.stacked,
-    )?))
+    )?;
+    if let Some(ids) = reader.vault_ids(&state.db)? {
+        assets.retain(|a| ids.contains(&a.vault_id));
+    }
+    Ok(Json(assets))
+}
+
+#[derive(Deserialize)]
+struct MapPointsQuery {
+    #[serde(default)]
+    vault_id: Option<String>,
+}
+
+async fn list_map_points(
+    State(state): State<AppState>,
+    reader: Reader,
+    Query(q): Query<MapPointsQuery>,
+) -> ApiResult<Vec<MapPoint>> {
+    if let Some(v) = &q.vault_id {
+        reader.check_vault(&state.db, v)?;
+    }
+    let mut points = state.db.list_map_points(q.vault_id.as_deref())?;
+    if let Some(ids) = reader.vault_ids(&state.db)? {
+        points.retain(|p| ids.contains(&p.vault_id));
+    }
+    Ok(Json(points))
 }
 
 async fn get_asset(
     State(state): State<AppState>,
+    reader: Reader,
     Path(asset_id): Path<String>,
 ) -> ApiResult<Asset> {
-    Ok(Json(state.db.get_asset(&asset_id)?))
+    let asset = state.db.get_asset(&asset_id)?;
+    reader.check_vault(&state.db, &asset.vault_id)?;
+    Ok(Json(asset))
+}
+
+async fn list_asset_albums(
+    State(state): State<AppState>,
+    reader: Reader,
+    Path(asset_id): Path<String>,
+) -> ApiResult<Vec<Album>> {
+    let asset = state.db.get_asset(&asset_id)?;
+    reader.check_vault(&state.db, &asset.vault_id)?;
+    Ok(Json(state.db.albums_for_asset(&asset_id)?))
 }
 
 #[derive(Deserialize)]
@@ -707,6 +850,14 @@ struct BatchAssetsBody {
     trip_folder: Option<String>,
     #[serde(default)]
     vault_id: Option<String>,
+    /// `shift_time_minutes`
+    #[serde(default)]
+    minutes: Option<i64>,
+    /// `set_location`
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
 }
 
 async fn batch_assets(
@@ -758,6 +909,37 @@ async fn batch_assets(
                 body.asset_ids.len()
             }
             None => 0,
+        },
+        "shift_time_minutes" => {
+            let minutes = body
+                .minutes
+                .ok_or_else(|| MoraError::BadRequest("minutes is required".into()))?;
+            body.asset_ids
+                .iter()
+                .filter(|id| {
+                    state.db.get_asset(id).is_ok_and(|a| {
+                        let taken = a.taken_at.unwrap_or(a.created_at)
+                            + chrono::Duration::minutes(minutes);
+                        let patch = AssetPatch {
+                            taken_at: Some(Some(taken)),
+                            ..Default::default()
+                        };
+                        state.db.patch_asset(id, &actor_id, patch).is_ok()
+                    })
+                })
+                .count()
+        }
+        "set_location" => match (body.latitude, body.longitude) {
+            (Some(lat), Some(lng)) => patch_all(AssetPatch {
+                latitude: Some(lat),
+                longitude: Some(lng),
+                ..Default::default()
+            }),
+            _ => {
+                return Err(
+                    MoraError::BadRequest("latitude and longitude are required".into()).into(),
+                );
+            }
         },
         "add_tags" => match &body.tags {
             Some(tags) => body
@@ -909,11 +1091,13 @@ pub(crate) fn render_outcome_to_response(outcome: media::RenderOutcome) -> Respo
 
 async fn serve_thumbnail(
     State(state): State<AppState>,
+    reader: Reader,
     Path(asset_id): Path<String>,
     Query(q): Query<ThumbQuery>,
 ) -> std::result::Result<Response, ApiError> {
     let _interactive = state.interactive_guard();
     let asset = state.db.get_asset(&asset_id)?;
+    reader.check_vault(&state.db, &asset.vault_id)?;
     let size = q.size.clamp(128, 2400);
     let outcome = media::get_or_render_thumbnail(&state.gpu, &asset, size, q.force).await?;
     Ok(render_outcome_to_response(outcome))
@@ -1042,8 +1226,13 @@ async fn save_recipe(
 
 async fn hybrid_search(
     State(state): State<AppState>,
-    Query(q): Query<tools::SearchParams>,
+    reader: Reader,
+    Query(mut q): Query<tools::SearchParams>,
 ) -> ApiResult<Vec<SearchHit>> {
+    if let Some(v) = &q.vault_id {
+        reader.check_vault(&state.db, v)?;
+    }
+    q.vault_ids = reader.vault_ids(&state.db)?;
     Ok(Json(tools::search_hits(&state.gpu, &q).await?))
 }
 
@@ -1058,19 +1247,26 @@ async fn search_facets(State(state): State<AppState>) -> ApiResult<SearchFacets>
 #[derive(Deserialize)]
 struct ListEntitiesQuery {
     kind: Option<String>,
+    #[serde(default)]
+    include_hidden: bool,
 }
 
 async fn list_entities(
     State(state): State<AppState>,
     Query(q): Query<ListEntitiesQuery>,
 ) -> ApiResult<Vec<EntityCluster>> {
-    Ok(Json(state.db.list_entities(q.kind.as_deref())?))
+    Ok(Json(
+        state
+            .db
+            .list_entities_filtered(q.kind.as_deref(), q.include_hidden)?,
+    ))
 }
 
 #[derive(Deserialize)]
 struct RenameEntityBody {
     name: Option<String>,
     hidden: Option<bool>,
+    cover_detection_id: Option<String>,
 }
 
 async fn rename_entity(
@@ -1079,6 +1275,9 @@ async fn rename_entity(
     Json(body): Json<RenameEntityBody>,
 ) -> ApiResult<Value> {
     state.db.rename_entity(&entity_id, body.name, body.hidden)?;
+    if let Some(cov) = body.cover_detection_id {
+        state.db.set_entity_cover(&entity_id, &cov)?;
+    }
     Ok(Json(json!({ "updated": entity_id })))
 }
 
@@ -1266,6 +1465,34 @@ async fn get_album(
     Ok(Json(state.db.get_album(&album_id)?))
 }
 
+#[derive(Deserialize)]
+struct UpdateAlbumBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    /// `null` clears the explicit cover (falls back to the first photo).
+    #[serde(default, deserialize_with = "mora_core::double_option")]
+    cover_asset_id: Option<Option<String>>,
+    /// `newest` | `oldest` | `custom`
+    #[serde(default)]
+    sort_order: Option<String>,
+}
+
+async fn update_album(
+    State(state): State<AppState>,
+    Path(album_id): Path<String>,
+    Json(body): Json<UpdateAlbumBody>,
+) -> ApiResult<Album> {
+    Ok(Json(state.db.update_album(
+        &album_id,
+        body.title,
+        body.description,
+        body.cover_asset_id,
+        body.sort_order,
+    )?))
+}
+
 async fn delete_album(
     State(state): State<AppState>,
     Path(album_id): Path<String>,
@@ -1282,14 +1509,14 @@ async fn list_album_assets(
 }
 
 #[derive(Deserialize)]
-struct AddAlbumAssetsBody {
+struct AlbumAssetsBody {
     asset_ids: Vec<String>,
 }
 
 async fn add_album_assets(
     State(state): State<AppState>,
     Path(album_id): Path<String>,
-    Json(body): Json<AddAlbumAssetsBody>,
+    Json(body): Json<AlbumAssetsBody>,
 ) -> ApiResult<Album> {
     Ok(Json(
         state.db.add_assets_to_album(&album_id, &body.asset_ids)?,
@@ -1303,6 +1530,18 @@ async fn remove_album_asset(
     Ok(Json(
         state.db.remove_asset_from_album(&album_id, &asset_id)?,
     ))
+}
+
+/// Remove photos (whole stacks) from an album.
+async fn remove_album_assets(
+    State(state): State<AppState>,
+    Path(album_id): Path<String>,
+    Json(body): Json<AlbumAssetsBody>,
+) -> ApiResult<Value> {
+    let removed = state
+        .db
+        .remove_assets_from_album(&album_id, &body.asset_ids)?;
+    Ok(Json(json!({ "removed": removed })))
 }
 
 #[derive(Deserialize)]
@@ -1359,24 +1598,104 @@ async fn delete_shared_link(
     Ok(Json(json!({ "deleted": id })))
 }
 
+fn shared_assets(db: &MoraDb, link: &SharedLink) -> mora_core::Result<Vec<Asset>> {
+    if let Some(album_id) = &link.album_id {
+        db.list_album_assets(album_id)
+    } else if let Some(asset_id) = &link.asset_id {
+        Ok(vec![db.get_asset(asset_id)?])
+    } else {
+        Ok(vec![])
+    }
+}
+
 async fn resolve_public_share(
     State(state): State<AppState>,
     Path(token): Path<String>,
 ) -> ApiResult<Value> {
-    let link = state.db.get_shared_link_by_token(&token)?;
-    if let Some(exp) = link.expires_at
-        && chrono::Utc::now() > exp
-    {
-        return Err(MoraError::Forbidden("shared link has expired".into()).into());
-    }
-    let assets = if let Some(ref album_id) = link.album_id {
-        state.db.list_album_assets(album_id)?
-    } else if let Some(ref asset_id) = link.asset_id {
-        vec![state.db.get_asset(asset_id)?]
-    } else {
-        vec![]
-    };
+    let link = auth::live_share_link(&state.db, &token)?;
+    let assets = shared_assets(&state.db, &link)?;
     Ok(Json(json!({ "link": link, "assets": assets })))
+}
+
+// ---------------------------------------------------------------------------
+// ZIP downloads (stored, streamed from disk)
+// ---------------------------------------------------------------------------
+
+/// Stream the original files behind `assets` (virtual copies -> their source,
+/// each file once, missing files skipped) as `{name}.zip`.
+fn zip_response(db: &MoraDb, assets: Vec<Asset>, name: &str) -> Result<Response, ApiError> {
+    let mut seen = HashSet::new();
+    let entries: Vec<zip::ZipEntry> = assets
+        .iter()
+        .filter_map(|a| media::resolve_asset_file_path(db, a).ok())
+        .filter(|p| seen.insert(p.clone()))
+        .map(|path| zip::ZipEntry {
+            name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "photo".into()),
+            path,
+        })
+        .collect();
+    if entries.is_empty() {
+        return Err(MoraError::NotFound("no downloadable files".into()).into());
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    if let Ok(v) = HeaderValue::from_str(&zip::content_disposition(name)) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok((StatusCode::OK, headers, zip::stream(entries)).into_response())
+}
+
+#[derive(Deserialize)]
+struct DownloadZipBody {
+    #[serde(default)]
+    asset_ids: Vec<String>,
+    #[serde(default)]
+    album_id: Option<String>,
+    #[serde(default)]
+    filename: Option<String>,
+}
+
+/// Selected photos and/or a whole album; assets in vaults the caller cannot read are left out.
+async fn download_zip(
+    State(state): State<AppState>,
+    reader: Reader,
+    Json(body): Json<DownloadZipBody>,
+) -> Result<Response, ApiError> {
+    let mut assets = Vec::new();
+    for id in &body.asset_ids {
+        match state.db.get_asset(id) {
+            Ok(a) => assets.push(a),
+            Err(MoraError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let mut title = None;
+    if let Some(album_id) = &body.album_id {
+        title = Some(state.db.get_album(album_id)?.title);
+        assets.extend(state.db.list_album_assets(album_id)?);
+    }
+    if let Some(ids) = reader.vault_ids(&state.db)? {
+        assets.retain(|a| ids.contains(&a.vault_id));
+    }
+    let name = body.filename.or(title).unwrap_or_else(|| "Mora photos".into());
+    zip_response(&state.db, assets, &name)
+}
+
+/// Public: everything behind a share link, only when the link allows downloads.
+async fn share_download_zip(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+) -> Result<Response, ApiError> {
+    let link = auth::live_share_link(&state.db, &token)?;
+    if !link.allow_download {
+        return Err(MoraError::Forbidden(auth::SHARE_DOWNLOAD_DISABLED.into()).into());
+    }
+    let assets = shared_assets(&state.db, &link)?;
+    zip_response(&state.db, assets, &link.title)
 }
 
 // ---------------------------------------------------------------------------

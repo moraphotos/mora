@@ -9,8 +9,12 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@maplibre/maplibre-gl-leaflet": "0.1.4",
+    "@protomaps/basemaps": "5.7.2",
     "leaflet": "^1.9.4",
     "lucide-react": "^1.89.0",
+    "maplibre-gl": "6.21.0",
+    "pmtiles": "4.5.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

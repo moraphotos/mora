@@ -244,6 +244,9 @@ pub struct SearchParams {
     pub entity: Option<String>,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    /// Readable vaults (set by the server for the caller); `None` = all.
+    #[serde(skip)]
+    pub vault_ids: Option<HashSet<String>>,
 }
 
 fn default_search_limit() -> usize {
@@ -306,6 +309,9 @@ pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> 
 
     let mut hits: Vec<SearchHit> = Vec::new();
     for asset in all_assets {
+        if q.vault_ids.as_ref().is_some_and(|v| !v.contains(&asset.vault_id)) {
+            continue;
+        }
         if entity_stacks
             .as_ref()
             .is_some_and(|s| !s.contains(&asset.stack_id))

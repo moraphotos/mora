@@ -1,4 +1,4 @@
-"""Mora optical darkroom: ordered multi-stage pipeline (raw_develop -> spektrafilm -> cube_lut -> film_frame ->
+"""Mora optical darkroom: ordered multi-stage pipeline (geometry -> raw_develop -> spektrafilm -> cube_lut -> film_frame ->
 custom filters) with zero-copy in-process handoff, prefix-hash stage caching, and the darkroom modes
 (preview / export+XMP / crop100 / test_strip / contact sheets / LUT bakes)."""
 
@@ -26,6 +26,7 @@ from cache import ArrayCache, hkey
 from filters import custom_filters, with_defaults
 from filters import cube_lut as cube_lut_mod
 from filters import film_frame as ff
+from filters import geometry
 from filters import raw_develop
 from mora_plugin_sdk import slider, toggle
 
@@ -161,17 +162,27 @@ def normalize_stages(stages, mode: str = "preview") -> list[dict]:
         if st.get("enabled", True) is False:
             continue
         pid = str(st["plugin"])
-        if pid not in ("raw_develop", "spektrafilm", *BUILTIN_SRGB, *customs):
+        if pid not in ("geometry", "raw_develop", "spektrafilm", *BUILTIN_SRGB, *customs):
             raise PipelineError(f"unknown stage plugin '{pid}'")
-        out.append({"plugin": pid, "params": dict(st.get("params") or {})})
-    return out
+        params = dict(st.get("params") or {})
+        if pid == "geometry":
+            try:
+                params = geometry.normalize(params)
+            except (TypeError, ValueError) as exc:
+                raise PipelineError(f"geometry: {exc}") from None
+            if geometry.is_identity(params):
+                continue
+        out.append({"plugin": pid, "params": params})
+    # Geometry always runs first: it commutes with the per-pixel develop and must precede the film
+    # (halation, grain, frames and auto exposure all see the cropped/rotated frame).
+    return sorted(out, key=lambda s: s["plugin"] != "geometry")
 
 
 def _identity(st: dict, quality: str) -> str:
     extra = ""
     if st["plugin"] == "spektrafilm":
         extra = st["params"].get("quality") or quality
-    elif st["plugin"] not in ("raw_develop", *BUILTIN_SRGB):
+    elif st["plugin"] not in ("geometry", "raw_develop", *BUILTIN_SRGB):
         extra = custom_filters()[st["plugin"]][1]  # mtime: edits to a custom filter invalidate its cache
     return json.dumps([st["plugin"], st["params"], extra], sort_keys=True, default=str)
 
@@ -236,9 +247,29 @@ def run_stages(frame: Frame, stages: list[dict], ctx: dict, prefix: str | None) 
     return frame
 
 
+def _split_geometry(stages: list[dict]) -> tuple[list[dict], list[dict]]:
+    n = sum(s["plugin"] == "geometry" for s in stages)  # normalize_stages put them first
+    return stages[:n], stages[n:]
+
+
+def _geometry(frame: Frame, geo: list[dict], prefix: str | None) -> tuple[Frame, str | None]:
+    """Apply the geometry stage(s) to a working buffer (space unchanged), prefix-hash cached like any stage."""
+    for st in geo:
+        prefix = hkey(prefix, _identity(st, "")) if prefix else None
+        hit = STAGES.get(prefix) if prefix else None
+        if hit is None:
+            hit = geometry.apply(frame.data, st["params"])
+            if prefix:
+                STAGES.put(prefix, hit)
+        frame = Frame(hit, frame.space)
+    return frame, prefix
+
+
 def _ctx(src: media.Source, mode: str, quality: str, stages: list[dict], wb: str, long_edge_full: float, opts: dict,
-         base: Frame | None = None) -> dict:
-    proxy = load_working(src, 512, wb, base)
+         base: Frame | None = None, geo: list[dict] = ()) -> dict:
+    """`base` is the untransformed working frame (proxy source); `geo` is applied to the proxy so auto WB / AE
+    measure the cropped frame."""
+    proxy, proxy_key = _geometry(load_working(src, 512, wb, base), geo, hkey(src.key, wb, 512))
     gains: dict[str, np.ndarray] = {}
 
     def auto_wb(space: str) -> np.ndarray:
@@ -252,7 +283,7 @@ def _ctx(src: media.Source, mode: str, quality: str, stages: list[dict], wb: str
         "exif": {**(_exif(src) if needs_exif else {}), **(opts.get("exif") or {})},
         "frame_number": opts.get("frame_number"),
         "pixel_size_um": 35000.0 / long_edge_full, "scale": long_edge_full / 1440.0,
-        "proxy": proxy, "proxy_key": hkey(src.key, wb, 512), "ae_memo": _AE_MEMO, "auto_wb": auto_wb,
+        "proxy": proxy, "proxy_key": proxy_key, "ae_memo": _AE_MEMO, "auto_wb": auto_wb,
     }
 
 
@@ -325,7 +356,8 @@ def render(src: media.Source, stages_in, opts: dict) -> tuple[bytes, str, dict]:
     mode = opts.get("mode") or "preview"
     if mode not in MODES:
         raise PipelineError(f"unknown mode '{mode}' (use {', '.join(MODES)})")
-    stages = normalize_stages(stages_in, mode)
+    all_stages = normalize_stages(stages_in, mode)
+    geo, stages = _split_geometry(all_stages)
     # "full" = no enlarger/scanner LUTs + cam16ucs gamut mapping: ~5x slower; worth it for small 100 % loupes
     quality = opts.get("quality") or ("full" if mode == "crop100" else "fast")
     wb = _decode_wb(stages)
@@ -334,7 +366,8 @@ def render(src: media.Source, stages_in, opts: dict) -> tuple[bytes, str, dict]:
 
     if mode == "crop100":
         stages = [s for s in stages if s["plugin"] != "film_frame"]
-        full = load_working(src, 0, wb, f32=False)
+        native = load_working(src, 0, wb, f32=False)
+        full, crop_key = _geometry(native, geo, hkey(src.key, "w", wb, 0))
         H, W = full.data.shape[:2]
         cs = int(np.clip(int(float(opts.get("crop_size") or 512)), 64, 2048))
         cs_w, cs_h = min(cs, W), min(cs, H)
@@ -343,18 +376,19 @@ def render(src: media.Source, stages_in, opts: dict) -> tuple[bytes, str, dict]:
         pad = 96
         px0, py0, px1, py1 = max(0, x0 - pad), max(0, y0 - pad), min(W, x0 + cs_w + pad), min(H, y0 + cs_h + pad)
         tile = Frame(full.data[py0:py1, px0:px1].astype(np.float32), full.space)
-        ctx = _ctx(src, mode, quality, stages, wb, max(W, H), opts, full)
-        out = run_stages(tile, stages, ctx, hkey(src.key, "crop", wb, x0, y0, cs_w, cs_h))
+        ctx = _ctx(src, mode, quality, stages, wb, max(W, H), opts, native, geo)
+        out = run_stages(tile, stages, ctx, hkey(crop_key, "crop", wb, x0, y0, cs_w, cs_h))
         img = as_srgb(out)[y0 - py0:y0 - py0 + cs_h, x0 - px0:x0 - px0 + cs_w]
         meta.update(crop={"x": x0, "y": y0, "w": cs_w, "h": cs_h, "source_w": W, "source_h": H})
         data, mt = encode(img, opts.get("format") or "webp", int(opts.get("jpeg_quality") or 92))
     else:
         max_dim = int(opts.get("max_dim") or (4096 if mode == "export" else 1440))
         max_dim = int(np.clip(max_dim, 128, 4096 if mode == "export" else 2560))
-        frame = load_working(src, max_dim, wb)
-        long_edge = max(frame.data.shape[:2])
-        ctx = _ctx(src, mode, quality, stages, wb, long_edge, opts, frame)
+        base = load_working(src, max_dim, wb)
         prefix = hkey(src.key, "w", wb, max_dim) if mode != "export" else None
+        frame, prefix = _geometry(base, geo, prefix)
+        long_edge = max(frame.data.shape[:2])
+        ctx = _ctx(src, mode, quality, stages, wb, long_edge, opts, base, geo)
         if mode == "test_strip":
             img, strip = _test_strip(frame, stages, ctx, prefix)
             meta["test_strip"] = strip
@@ -362,7 +396,7 @@ def render(src: media.Source, stages_in, opts: dict) -> tuple[bytes, str, dict]:
             img = as_srgb(run_stages(frame, stages, ctx, prefix))
         meta.update(width=img.shape[1], height=img.shape[0])
         if mode == "export":
-            recipe = {"mora_recipe": 1, "engine": f"spektrafilm-{spektra.VERSION}", "stages": stages,
+            recipe = {"mora_recipe": 1, "engine": f"spektrafilm-{spektra.VERSION}", "stages": all_stages,
                       "source_name": src.name, "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
             data, mt = encode(img, "jpeg", int(opts.get("jpeg_quality") or 95), recipe, _exif_bytes(src))
         else:
@@ -436,11 +470,13 @@ def _test_strip(frame: Frame, stages: list[dict], ctx: dict, prefix: str) -> tup
 
 
 def _render_cell(src: media.Source, stages: list[dict], cell: int, opts: dict, frame_number=None) -> tuple[np.ndarray, dict]:
+    geo, stages = _split_geometry(stages)
     wb = _decode_wb(stages)
-    frame = load_working(src, cell, wb)
+    base = load_working(src, cell, wb)
+    frame, prefix = _geometry(base, geo, hkey(src.key, "w", wb, cell))
     ctx = _ctx(src, "contact_sheet", opts.get("quality") or "fast", stages, wb, max(frame.data.shape[:2]),
-               dict(opts, frame_number=frame_number), frame)
-    return as_srgb(run_stages(frame, stages, ctx, hkey(src.key, "w", wb, cell))), ctx
+               dict(opts, frame_number=frame_number), base, geo)
+    return as_srgb(run_stages(frame, stages, ctx, prefix)), ctx
 
 
 def contact_sheet(sources: list[media.Source], stages_in, opts: dict) -> tuple[bytes, str, dict]:
@@ -632,7 +668,7 @@ def catalog_manifest() -> dict:
     return {
         "film_stocks": list(cat["films"].values()),
         "print_papers": list(cat["papers"].values()),
-        "stages": [raw_develop.SPEC, spec, *builtins, *customs],
+        "stages": [geometry.GEOMETRY_SPEC, raw_develop.SPEC, spec, *builtins, *customs],
         "luts": luts,
         "modes": list(MODES) + ["contact_sheet"],
         "film_frame_styles": list(ff.STYLES),

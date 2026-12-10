@@ -156,6 +156,7 @@ export interface Album {
   title: string;
   description: string;
   cover_asset_id: string | null;
+  sort_order?: "newest" | "oldest" | "custom";
   asset_count: number;
   created_by_user_id: string;
   created_at: string;

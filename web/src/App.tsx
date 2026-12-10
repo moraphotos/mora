@@ -1,21 +1,33 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  CheckCircle2,
   ClipboardPaste,
+  Clock,
+  Columns2,
   Command,
   Compass,
   Download,
   Eye,
   EyeOff,
   FolderPlus,
+  Grid2x2,
+  Grid3x3,
   Heart,
   Image as ImageIcon,
   Images,
   Inbox,
+  Loader2,
   LogOut,
   Map as MapIcon,
+  MapPin,
+  MoreHorizontal,
+  Plus,
+  RotateCcw,
   Search,
   Settings,
+  Square,
+  Tag,
   Trash2,
   Upload,
   Users,
@@ -36,7 +48,9 @@ import {
   Vault,
   VisionIndexState,
 } from "./types";
-import { api, ApiError, downloadAssets, isMac, isTyping } from "./api";
+import { api, ApiError, downloadZip, isMac, isTyping } from "./api";
+import { filterMediaFiles, MEDIA_ACCEPT, uploadFilesInBatches } from "./upload";
+import { useDismiss, usePresence } from "./ui";
 import { useI18n } from "./i18n";
 import {
   DarkroomCatalog,
@@ -49,11 +63,11 @@ import {
   recipeOfStack,
   useRecipeClipboard,
 } from "./darkroom";
-import { VirtualTimeline } from "./components/VirtualTimeline";
+import { TimelineDensity, VirtualTimeline } from "./components/VirtualTimeline";
 import { LightboxDarkroom } from "./components/LightboxDarkroom";
+import { CompareModal } from "./components/CompareModal";
 import { ExploreSearchView } from "./components/ExploreSearchView";
 import { PeoplePetsView } from "./components/PeoplePetsView";
-import { MapView } from "./components/MapView";
 import { AlbumsView, PublicSharePage } from "./components/AlbumsView";
 import { ReviewInboxView } from "./components/ReviewInboxView";
 import { ComputePluginsView } from "./components/ComputePluginsView";
@@ -63,6 +77,10 @@ import { RollOfFilm } from "./components/RollOfFilm";
 import { InviteScreen, LoginScreen, SetupScreen, ThemeLangDock } from "./components/AuthScreens";
 import { CommandAssistant } from "./components/CommandAssistant";
 import { CurateWithAI } from "./components/CurateWithAI";
+import { clearMemCaches, idbClearAll, idbGet, idbSet, invalidateAsset, memGet, memSet } from "./cache";
+
+// MapLibre is ~1 MB; load it only when the map is opened.
+const MapView = lazy(() => import("./components/MapView").then((m) => ({ default: m.MapView })));
 
 export function App() {
   const share = window.location.pathname.match(/^\/share\/([^/]+)/);
@@ -72,21 +90,72 @@ export function App() {
 
 /* ------------------------------------------------------------------ auth gate */
 
+const AUTH_CACHE_KEY = "mora.auth.v1";
+
+function readCachedAuth(): AuthStatus | null {
+  try {
+    const raw = localStorage.getItem(AUTH_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AuthStatus;
+    if (parsed && (parsed.authenticated || parsed.auth_disabled)) return parsed;
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function writeCachedAuth(next: AuthStatus | null) {
+  try {
+    if (next && (next.authenticated || next.auth_disabled)) localStorage.setItem(AUTH_CACHE_KEY, JSON.stringify(next));
+    else localStorage.removeItem(AUTH_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 function AuthGate() {
+  const { tr } = useI18n();
   const invite = window.location.pathname.match(/^\/invite\/([^/]+)/);
-  const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [status, setStatus] = useState<AuthStatus | null>(() => (invite ? null : readCachedAuth()));
+  const [error, setError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
 
   const refresh = useCallback(() => {
+    setRetrying(true);
     api<AuthStatus>("/auth/status")
-      .then(setStatus)
-      .catch(() => setStatus({ setup_needed: false, authenticated: false, user: null, auth_disabled: true }));
+      .then((next) => {
+        writeCachedAuth(next);
+        setError(null);
+        setStatus((prev) => (prev && JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
+      })
+      // A cached session keeps painting; without one, say the server is unreachable instead of guessing.
+      .catch((e: Error) => setError(e.message || "network"))
+      .finally(() => setRetrying(false));
   }, []);
 
   useEffect(refresh, [refresh]);
 
-  if (invite && !status?.authenticated) return <InviteScreen token={invite[1]} onDone={refresh} />;
-  if (!status) return <div className="h-full bg-canvas" />;
-  if (status.auth_disabled || status.authenticated) return <Library auth={status} onAuthChanged={refresh} />;
+  if (invite && !status?.authenticated && !error) return <InviteScreen token={invite[1]} onDone={refresh} />;
+  if (!status) {
+    if (!error) return <div className="h-full bg-canvas" />;
+    return (
+      <div className="flex h-full items-center justify-center bg-canvas p-6 text-ink">
+        <div className="w-full max-w-sm rounded-2xl border border-hairline bg-surface p-6 text-center shadow-sm">
+          <img src="/mora-icon.svg" alt="Mora" className="mx-auto h-10 w-10 rounded-xl" />
+          <h1 className="mt-4 text-sm font-semibold">{tr("无法连接到 Mora 服务器", "Can't reach the Mora server")}</h1>
+          <p className="mt-1 break-words text-xs text-ink-3">{error}</p>
+          <button
+            disabled={retrying}
+            onClick={refresh}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
+          >
+            {retrying ? tr("正在重试…", "Retrying…") : tr("重试", "Retry")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (status.auth_disabled || status.authenticated) return <Library auth={status} onAuthChanged={() => { writeCachedAuth(null); refresh(); }} />;
   if (status.setup_needed) return <SetupScreen onDone={refresh} />;
   return <LoginScreen onDone={refresh} />;
 }
@@ -94,21 +163,106 @@ function AuthGate() {
 /* ------------------------------------------------------------------ library */
 
 type Toast = { id: number; text: string };
-type Undo = { ids: string[]; count: number; until: number };
+type Undo = { label: string; until: number; run: () => Promise<void> };
 const TIMELINE_SECTIONS: NavSection[] = ["photos", "favorites", "archive"];
+const DENSITY_KEY = "mora.density";
+
+function readDensity(): TimelineDensity {
+  try {
+    const v = localStorage.getItem(DENSITY_KEY);
+    if (v === "compact" || v === "standard" || v === "large") return v;
+  } catch {
+    // ignore storage errors
+  }
+  return "standard";
+}
+
+/* ---------------- stale-while-revalidate timeline cache */
+
+type Filter = "all" | "favorites" | "archived";
+const FILTERS: Filter[] = ["all", "favorites", "archived"];
+/** What the shell needs to paint before the network answers. */
+type Boot = { stats: SystemStats | null; vaults: Vault[]; albums: Album[]; users: User[] };
+type Timeline = { key: string; items: TimelineItem[]; ready: boolean };
+
+const filterOf = (s: NavSection): Filter => (s === "favorites" ? "favorites" : s === "archive" ? "archived" : "all");
+const timelineKeyOf = (scope: string, vaultId: string, f: Filter) => `timeline:${scope}:${vaultId}:${f}`;
+const sameJson = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b);
+
+/** Same rows in the same order with the same badges: a revalidation that changes nothing re-renders nothing. */
+function sameTimeline(a: TimelineItem[], b: TimelineItem[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (x.id !== y.id || x.is_favorite !== y.is_favorite || x.has_recipe !== y.has_recipe || x.stack_count !== y.stack_count || x.stack_id !== y.stack_id)
+      return false;
+  }
+  return true;
+}
+
+/** Insert rows into a newest-first list, skipping ones already present. */
+function insertSorted(list: TimelineItem[], add: TimelineItem[]): TimelineItem[] {
+  const have = new Set(list.map((i) => i.id));
+  const fresh = add.filter((i) => !have.has(i.id));
+  if (!fresh.length) return list;
+  const out = list.slice();
+  for (const it of fresh) {
+    const at = out.findIndex((x) => x.captured_at < it.captured_at);
+    out.splice(at < 0 ? out.length : at, 0, it);
+  }
+  return out;
+}
+
+const idbTimers = new Map<string, number>();
+/** Memory now; IndexedDB a moment later, coalesced (cloning 20k rows on every click would stutter). */
+function persistTimeline(key: string, items: TimelineItem[]) {
+  memSet(key, items);
+  clearTimeout(idbTimers.get(key));
+  idbTimers.set(
+    key,
+    window.setTimeout(() => {
+      idbTimers.delete(key);
+      idbSet(key, items);
+    }, 300)
+  );
+}
 
 function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () => void }) {
   const { tr, locale } = useI18n();
+  const readOnly = !!auth.read_only_demo;
+  /** Every cache key carries the account, so one account never paints another's library. */
+  const scope = readOnly ? "demo" : auth.user?.id ?? "local";
+  const bootKey = `bootstrap:${scope}`;
+  const [boot0] = useState(() => memGet<Boot>(bootKey));
+  const bootRef = useRef<Boot>(boot0 ?? { stats: null, vaults: [], albums: [], users: [] });
+  /** Bootstrap fields the network has already answered; a late IndexedDB read must not overwrite them. */
+  const freshBoot = useRef(new Set<keyof Boot>());
   const [section, setSection] = useState<NavSection>("photos");
-  const [stats, setStats] = useState<SystemStats | null>(null);
-  const [users, setUsers] = useState<User[]>([]);
+  const [stats, setStats] = useState<SystemStats | null>(boot0?.stats ?? null);
+  const [users, setUsers] = useState<User[]>(boot0?.users ?? []);
   const [switchUserId, setSwitchUserId] = useState("");
-  const [vaults, setVaults] = useState<Vault[]>([]);
+  const [vaults, setVaults] = useState<Vault[]>(boot0?.vaults ?? []);
+  const [vaultsFresh, setVaultsFresh] = useState(false);
   const [selectedVaultId, setSelectedVaultId] = useState("all");
-  const [items, setItems] = useState<TimelineItem[]>([]);
-  const [loadingItems, setLoadingItems] = useState(false);
+  const filter = filterOf(section);
+  const timelineKey = timelineKeyOf(scope, selectedVaultId, filter);
+  const [tl, setTl] = useState<Timeline>(() => {
+    const hit = memGet<TimelineItem[]>(timelineKey);
+    return { key: timelineKey, items: hit ?? [], ready: !!hit };
+  });
+  // Switching Photos / Favorites / Hidden / vault: swap to that view's cached list in this same render, never to [].
+  if (tl.key !== timelineKey) {
+    const hit = memGet<TimelineItem[]>(timelineKey);
+    setTl({ key: timelineKey, items: hit ?? [], ready: !!hit });
+  }
+  const items = tl.items;
+  const timelineReady = tl.ready;
+  const tlRef = useRef(tl);
+  tlRef.current = tl;
   const [trip, setTrip] = useState<string | null>(null);
-  const [albums, setAlbums] = useState<Album[]>([]);
+  const [albums, setAlbums] = useState<Album[]>(boot0?.albums ?? []);
   const [sharedLinks, setSharedLinks] = useState<SharedLink[]>([]);
   const [plugins, setPlugins] = useState<PluginRecord[]>([]);
   const [computeNodes, setComputeNodes] = useState<ComputeNodeStatus[]>([]);
@@ -121,14 +275,31 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const [toast, setToast] = useState<Toast | null>(null);
   const [undo, setUndo] = useState<Undo | null>(null);
   const [lightbox, setLightbox] = useState<{ ids: string[]; index: number; nonce: number; deepLink?: DeepLink } | null>(null);
+  const [compareItems, setCompareItems] = useState<TimelineItem[]>([]);
+  const [density, setDensityState] = useState<TimelineDensity>(readDensity);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
+
+  const setDensity = useCallback((d: TimelineDensity) => {
+    setDensityState(d);
+    try {
+      localStorage.setItem(DENSITY_KEY, d);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [selection, setSelection] = useState<TimelineItem[]>([]);
   const deepLinkRef = useRef<DeepLink | null>(readDeepLink());
-  const readOnly = !!auth.read_only_demo;
   const [trashKey, setTrashKey] = useState(0);
   const [uploading, setUploading] = useState(false);
   const clip = useRecipeClipboard();
   const uploadRef = useRef<HTMLInputElement | null>(null);
+  // The lightbox stays mounted for its exit fade, showing the last photo it had.
+  const lightboxOpen = !!lightbox && lightbox.ids.length > 0;
+  const lightboxPresence = usePresence(lightboxOpen, 140);
+  const lastLightbox = useRef(lightbox);
+  if (lightboxOpen) lastLightbox.current = lightbox;
+  const lb = lightboxOpen ? lightbox : lastLightbox.current;
 
   const me = auth.user;
   const activeUserId = auth.auth_disabled ? switchUserId || me?.id || users[0]?.id || "" : me?.id ?? "";
@@ -141,68 +312,156 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const handleError = useCallback(
     (e: unknown) => {
       if (e instanceof ApiError && e.status === 401) onAuthChanged();
-      else notify(tr(`无法连接 Mora Core：${(e as Error).message}`, `Cannot reach Mora Core: ${(e as Error).message}`));
+      else notify(tr(`无法连接到服务器：${(e as Error).message}`, `Cannot reach the server: ${(e as Error).message}`));
     },
     [notify, onAuthChanged, tr]
   );
 
-  const refreshStats = useCallback(() => {
-    api<SystemStats>("/system/info").then(setStats).catch(() => {});
-  }, []);
+  /** A fresh bootstrap value: remember it (memory + IndexedDB) and only re-render if it actually changed. */
+  const applyBoot = useCallback(
+    <K extends keyof Boot>(k: K, v: Boot[K], set: React.Dispatch<React.SetStateAction<Boot[K]>>) => {
+      freshBoot.current.add(k);
+      bootRef.current = { ...bootRef.current, [k]: v };
+      memSet(bootKey, bootRef.current);
+      idbSet(bootKey, bootRef.current);
+      set((prev) => (sameJson(prev, v) ? prev : v));
+    },
+    [bootKey]
+  );
 
-  const refreshAll = useCallback(async () => {
-    try {
-      const [s, u, v, al, sh, p, c, r, vs] = await Promise.all([
-        api<SystemStats>("/system/info"),
-        api<User[]>("/users"),
-        api<Vault[]>("/vaults"),
-        api<Album[]>("/albums"),
-        api<SharedLink[]>("/share-links"),
-        api<PluginRecord[]>("/plugins"),
-        api<ComputeNodeStatus[]>("/compute/nodes"),
-        api<ReviewProposal[]>("/reviews"),
-        api<VisionIndexState>("/vision/status"),
-      ]);
-      setStats(s);
-      setUsers(u);
-      setVaults(v);
-      setAlbums(al);
-      setSharedLinks(sh);
-      setPlugins(p);
-      setComputeNodes(c);
-      setReviews(r);
-      setVision(vs);
-    } catch (e) {
-      handleError(e);
-    }
+  const refreshStats = useCallback(() => {
+    api<SystemStats>("/system/info")
+      .then((s) => applyBoot("stats", s, setStats))
+      .catch(() => {});
+  }, [applyBoot]);
+
+  /** Critical path: what the shell and the timeline need. Each lands on its own; none waits on another. */
+  const refreshCore = useCallback(async () => {
+    const results = await Promise.allSettled([
+      api<Vault[]>("/vaults").then((v) => {
+        applyBoot("vaults", v, setVaults);
+        setVaultsFresh(true);
+      }),
+      api<SystemStats>("/system/info").then((s) => applyBoot("stats", s, setStats)),
+      api<Album[]>("/albums").then((a) => applyBoot("albums", a, setAlbums)),
+      api<User[]>("/users").then((u) => applyBoot("users", u, setUsers)),
+    ]);
+    const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    if (failed) handleError(failed.reason);
+  }, [applyBoot, handleError]);
+
+  /** Secondary: GPU nodes (a LAN ping that can take seconds), plugins, reviews, links, vision. Never blocks the timeline. */
+  const refreshSecondary = useCallback(async () => {
+    const results = await Promise.allSettled([
+      api<ComputeNodeStatus[]>("/compute/nodes").then(setComputeNodes),
+      api<PluginRecord[]>("/plugins").then((p) => setPlugins((prev) => (sameJson(prev, p) ? prev : p))),
+      api<ReviewProposal[]>("/reviews").then(setReviews),
+      api<SharedLink[]>("/share-links").then(setSharedLinks),
+      api<VisionIndexState>("/vision/status").then(setVision),
+    ]);
+    const failed = results.find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    if (failed) handleError(failed.reason);
   }, [handleError]);
 
-  useEffect(() => {
-    refreshAll();
-  }, [refreshAll]);
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshCore(), refreshSecondary()]);
+  }, [refreshCore, refreshSecondary]);
 
+  useEffect(() => {
+    refreshCore();
+    refreshSecondary();
+  }, [refreshCore, refreshSecondary]);
+
+  // Cold memory (reload): paint the shell from IndexedDB unless the network already answered.
+  useEffect(() => {
+    if (boot0) return;
+    let alive = true;
+    idbGet<Boot>(bootKey).then((b) => {
+      if (!alive || !b) return;
+      const f = freshBoot.current;
+      bootRef.current = {
+        stats: f.has("stats") ? bootRef.current.stats : b.stats,
+        vaults: f.has("vaults") ? bootRef.current.vaults : b.vaults,
+        albums: f.has("albums") ? bootRef.current.albums : b.albums,
+        users: f.has("users") ? bootRef.current.users : b.users,
+      };
+      memSet(bootKey, bootRef.current);
+      if (!f.has("stats")) setStats(b.stats);
+      if (!f.has("vaults")) setVaults(b.vaults);
+      if (!f.has("albums")) setAlbums(b.albums);
+      if (!f.has("users")) setUsers(b.users);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [boot0, bootKey]);
+
+  // Timeline not in memory: hydrate it from IndexedDB right away — no need to wait for `/vaults`.
+  useEffect(() => {
+    if (tl.ready) return;
+    const key = tl.key;
+    let alive = true;
+    idbGet<TimelineItem[]>(key).then((list) => {
+      if (!alive || !list || memGet(key)) return;
+      memSet(key, list);
+      setTl((t) => (t.key === key && !t.ready ? { key, items: list, ready: true } : t));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [tl.key, tl.ready]);
+
+  /** Apply a change to one cached timeline (memory + IndexedDB) and to the screen if it is the one showing. */
+  const patchTimeline = useCallback((key: string, fn: (list: TimelineItem[]) => TimelineItem[]) => {
+    const list = memGet<TimelineItem[]>(key) ?? (tlRef.current.key === key ? tlRef.current.items : null);
+    if (!list) return;
+    const next = fn(list);
+    if (next === list) return;
+    persistTimeline(key, next);
+    setTl((t) => (t.key === key ? { ...t, items: next, ready: true } : t));
+  }, []);
+
+  /** Optimistic edit across every cached view of this account (each filter, every vault plus "all"). */
+  const mutateTimelines = useCallback(
+    (fn: (f: Filter, vaultId: string, list: TimelineItem[]) => TimelineItem[]) => {
+      for (const v of ["all", ...vaults.map((x) => x.id)])
+        for (const f of FILTERS) patchTimeline(timelineKeyOf(scope, v, f), (list) => fn(f, v, list));
+    },
+    [vaults, scope, patchTimeline]
+  );
+
+  /** Revalidate the current view in the background; identical results cause no state churn. */
   const loadTimeline = useCallback(async () => {
     if (!TIMELINE_SECTIONS.includes(section) || vaults.length === 0) return;
-    const filter = section === "favorites" ? "favorites" : section === "archive" ? "archived" : "all";
+    const key = timelineKey;
     const targets = selectedVaultId === "all" ? vaults : vaults.filter((v) => v.id === selectedVaultId);
-    setLoadingItems(true);
     try {
       const lists = await Promise.all(
         targets.map((v) => api<TimelineItem[]>(`/vaults/${v.id}/timeline?filter=${filter}`).then((l) => l.map((it) => ({ ...it, vault_id: v.id }))))
       );
       const merged = lists.flat();
       if (lists.length > 1) merged.sort((a, b) => (a.captured_at < b.captured_at ? 1 : a.captured_at > b.captured_at ? -1 : 0));
-      setItems(merged);
+      const cached = memGet<TimelineItem[]>(key);
+      if (cached && sameTimeline(cached, merged)) {
+        setTl((t) => (t.key === key && !t.ready ? { ...t, items: cached, ready: true } : t));
+        return;
+      }
+      persistTimeline(key, merged);
+      setTl((t) => (t.key === key ? { key, items: merged, ready: true } : t));
     } catch (e) {
       handleError(e);
-    } finally {
-      setLoadingItems(false);
+      setTl((t) => (t.key === key && !t.ready ? { ...t, ready: true } : t));
     }
-  }, [section, selectedVaultId, vaults, handleError]);
+  }, [section, selectedVaultId, vaults, filter, timelineKey, handleError]);
 
   useEffect(() => {
     loadTimeline();
   }, [loadTimeline]);
+
+  // A library with no vaults at all is still "loaded": show the empty state, not a skeleton forever.
+  useEffect(() => {
+    if (vaultsFresh && vaults.length === 0) setTl((t) => (t.ready ? t : { ...t, ready: true }));
+  }, [vaultsFresh, vaults.length]);
 
   const refreshCatalog = useCallback(() => {
     loadCatalog(darkroomPlugin, onlineGpu).then(setCatalog);
@@ -242,7 +501,11 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     async (targets: { id: string; stack_id: string }[], scope: "stack" | "layer" = "stack") => {
       const ids = new Set(targets.map((t) => t.id));
       const stacks = new Set(targets.map((t) => t.stack_id));
-      setItems((prev) => prev.filter((i) => (scope === "stack" ? !stacks.has(i.stack_id) : !ids.has(i.id))));
+      const gone = (i: TimelineItem) => (scope === "stack" ? stacks.has(i.stack_id) : ids.has(i.id));
+      const undoKey = tlRef.current.key;
+      const removed = tlRef.current.items.filter(gone);
+      targets.forEach((t) => invalidateAsset(t.id, t.stack_id));
+      mutateTimelines((_f, _v, list) => (list.some(gone) ? list.filter((i) => !gone(i)) : list));
       const results = await Promise.all(
         targets.map((t) =>
           api<{ trashed: string[] }>(`/assets/${t.id}?scope=${scope}`, { method: "DELETE" }).catch((e: Error) => ({ trashed: [] as string[], error: e.message }))
@@ -256,32 +519,42 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       }
       if (scope === "layer") loadTimeline();
       if (trashed.length) {
-        setUndo({ ids: trashed, count: targets.length, until: Date.now() + 10_000 });
+        const count = targets.length;
+        setUndo({
+          label: `${tr("已移入回收站", "Moved to Trash")}${count > 1 ? tr(` · ${count} 张`, ` · ${count} items`) : ""}`,
+          until: Date.now() + 10_000,
+          run: async () => {
+            const r = await api<{ count: number }>("/trash/restore", { body: { asset_ids: trashed, scope: "layer" } });
+            trashed.forEach((id) => invalidateAsset(id));
+            patchTimeline(undoKey, (list) => insertSorted(list, removed));
+            notify(tr(`已撤销 · 恢复 ${r.count} 个文件`, `Undone · restored ${r.count} file(s)`));
+            loadTimeline();
+            setTrashKey((k) => k + 1);
+            refreshStats();
+          },
+        });
         setTrashKey((k) => k + 1);
         refreshStats();
       }
       return trashed;
     },
-    [notify, loadTimeline, refreshStats, tr]
+    [notify, loadTimeline, refreshStats, tr, mutateTimelines, patchTimeline]
   );
 
   const doUndo = useCallback(async () => {
     if (!undo) return;
+    const task = undo;
     setUndo(null);
     try {
-      const r = await api<{ count: number }>("/trash/restore", { body: { asset_ids: undo.ids, scope: "layer" } });
-      notify(tr(`已撤销 · 恢复 ${r.count} 个文件`, `Undone · restored ${r.count} file(s)`));
-      loadTimeline();
-      setTrashKey((k) => k + 1);
-      refreshStats();
+      await task.run();
     } catch (e) {
       notify(tr(`撤销失败：${(e as Error).message}`, `Undo failed: ${(e as Error).message}`));
     }
-  }, [undo, notify, loadTimeline, refreshStats, tr]);
+  }, [undo, notify, tr]);
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (isTyping(e)) return;
+      if (e.defaultPrevented || isTyping(e)) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "z" && undo) {
         e.preventDefault();
         doUndo();
@@ -323,12 +596,29 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   }, [items]);
 
   /* ---------------- grid actions */
+  /** Optimistic favorite flag in every cached view; the Favorites list gains or loses the rows. */
+  function markFavorite(list: TimelineItem[], fav: boolean) {
+    const ids = new Set(list.map((i) => i.id));
+    const flipped = list.map((i) => ({ ...i, is_favorite: fav }));
+    list.forEach((i) => invalidateAsset(i.id, i.stack_id));
+    mutateTimelines((f, v, cur) => {
+      if (f === "favorites") {
+        if (!fav) return cur.some((i) => ids.has(i.id)) ? cur.filter((i) => !ids.has(i.id)) : cur;
+        return isHiddenView ? cur : insertSorted(cur, flipped.filter((i) => v === "all" || i.vault_id === v));
+      }
+      return cur.some((i) => ids.has(i.id)) ? cur.map((i) => (ids.has(i.id) ? { ...i, is_favorite: fav } : i)) : cur;
+    });
+  }
+
   async function toggleFavorite(it: TimelineItem) {
     const next = !it.is_favorite;
-    setItems((prev) =>
-      section === "favorites" && !next ? prev.filter((i) => i.id !== it.id) : prev.map((i) => (i.id === it.id ? { ...i, is_favorite: next } : i))
-    );
-    await api(`/assets/${it.id}`, { method: "PATCH", body: { actor_user_id: activeUserId, is_favorite: next } }).catch(handleError);
+    markFavorite([it], next);
+    try {
+      await api(`/assets/${it.id}`, { method: "PATCH", body: { actor_user_id: activeUserId, is_favorite: next } });
+    } catch (e) {
+      markFavorite([it], !next);
+      handleError(e);
+    }
   }
 
   async function batch(action: string, ids: string[], extra: Record<string, unknown> = {}) {
@@ -344,7 +634,12 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   async function applyRecipe(targets: TimelineItem[], stages: unknown[], label: string) {
     const n = await batch("apply_recipe", targets.map((t) => t.id), { stages, create_virtual_copy: true, name: label });
     if (n) {
-      notify(tr(`已将「${label}」应用到 ${n} 张照片 · 生成虚拟副本`, `Applied “${label}” to ${n} photo(s) as Virtual Copies`));
+      const ids = new Set(targets.map((t) => t.id));
+      targets.forEach((t) => invalidateAsset(t.id, t.stack_id));
+      mutateTimelines((_f, _v, list) =>
+        list.some((i) => ids.has(i.id)) ? list.map((i) => (ids.has(i.id) ? { ...i, has_recipe: true, stack_count: i.stack_count + 1 } : i)) : list
+      );
+      notify(tr(`已将“${label}”应用到 ${n} 张照片 · 生成虚拟副本`, `Applied “${label}” to ${n} photo(s) as Virtual Copies`));
       loadTimeline();
     }
   }
@@ -353,7 +648,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     const r = await recipeOfStack(it.stack_id).catch(() => null);
     if (!r) return notify(tr("这张照片还没有胶片配方", "This photo has no film recipe yet"));
     recipeClipboard.set(r.stages, r.name);
-    notify(tr(`已复制配方「${r.name}」· 选中照片按 ⌘V 粘贴`, `Copied recipe “${r.name}” · select photos and press ⌘V`));
+    notify(tr(`已复制配方“${r.name}”· 选中照片按 ⌘V 粘贴`, `Copied recipe “${r.name}” · select photos and press ⌘V`));
   }
 
   function pasteRecipe(targets: TimelineItem[]) {
@@ -376,11 +671,12 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     if (!target || !files.length) return;
     setUploading(true);
     try {
-      const fd = new FormData();
-      if (activeUserId) fd.append("actor_user_id", activeUserId);
-      files.forEach((f) => fd.append("file", f, f.name));
-      const up = await api<Asset[]>(`/vaults/${target.id}/upload`, { method: "POST", body: fd });
-      notify(tr(`已上传 ${up.length} 个文件到「${target.name}」`, `Uploaded ${up.length} file(s) into “${target.name}”`));
+      const up = await uploadFilesInBatches({
+        vaultId: target.id,
+        files,
+        actorUserId: activeUserId || undefined,
+      });
+      notify(tr(`已上传 ${up.length} 个文件到“${target.name}”`, `Uploaded ${up.length} file(s) into “${target.name}”`));
       loadTimeline();
       refreshStats();
     } catch (e) {
@@ -399,27 +695,66 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
 
   const isHiddenView = section === "archive";
 
-  function downloadItems(list: TimelineItem[]) {
-    if (!list.length) return;
-    downloadAssets(list);
-    notify(
-      list.length === 1
-        ? tr(`正在下载「${list[0].original_filename}」`, `Downloading “${list[0].original_filename}”`)
-        : tr(`正在下载 ${list.length} 个原文件`, `Downloading ${list.length} originals`)
-    );
+  async function downloadItems(list: TimelineItem[]) {
+    if (!list.length || downloadingZip) return;
+    if (list.length === 1) {
+      await downloadZip({ asset_ids: [list[0].id] }, list).catch((e) => notify((e as Error).message));
+      notify(tr(`正在下载“${list[0].original_filename}”`, `Downloading “${list[0].original_filename}”`));
+      return;
+    }
+    setDownloadingZip(true);
+    notify(tr(`正在打包下载 ${list.length} 张照片…`, `Packaging ${list.length} photos as ZIP…`));
+    try {
+      const usedZip = await downloadZip(
+        {
+          asset_ids: list.map((s) => s.id),
+          filename: trip ? `${trip}.zip` : `mora-${list.length}-photos.zip`,
+        },
+        list
+      );
+      if (usedZip) notify(tr(`已开始下载 ${list.length} 张照片的压缩包`, `Downloading ZIP of ${list.length} photos`));
+    } catch (e) {
+      notify(tr(`下载失败：${(e as Error).message}`, `Download failed: ${(e as Error).message}`));
+    } finally {
+      setDownloadingZip(false);
+    }
   }
 
   /** Hide from the timeline = archive the stack cover; in the Hidden view the same action restores. */
-  async function setHidden(list: TimelineItem[], hide: boolean) {
+  async function setHidden(list: TimelineItem[], hide: boolean, recordUndo = true) {
     const ids = new Set(list.map((i) => i.id));
-    setItems((prev) => prev.filter((i) => !ids.has(i.id)));
-    const n = await batch(hide ? "archive" : "unarchive", [...ids]);
-    if (n)
-      notify(
-        hide
-          ? tr(`已从时间线隐藏 ${n} 张，可在侧边栏「已隐藏」找回`, `Hid ${n} from the timeline — find them in Hidden`)
-          : tr(`已恢复 ${n} 张到时间线`, `Restored ${n} to the timeline`)
-      );
+    list.forEach((i) => invalidateAsset(i.id, i.stack_id));
+    // Leaves the views it was in, joins the one it now belongs to (Hidden, or the timeline and maybe Favorites).
+    const move = (h: boolean) =>
+      mutateTimelines((f, v, cur) => {
+        if (h ? f !== "archived" : f === "archived") return cur.some((i) => ids.has(i.id)) ? cur.filter((i) => !ids.has(i.id)) : cur;
+        return insertSorted(cur, list.filter((i) => (v === "all" || i.vault_id === v) && (f !== "favorites" || i.is_favorite)));
+      });
+    move(hide);
+    try {
+      const r = await api<{ affected: number }>("/assets/batch", {
+        body: { actor_user_id: activeUserId, asset_ids: [...ids], action: hide ? "archive" : "unarchive" },
+      });
+      if (recordUndo && r.affected > 0) {
+        setUndo({
+          label: hide
+            ? tr(`已从时间线隐藏 ${r.affected} 张`, `Hid ${r.affected} from timeline`)
+            : tr(`已恢复 ${r.affected} 张到时间线`, `Restored ${r.affected} to timeline`),
+          until: Date.now() + 10_000,
+          run: async () => {
+            await setHidden(list, !hide, false);
+            notify(
+              hide
+                ? tr(`已撤销 · 恢复 ${list.length} 张到时间线`, `Undone · restored ${list.length} to timeline`)
+                : tr(`已撤销 · 重新隐藏 ${list.length} 张`, `Undone · hid ${list.length} again`)
+            );
+          },
+        });
+      }
+    } catch (e) {
+      move(!hide);
+      handleError(e);
+    }
     loadTimeline();
     refreshStats();
   }
@@ -428,6 +763,9 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     setLightbox({ ids: list.map((x) => x.id), index: Math.max(0, list.findIndex((x) => x.id === a.id)), nonce: 0 });
 
   const visibleItems = useMemo(() => (trip ? items.filter((i) => i.trip_folder === trip) : items), [items, trip]);
+  /** Grid rows by id, so the lightbox can paint a photo before its full record arrives. */
+  const itemById = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);
+  const getSeed = useCallback((id: string) => itemById.get(id), [itemById]);
 
   /* ---------------- nav */
   const nav: { id: NavSection; label: string; icon: typeof ImageIcon; badge?: number; warm?: boolean; group: "primary" | "secondary" }[] = [
@@ -451,7 +789,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const isTimeline = TIMELINE_SECTIONS.includes(section);
   const sectionTitle = section === "favorites" ? tr("收藏", "Favorites") : section === "archive" ? tr("已隐藏", "Hidden") : tr("照片", "Photos");
 
-  const timelineHeader = (
+  const timelineHeader = ({ selecting, toggleSelectMode }: { selecting: boolean; toggleSelectMode: () => void }) => (
     <div className="space-y-3 pb-3">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -463,15 +801,57 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-ink">{trip ?? sectionTitle}</h1>
             <p className="mt-0.5 text-xs text-ink-2">
-              {loadingItems && !items.length
-                ? tr("正在加载…", "Loading…")
-                : tr(`${visibleItems.length.toLocaleString(locale)} 张`, `${visibleItems.length.toLocaleString(locale)} ${visibleItems.length === 1 ? "photo" : "photos"}`)}
+              {!timelineReady && !items.length ? (
+                <span className="inline-block h-3 w-14 animate-pulse rounded-full bg-surface-2 align-middle" />
+              ) : (
+                tr(`${visibleItems.length.toLocaleString(locale)} 张`, `${visibleItems.length.toLocaleString(locale)} ${visibleItems.length === 1 ? "photo" : "photos"}`)
+              )}
               {isHiddenView && !trip && <span className="ml-2 text-ink-3">{tr("· 不会出现在时间线中", "· kept off the timeline")}</span>}
-              {clip && <span className="ml-2 rounded-full bg-warm/15 px-2 py-0.5 text-[10.5px] text-warm">{tr("配方剪贴板", "Recipe clipboard")} · {clip.label}</span>}
+              {clip && <span className="ml-2 rounded-full bg-warm/15 px-2 py-0.5 text-[11px] text-warm">{tr("配方剪贴板", "Recipe clipboard")} · {clip.label}</span>}
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          {visibleItems.length > 0 && (
+            <>
+              <div
+                className="inline-flex items-center rounded-lg border border-hairline bg-surface p-0.5"
+                role="group"
+                aria-label={tr("网格密度", "Grid density")}
+              >
+                {(
+                  [
+                    ["compact", Grid3x3, tr("紧凑", "Compact")],
+                    ["standard", Grid2x2, tr("标准", "Standard")],
+                    ["large", Square, tr("大图", "Large")],
+                  ] as const
+                ).map(([d, Icon, label]) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setDensity(d)}
+                    aria-pressed={density === d}
+                    title={label}
+                    className={`rounded-lg p-1.5 transition ${
+                      density === d ? "bg-ink text-canvas" : "text-ink-3 hover:bg-hover hover:text-ink"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                  </button>
+                ))}
+              </div>
+              <button
+                onClick={toggleSelectMode}
+                aria-pressed={selecting}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition active:scale-[0.98] ${
+                  selecting ? "bg-accent text-white hover:opacity-90" : "border border-hairline bg-surface text-ink-2 hover:bg-hover hover:text-ink"
+                }`}
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                {selecting ? tr("完成", "Done") : tr("选择", "Select")}
+              </button>
+            </>
+          )}
           {trip && (
             <CurateWithAI
               scope={(() => {
@@ -498,17 +878,18 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 ref={uploadRef}
                 type="file"
                 multiple
-                accept="image/*,video/*,.dng,.cr3,.nef,.arw,.raf,.rw2"
+                accept={MEDIA_ACCEPT}
                 className="hidden"
                 onChange={(e) => {
-                  upload(Array.from(e.target.files ?? []));
+                  const { files } = filterMediaFiles(e.target.files ?? []);
                   e.target.value = "";
+                  if (files.length) upload(files);
                 }}
               />
               <button
                 disabled={uploading}
                 onClick={() => uploadRef.current?.click()}
-                className="mora-mutate inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 disabled:opacity-50"
+                className="mora-mutate inline-flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-50"
               >
                 <Upload className="h-3.5 w-3.5" />
                 {uploading ? tr("正在上传…", "Uploading…") : tr("上传", "Upload")}
@@ -553,9 +934,9 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
         </span>
         {!!n.badge &&
           (n.warm ? (
-            <span className="rounded-full bg-warm px-1.5 py-[1px] text-[10px] font-semibold tabular-nums text-white">{n.badge.toLocaleString(locale)}</span>
+            <span className="rounded-full bg-warm px-1.5 py-[1px] text-[11px] font-semibold tabular-nums text-white">{n.badge.toLocaleString(locale)}</span>
           ) : (
-            <span className="text-[10px] tabular-nums text-ink-3">{n.badge.toLocaleString(locale)}</span>
+            <span className="text-[11px] tabular-nums text-ink-3">{n.badge.toLocaleString(locale)}</span>
           ))}
       </button>
     );
@@ -564,8 +945,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-canvas text-ink">
       {readOnly && (
-        <div className="shrink-0 truncate bg-[var(--bar-bg)] px-4 py-1 text-center text-[11px] tracking-wide text-[var(--bar-fg)] opacity-90">
-          {tr("只读演示 · 可体验 60fps WebGL 暗房、照片堆栈与搜索（编辑已禁用）", "Read-Only Live Demo · Explore 60fps WebGL Darkroom, Stacks & Search (edits disabled)")}
+        <div className="shrink-0 truncate bg-bar px-4 py-1 text-center text-[11px] tracking-wide text-bar-fg opacity-90">
+          {tr("演示模式（只读）· 可浏览图库、搜索与试用暗房，更改不会保存", "Read-only demo · Browse, search, and try the darkroom; changes are not saved")}
         </div>
       )}
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -573,10 +954,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       <aside className="hidden h-full w-56 shrink-0 flex-col border-r border-hairline bg-sidebar px-3 py-4 md:flex">
         <button onClick={() => go("photos")} className="flex items-center gap-2.5 px-2 pb-5 text-left">
           <img src="/mora-icon.svg" alt="Mora" className="h-8 w-8 rounded-xl" />
-          <div>
-            <div className="text-sm font-semibold leading-tight tracking-tight">Mora Photos</div>
-            <div className="text-[10px] text-ink-3">v{stats?.version ?? "0.4"}</div>
-          </div>
+          <div className="text-sm font-semibold leading-tight tracking-tight">Mora Photos</div>
         </button>
         <nav className="mora-scroll flex-1 space-y-0.5 overflow-y-auto">
           {nav.filter((n) => n.group === "primary").map(navButton)}
@@ -592,9 +970,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           >
             <span className="flex items-center gap-2.5">
               <Settings className="h-4 w-4" />
-              {tr("设置与算力", "Settings")}
+              {tr("设置", "Settings")}
             </span>
-            <span className={`h-1.5 w-1.5 rounded-full ${onlineGpu ? "bg-emerald-500" : "bg-amber-500"}`} title={onlineGpu ? tr("GPU 在线", "GPU online") : tr("无在线 GPU", "No GPU online")} />
           </button>
           <ThemeLangDock stretch />
         </div>
@@ -602,47 +979,39 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top bar */}
-        <header className="flex items-center justify-between gap-3 px-5 py-3">
+        <header className="flex items-center justify-between gap-3 px-4 py-2.5 sm:px-5 sm:py-3">
           <form
             onSubmit={(e) => {
               e.preventDefault();
               setExploreQuery(quickSearch);
               go("explore");
             }}
-            className="flex max-w-md flex-1 items-center gap-2 rounded-xl border border-hairline bg-surface px-3 py-1.5 text-xs text-ink focus-within:border-accent"
+            className="flex max-w-md flex-1 items-center gap-2 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs text-ink transition-colors focus-within:border-accent"
           >
-            <Search className="h-3.5 w-3.5 text-ink-3" />
+            <Search className="h-3.5 w-3.5 shrink-0 text-ink-3" />
             <input
               value={quickSearch}
               onChange={(e) => setQuickSearch(e.target.value)}
-              placeholder={tr("搜索照片 —「雪地教堂」「小狗」「Leica Q3」…", "Search photos — “snowy church”, “dog”, “Leica Q3”…")}
-              className="w-full bg-transparent outline-none placeholder:text-ink-3"
+              placeholder={tr("搜索照片、人物、地点或相机", "Search photos, people, places, cameras")}
+              className="w-full min-w-0 bg-transparent outline-none placeholder:text-ink-3"
             />
             <button
               type="button"
               onClick={() => setAssistantOpen(true)}
-              title={tr("命令栏", "Command bar")}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-hairline px-1.5 py-0.5 text-[10.5px] text-ink-3 hover:border-hairline-strong hover:text-ink"
+              title={tr("快捷命令", "Command bar")}
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-hairline px-1.5 py-0.5 text-[11px] text-ink-3 transition hover:border-hairline-strong hover:text-ink"
             >
               {isMac ? <Command className="h-3 w-3" /> : "Ctrl "}K
             </button>
           </form>
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <IndexingPill state={vision} onState={setVision} />
-            <button
-              onClick={() => go("compute")}
-              title={onlineGpu ? `${onlineGpu.health?.gpu?.device_name ?? onlineGpu.name} · ${onlineGpu.latency_ms} ms` : tr("没有在线的 GPU 节点", "No GPU node online")}
-              className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink-2 hover:text-ink"
-            >
-              <span className={`h-1.5 w-1.5 rounded-full ${onlineGpu ? "bg-emerald-500" : "bg-amber-500"}`} />
-              {onlineGpu ? onlineGpu.health?.gpu?.device_name?.replace("NVIDIA GeForce ", "") ?? onlineGpu.name : "CPU"}
-            </button>
             {auth.auth_disabled ? (
               users.length > 0 && (
                 <select
                   value={activeUserId}
                   onChange={(e) => setSwitchUserId(e.target.value)}
-                  className="rounded-xl border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink"
+                  className="rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs font-medium text-ink"
                   title={tr("演示模式：以家庭成员身份操作", "Demo mode: act as household member")}
                 >
                   {users.map((u) => (
@@ -654,13 +1023,20 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
               )
             ) : (
               <div className="flex items-center gap-1.5 rounded-full border border-hairline bg-surface py-0.5 pl-0.5 pr-1">
-                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-[10px] font-bold text-white">
+                <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-[11px] font-semibold text-white">
                   {(me?.display_name ?? "?").slice(0, 1).toUpperCase()}
                 </span>
-                <span className="text-xs font-medium">{me?.display_name}</span>
+                <span className="hidden text-xs font-medium sm:inline">{me?.display_name}</span>
                 <button
-                  onClick={() => api("/auth/logout", { method: "POST" }).finally(onAuthChanged)}
-                  className="rounded-full p-1 text-ink-3 hover:bg-hover hover:text-ink"
+                  onClick={() =>
+                    api("/auth/logout", { method: "POST" }).finally(() => {
+                      idbTimers.forEach((t) => clearTimeout(t));
+                      idbTimers.clear();
+                      clearMemCaches();
+                      idbClearAll().finally(onAuthChanged);
+                    })
+                  }
+                  className="rounded-full p-1 text-ink-3 transition hover:bg-hover hover:text-ink"
                   title={tr("退出登录", "Sign out")}
                 >
                   <LogOut className="h-3.5 w-3.5" />
@@ -698,17 +1074,55 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             ) : (
               <VirtualTimeline
                 items={visibleItems}
-                active={!lightbox}
+                active={!lightbox && compareItems.length < 2}
+                density={density}
                 header={timelineHeader}
+                loading={!timelineReady}
+                scrollKey={`${section}:${selectedVaultId}:${trip ?? ""}`}
                 emptyState={
-                  <div className="rounded-3xl border border-dashed border-hairline-strong bg-surface py-20 text-center text-xs text-ink-2">
-                    {loadingItems
-                      ? tr("正在加载时间线…", "Loading timeline…")
-                      : section === "photos"
-                        ? tr("还没有照片 — 把文件拖到任意位置，或重新扫描图库。", "No photos yet — drop files anywhere or rescan a vault.")
-                        : section === "archive"
-                          ? tr("没有隐藏的照片。在照片上点「隐藏」即可把它移出时间线。", "Nothing hidden. Use Hide on a photo to keep it off the timeline.")
-                          : tr("这里还什么都没有。", "Nothing here yet.")}
+                  <div className="flex flex-col items-center justify-center py-24 text-center">
+                    {section === "photos" ? (
+                      <>
+                        <ImageIcon className="h-8 w-8 text-ink-3" />
+                        <p className="mt-3 text-sm font-medium text-ink">{tr("还没有照片", "No photos yet")}</p>
+                        <p className="mt-1 text-xs text-ink-3">
+                          {tr("将照片或文件夹拖到页面任意位置，或点击下方按钮上传。", "Drop photos or folders anywhere here, or upload from your device.")}
+                        </p>
+                        {!readOnly && (
+                          <div className="mora-mutate mt-4 flex flex-wrap items-center justify-center gap-2">
+                            <button
+                              onClick={() => uploadRef.current?.click()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-2 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98]"
+                            >
+                              <Upload className="h-3.5 w-3.5" />
+                              {tr("上传照片", "Upload Photos")}
+                            </button>
+                            <button
+                              onClick={() => go("compute")}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-3.5 py-2 text-xs font-medium text-ink transition hover:bg-hover active:scale-[0.98]"
+                            >
+                              {tr("在设置中扫描目录", "Scan Folder in Settings")}
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    ) : section === "favorites" ? (
+                      <>
+                        <Heart className="h-8 w-8 text-ink-3" />
+                        <p className="mt-3 text-sm font-medium text-ink">{tr("还没有收藏的照片", "No favorites yet")}</p>
+                        <p className="mt-1 text-xs text-ink-3">
+                          {tr("在照片灯箱或批量栏中点击心形图标，即可把喜欢的照片收到这里。", "Tap the heart on any photo to keep your favorites here.")}
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <EyeOff className="h-8 w-8 text-ink-3" />
+                        <p className="mt-3 text-sm font-medium text-ink">{tr("没有隐藏的照片", "No hidden photos")}</p>
+                        <p className="mt-1 text-xs text-ink-3">
+                          {tr("隐藏的照片不会出现在主时间线中，可随时在此恢复。", "Hidden photos stay off your main timeline and can be restored anytime.")}
+                        </p>
+                      </>
+                    )}
                   </div>
                 }
                 onOpen={(_, i) => setLightbox({ ids: visibleItems.map((x) => x.id), index: i, nonce: 0 })}
@@ -720,15 +1134,13 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                 onUpload={section === "photos" && !readOnly ? upload : undefined}
                 onTripClick={openTrip}
                 onSelectionChange={setSelection}
-                onDownload={(it) => downloadItems([it])}
-                onToggleHide={readOnly ? undefined : (it) => setHidden([it], !isHiddenView)}
-                isHiddenView={isHiddenView}
                 renderBatchBar={(sel, clear) => (
                   <BatchBar
                     selected={sel}
                     albums={albums}
                     clipLabel={clip?.label}
                     hiddenView={isHiddenView}
+                    downloading={downloadingZip}
                     onClear={clear}
                     curate={
                       <CurateWithAI
@@ -739,16 +1151,57 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                         onOpenSettings={() => go("compute")}
                       />
                     }
+                    onCompare={sel.length >= 2 && sel.length <= 4 ? () => setCompareItems(sel) : undefined}
                     onDownload={() => downloadItems(sel)}
                     onFavorite={async () => {
                       const n = await batch("favorite", sel.map((s) => s.id));
+                      if (n) markFavorite(sel, true);
                       notify(tr(`已收藏 ${n} 张`, `Favorited ${n}`));
                       loadTimeline();
                     }}
                     onAlbum={async (album) => {
                       const n = await batch("add_to_album", sel.map((s) => s.id), { album_id: album.id });
-                      notify(tr(`已将 ${n} 张加入「${album.title}」`, `Added ${n} to “${album.title}”`));
+                      notify(tr(`已将 ${n} 张加入“${album.title}”`, `Added ${n} to “${album.title}”`));
                       refreshAll();
+                    }}
+                    onCreateAlbumAndAdd={async (title) => {
+                      if (!title.trim() || !activeUserId) return;
+                      const created = await api<Album>("/albums", {
+                        body: {
+                          title: title.trim(),
+                          description: "",
+                          created_by_user_id: activeUserId,
+                          asset_ids: sel.map((s) => s.id),
+                        },
+                      });
+                      notify(tr(`已创建相册“${created.title}”并加入 ${sel.length} 张`, `Created “${created.title}” with ${sel.length} photo(s)`));
+                      refreshAll();
+                    }}
+                    onAddTags={async (tags) => {
+                      const n = await batch("add_tags", sel.map((s) => s.id), { tags });
+                      if (n) {
+                        sel.forEach((s) => invalidateAsset(s.id, s.stack_id));
+                        notify(tr(`已为 ${n} 张照片添加标签`, `Added tags to ${n} photo(s)`));
+                        loadTimeline();
+                      }
+                    }}
+                    onShiftTime={async (minutes) => {
+                      const n = await batch("shift_time_minutes", sel.map((s) => s.id), { minutes });
+                      if (n) {
+                        sel.forEach((s) => invalidateAsset(s.id, s.stack_id));
+                        const sign = minutes >= 0 ? "+" : "";
+                        notify(tr(`已调整 ${n} 张照片时间（${sign}${minutes} 分钟）`, `Shifted time for ${n} photo(s) (${sign}${minutes} min)`));
+                        loadTimeline();
+                      }
+                    }}
+                    onSetLocation={async (latitude, longitude) => {
+                      const n = await batch("set_location", sel.map((s) => s.id), { latitude, longitude });
+                      if (n) {
+                        sel.forEach((s) => invalidateAsset(s.id, s.stack_id));
+                        notify(tr(`已为 ${n} 张照片设置拍摄位置`, `Updated location for ${n} photo(s)`));
+                        loadTimeline();
+                        refreshStats();
+                      }
                     }}
                     onPaste={() => pasteRecipe(sel)}
                     onToggleHide={() => {
@@ -769,14 +1222,21 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             <div className="mx-auto max-w-7xl">
               {section === "explore" && <ExploreSearchView initialQuery={exploreQuery} onOpenAsset={openAssets} />}
               {section === "people" && (
-                <PeoplePetsView selectedEntityId={selectedEntityId} onSelectEntityId={setSelectedEntityId} onOpenAsset={openAssets} onToast={notify} />
+                <PeoplePetsView cacheScope={scope} selectedEntityId={selectedEntityId} onSelectEntityId={setSelectedEntityId} onOpenAsset={openAssets} onToast={notify} />
               )}
-              {section === "map" && <MapView onOpenAsset={openAssets} />}
+              {section === "map" && (
+                <Suspense fallback={<div className="h-[calc(100vh-12rem)] animate-pulse rounded-2xl bg-surface-2" />}>
+                  <MapView onOpenAsset={openAssets} onOpenIds={(ids, index) => setLightbox({ ids, index, nonce: (lightbox?.nonce ?? 0) + 1 })} />
+                </Suspense>
+              )}
               {section === "albums" && (
                 <AlbumsView
+                  cacheScope={scope}
                   albums={albums}
                   sharedLinks={sharedLinks}
                   activeUserId={activeUserId}
+                  readOnly={readOnly}
+                  active={!lightbox && !assistantOpen}
                   onRefresh={refreshAll}
                   onOpenAsset={openAssets}
                   onToast={notify}
@@ -806,8 +1266,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                     setVision(vs);
                     notify(
                       vs.total
-                        ? tr(`GPU 正在索引 ${vs.total.toLocaleString(locale)} 张照片`, `GPU indexing ${vs.total.toLocaleString(locale)} photos`)
-                        : tr("所有照片都已索引", "Everything is already indexed")
+                        ? tr(`正在分析 ${vs.total.toLocaleString(locale)} 张照片`, `Analyzing ${vs.total.toLocaleString(locale)} photos`)
+                        : tr("所有照片都已完成分析", "All photos are already analyzed")
                     );
                   }}
                   onToast={notify}
@@ -818,11 +1278,12 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
         )}
       </div>
 
-      {lightbox && lightbox.ids.length > 0 && (
+      {lightboxPresence.mounted && lb && (
         <LightboxDarkroom
-          key={lightbox.nonce}
-          ids={lightbox.ids}
-          index={lightbox.index}
+          key={lb.nonce}
+          presence={lightboxPresence.state}
+          ids={lb.ids}
+          index={lb.index}
           onIndex={(index) => setLightbox((lb) => (lb ? { ...lb, index } : lb))}
           albums={albums}
           activeUserId={activeUserId}
@@ -848,11 +1309,46 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             setSelectedEntityId(eid);
             setSection("people");
           }}
+          onJumpToAlbum={() => {
+            setLightbox(null);
+            go("albums");
+          }}
           onToast={notify}
           readOnly={readOnly}
-          deepLink={lightbox.deepLink}
+          deepLink={lb.deepLink}
+          getSeed={getSeed}
         />
       )}
+
+      <CompareModal
+        open={compareItems.length >= 2}
+        items={compareItems.map((c) => itemById.get(c.id) ?? c)}
+        readOnly={readOnly}
+        onClose={() => setCompareItems([])}
+        onToggleFavorite={toggleFavorite}
+        onRate={async (item, rating) => {
+          try {
+            await api(`/assets/${item.id}`, { method: "PATCH", body: { actor_user_id: activeUserId, rating } });
+            invalidateAsset(item.id, item.stack_id);
+            notify(rating ? tr(`已标 ${rating} 星`, `Rated ${rating} star${rating > 1 ? "s" : ""}`) : tr("已清除评分", "Cleared rating"));
+          } catch (e) {
+            handleError(e);
+          }
+        }}
+        onTrash={async (item) => {
+          await trash([item]);
+          setCompareItems((prev) => prev.filter((x) => x.id !== item.id));
+        }}
+        onOpenLightbox={(item) => {
+          setCompareItems([]);
+          const idx = visibleItems.findIndex((x) => x.id === item.id);
+          setLightbox({
+            ids: idx >= 0 ? visibleItems.map((x) => x.id) : [item.id],
+            index: idx >= 0 ? idx : 0,
+            nonce: (lightbox?.nonce ?? 0) + 1,
+          });
+        }}
+      />
 
       <CommandAssistant
         open={assistantOpen}
@@ -872,16 +1368,13 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
 
       {/* Toasts */}
       {undo && (
-        <div className="mora-toast fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-2xl bg-[var(--bar-bg)] py-2 pl-4 pr-2 text-xs text-[var(--bar-fg)] shadow-2xl">
-          <Trash2 className="h-3.5 w-3.5 text-white/60" />
-          <span>
-            {tr("已移入共享回收站", "Moved to shared Trash")}
-            {undo.count > 1 ? tr(` · ${undo.count} 张`, ` · ${undo.count} items`) : ""}
-          </span>
-          <button onClick={doUndo} className="rounded-lg bg-white/12 px-2.5 py-1 font-semibold hover:bg-white/20">
+        <div className="mora-toast fixed bottom-6 left-1/2 z-[70] flex -translate-x-1/2 items-center gap-3 rounded-2xl bg-bar py-2 pl-4 pr-2 text-xs text-bar-fg shadow-2xl">
+          <RotateCcw className="h-3.5 w-3.5 text-white/60" />
+          <span>{undo.label}</span>
+          <button onClick={doUndo} className="rounded-lg bg-white/12 px-2.5 py-1 font-semibold transition hover:bg-white/20 active:scale-[0.98]">
             {tr("撤销", "Undo")} <span className="ml-1 font-normal text-white/50">{isMac ? "⌘Z" : "Ctrl+Z"}</span>
           </button>
-          <button onClick={() => setUndo(null)} className="rounded-lg p-1 text-white/40 hover:text-white">
+          <button onClick={() => setUndo(null)} className="rounded-lg p-1 text-white/40 transition hover:text-white">
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -889,7 +1382,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       {toast && (
         <div
           key={toast.id}
-          className={`mora-toast fixed left-1/2 z-[70] max-w-[90vw] -translate-x-1/2 truncate rounded-2xl bg-surface px-4 py-2.5 text-xs text-ink shadow-xl ring-1 ring-hairline-strong ${
+          className={`mora-toast fixed left-1/2 z-[70] max-w-[90vw] -translate-x-1/2 truncate rounded-2xl bg-surface px-4 py-2.5 text-xs text-ink shadow-xl ring-1 ring-hairline-strong transition-[bottom] duration-200 ease-out ${
             undo ? "bottom-20" : "bottom-6"
           }`}
         >
@@ -907,11 +1400,17 @@ function BatchBar({
   albums,
   clipLabel,
   hiddenView,
+  downloading,
   curate,
   onClear,
+  onCompare,
   onDownload,
   onFavorite,
   onAlbum,
+  onCreateAlbumAndAdd,
+  onAddTags,
+  onShiftTime,
+  onSetLocation,
   onPaste,
   onToggleHide,
   onTrash,
@@ -920,71 +1419,342 @@ function BatchBar({
   albums: Album[];
   clipLabel?: string;
   hiddenView: boolean;
+  downloading?: boolean;
   curate: React.ReactNode;
   onClear: () => void;
+  onCompare?: () => void;
   onDownload: () => void;
   onFavorite: () => void;
   onAlbum: (a: Album) => void;
+  onCreateAlbumAndAdd: (title: string) => Promise<void>;
+  onAddTags: (tags: string[]) => Promise<void>;
+  onShiftTime: (minutes: number) => Promise<void>;
+  onSetLocation: (lat: number, lng: number) => Promise<void>;
   onPaste: () => void;
   onToggleHide: () => void;
   onTrash: () => void;
 }) {
   const { tr } = useI18n();
   const [albumsOpen, setAlbumsOpen] = useState(false);
-  const btn = "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 transition hover:bg-white/12";
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [subPanel, setSubPanel] = useState<"tags" | "time" | "location" | null>(null);
+  const [newAlbumTitle, setNewAlbumTitle] = useState("");
+  const [creatingAlbum, setCreatingAlbum] = useState(false);
+  const [tagsInput, setTagsInput] = useState("");
+  const [minutesInput, setMinutesInput] = useState("60");
+  const [latInput, setLatInput] = useState("");
+  const [lngInput, setLngInput] = useState("");
+  const [working, setWorking] = useState(false);
+  const albumRef = useRef<HTMLDivElement | null>(null);
+  const moreRef = useRef<HTMLDivElement | null>(null);
+  useDismiss(albumRef, albumsOpen, () => setAlbumsOpen(false));
+  useDismiss(moreRef, moreOpen, () => {
+    setMoreOpen(false);
+    setSubPanel(null);
+  });
+
+  const btn = "inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1.5 transition hover:bg-white/12 active:scale-[0.98]";
+  const fieldCls =
+    "min-w-0 flex-1 rounded-lg border border-white/10 bg-white/10 px-2 py-1 text-xs text-white outline-none placeholder:text-white/45 focus:border-white/30";
+
+  async function submitTags(e: React.FormEvent) {
+    e.preventDefault();
+    const tags = Array.from(
+      new Set(
+        tagsInput
+          .split(/[,，\s]+/)
+          .map((t) => t.trim().replace(/^#/, "").toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    if (!tags.length || working) return;
+    setWorking(true);
+    try {
+      await onAddTags(tags);
+      setTagsInput("");
+      setSubPanel(null);
+      setMoreOpen(false);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  async function submitShift(minutes: number) {
+    if (!Number.isFinite(minutes) || minutes === 0 || working) return;
+    setWorking(true);
+    try {
+      await onShiftTime(Math.round(minutes));
+      setSubPanel(null);
+      setMoreOpen(false);
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  function onBatchLatChange(val: string) {
+    const parts = val.split(/[,，\s]+/).filter(Boolean);
+    if (parts.length === 2 && Number.isFinite(Number(parts[0])) && Number.isFinite(Number(parts[1]))) {
+      setLatInput(parts[0]);
+      setLngInput(parts[1]);
+      return;
+    }
+    setLatInput(val);
+  }
+
+  async function submitLocation(e: React.FormEvent) {
+    e.preventDefault();
+    const lat = Number(latInput.trim());
+    const lng = Number(lngInput.trim());
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180 || working) return;
+    setWorking(true);
+    try {
+      await onSetLocation(lat, lng);
+      setLatInput("");
+      setLngInput("");
+      setSubPanel(null);
+      setMoreOpen(false);
+    } finally {
+      setWorking(false);
+    }
+  }
+
   return (
-    <div className="mora-toast absolute bottom-5 left-1/2 z-40 flex w-max max-w-[calc(100%-24px)] -translate-x-1/2 flex-wrap items-center justify-center gap-1 rounded-2xl bg-[var(--bar-bg)] px-2.5 py-2 text-xs text-[var(--bar-fg)] shadow-2xl ring-1 ring-white/10 backdrop-blur-md">
+    <div className="mora-toast absolute bottom-5 left-1/2 z-40 flex w-max max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-1 rounded-2xl bg-bar px-2.5 py-2 text-xs text-bar-fg shadow-2xl ring-1 ring-white/10 backdrop-blur-md">
       <span className="mr-1 shrink-0 whitespace-nowrap px-1.5 font-semibold tabular-nums">{tr(`已选 ${selected.length} 张`, `${selected.length} selected`)}</span>
       <button
+        disabled={downloading}
         onClick={onDownload}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 font-semibold text-[#161722] transition hover:bg-white/90"
-        title={tr("下载原文件", "Download originals")}
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-white px-3 py-1.5 font-semibold text-darkroom-ink transition hover:bg-white/90 active:scale-[0.98] disabled:opacity-60"
+        title={selected.length > 1 ? tr("打包下载 ZIP", "Download as ZIP") : tr("下载原文件", "Download original")}
       >
-        <Download className="h-3.5 w-3.5" /> {tr("下载", "Download")}
+        {downloading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+        {downloading ? tr("打包中…", "Zipping…") : tr("下载", "Download")}
       </button>
-      <button
-        onClick={onToggleHide}
-        className="mora-mutate inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#FFA563]/40 bg-[#FFA563]/15 px-2.5 py-1.5 font-medium text-[#FFC696] transition hover:bg-[#FFA563]/25"
-      >
-        {hiddenView ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-        {hiddenView ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}
-      </button>
-      <span className="mx-1 h-4 w-px shrink-0 bg-white/15" />
-      <div className="mora-mutate relative shrink-0">
+      {onCompare && (
+        <button onClick={onCompare} className={btn} title={tr("并排对比选中照片", "Compare selected photos side by side")}>
+          <Columns2 className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{tr("对比", "Compare")}</span>
+        </button>
+      )}
+      <div ref={albumRef} className="mora-mutate relative shrink-0">
         <button onClick={() => setAlbumsOpen((v) => !v)} className={btn}>
-          <FolderPlus className="h-3.5 w-3.5" /> {tr("相册", "Album")}
+          <FolderPlus className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{tr("相册", "Album")}</span>
         </button>
         {albumsOpen && (
-          <div className="absolute bottom-full left-0 z-50 mb-2 max-h-60 w-56 overflow-y-auto rounded-xl border border-white/10 bg-[#1A1C24] p-1 text-white shadow-xl">
-            {albums.length === 0 && <div className="px-2.5 py-2 text-white/45">{tr("还没有相册", "No albums yet")}</div>}
-            {albums.map((a) => (
-              <button
-                key={a.id}
-                onClick={() => {
+          <div className="mora-popover absolute bottom-full left-0 z-50 mb-2 w-60 rounded-xl border border-white/10 bg-darkroom-elevated p-1.5 text-white shadow-xl">
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!newAlbumTitle.trim() || creatingAlbum) return;
+                setCreatingAlbum(true);
+                try {
+                  await onCreateAlbumAndAdd(newAlbumTitle);
+                  setNewAlbumTitle("");
                   setAlbumsOpen(false);
-                  onAlbum(a);
-                }}
-                className="block w-full truncate rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10"
+                } finally {
+                  setCreatingAlbum(false);
+                }
+              }}
+              className="mb-1 flex items-center gap-1 border-b border-white/10 pb-1.5"
+            >
+              <input
+                value={newAlbumTitle}
+                onChange={(e) => setNewAlbumTitle(e.target.value)}
+                placeholder={tr("+ 新建相册…", "+ New album…")}
+                className="min-w-0 flex-1 rounded-lg bg-white/10 px-2 py-1 text-xs text-white outline-none placeholder:text-white/45 focus:bg-white/15"
+              />
+              <button
+                type="submit"
+                disabled={!newAlbumTitle.trim() || creatingAlbum}
+                className="rounded-lg bg-white/15 p-1 text-white transition hover:bg-white/25 disabled:opacity-35"
+                title={tr("新建并加入", "Create and add")}
               >
-                {a.title}
+                <Plus className="h-3.5 w-3.5" />
               </button>
-            ))}
+            </form>
+            <div className="mora-scroll max-h-52 overflow-y-auto">
+              {albums.length === 0 && <div className="px-2.5 py-2 text-white/45">{tr("还没有相册", "No albums yet")}</div>}
+              {albums.map((a) => (
+                <button
+                  key={a.id}
+                  onClick={() => {
+                    setAlbumsOpen(false);
+                    onAlbum(a);
+                  }}
+                  className="block w-full truncate rounded-lg px-2.5 py-1.5 text-left transition hover:bg-white/10"
+                >
+                  {a.title}
+                </button>
+              ))}
+            </div>
           </div>
         )}
       </div>
       <button onClick={onFavorite} className={`mora-mutate ${btn}`}>
-        <Heart className="h-3.5 w-3.5" /> {tr("收藏", "Favorite")}
+        <Heart className="h-3.5 w-3.5" /> <span className="hidden sm:inline">{tr("收藏", "Favorite")}</span>
       </button>
-      <span className="shrink-0">{curate}</span>
-      {clipLabel && (
-        <button onClick={onPaste} className={`mora-mutate ${btn} text-[#FFC9A0]`} title={tr("粘贴配方为虚拟副本 (⌘V)", "Paste recipe as Virtual Copies (⌘V)")}>
-          <ClipboardPaste className="h-3.5 w-3.5" /> {clipLabel}
+      <div ref={moreRef} className="mora-mutate relative shrink-0">
+        <button
+          onClick={() => {
+            setMoreOpen((v) => !v);
+            setSubPanel(null);
+          }}
+          className={btn}
+          title={tr("更多操作", "More actions")}
+        >
+          <MoreHorizontal className="h-4 w-4" />
         </button>
-      )}
-      <button onClick={onTrash} className={`mora-mutate ${btn} text-[#FFA7A2]`} title={tr("移入共享回收站 (⌫)", "Move to shared Trash (⌫)")}>
+        {moreOpen && (
+          <div className="mora-popover absolute bottom-full right-0 z-50 mb-2 w-64 space-y-0.5 rounded-xl border border-white/10 bg-darkroom-elevated p-1.5 text-white shadow-xl">
+            <button
+              type="button"
+              onClick={() => setSubPanel((p) => (p === "tags" ? null : "tags"))}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${subPanel === "tags" ? "bg-white/12 text-white" : "hover:bg-white/10"}`}
+            >
+              <Tag className="h-3.5 w-3.5 text-darkroom-warm" />
+              {tr("添加标签", "Add tags")}
+            </button>
+            {subPanel === "tags" && (
+              <form onSubmit={submitTags} className="flex items-center gap-1 px-1.5 pb-1.5 pt-1">
+                <input
+                  autoFocus
+                  value={tagsInput}
+                  onChange={(e) => setTagsInput(e.target.value)}
+                  placeholder={tr("空格或逗号分隔…", "Comma or space separated…")}
+                  className={fieldCls}
+                />
+                <button
+                  type="submit"
+                  disabled={!tagsInput.trim() || working}
+                  className="shrink-0 rounded-lg bg-darkroom-warm px-2.5 py-1 text-xs font-semibold text-darkroom-ink transition hover:bg-darkroom-warm-soft disabled:opacity-40"
+                >
+                  {tr("添加", "Add")}
+                </button>
+              </form>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSubPanel((p) => (p === "time" ? null : "time"))}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${subPanel === "time" ? "bg-white/12 text-white" : "hover:bg-white/10"}`}
+            >
+              <Clock className="h-3.5 w-3.5 text-darkroom-warm" />
+              {tr("批量调整时间", "Shift time")}
+            </button>
+            {subPanel === "time" && (
+              <div className="space-y-1.5 px-1.5 pb-1.5 pt-1">
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      [-60, "-1h"],
+                      [60, "+1h"],
+                      [-1440, "-1d"],
+                      [1440, "+1d"],
+                    ] as const
+                  ).map(([m, label]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      disabled={working}
+                      onClick={() => submitShift(m)}
+                      className="rounded-lg bg-white/10 py-1 text-xs font-medium text-white/90 transition hover:bg-white/20 disabled:opacity-40"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    submitShift(Number(minutesInput));
+                  }}
+                  className="flex items-center gap-1"
+                >
+                  <input
+                    type="number"
+                    value={minutesInput}
+                    onChange={(e) => setMinutesInput(e.target.value)}
+                    placeholder={tr("偏移分钟", "Minutes")}
+                    className={fieldCls}
+                  />
+                  <span className="shrink-0 text-[11px] text-white/50">{tr("分", "min")}</span>
+                  <button
+                    type="submit"
+                    disabled={!minutesInput.trim() || Number(minutesInput) === 0 || working}
+                    className="shrink-0 rounded-lg bg-darkroom-warm px-2.5 py-1 text-xs font-semibold text-darkroom-ink transition hover:bg-darkroom-warm-soft disabled:opacity-40"
+                  >
+                    {tr("应用", "Apply")}
+                  </button>
+                </form>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setSubPanel((p) => (p === "location" ? null : "location"))}
+              className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${subPanel === "location" ? "bg-white/12 text-white" : "hover:bg-white/10"}`}
+            >
+              <MapPin className="h-3.5 w-3.5 text-darkroom-warm" />
+              {tr("批量设置地点", "Set location")}
+            </button>
+            {subPanel === "location" && (
+              <form onSubmit={submitLocation} className="space-y-1.5 px-1.5 pb-1.5 pt-1">
+                <div className="flex gap-1">
+                  <input
+                    autoFocus
+                    value={latInput}
+                    onChange={(e) => onBatchLatChange(e.target.value)}
+                    placeholder={tr("纬度或 lat, lng", "Lat or lat, lng")}
+                    className={fieldCls}
+                  />
+                  <input
+                    value={lngInput}
+                    onChange={(e) => setLngInput(e.target.value)}
+                    placeholder={tr("经度", "Lng")}
+                    className="w-20 rounded-lg border border-white/10 bg-white/10 px-2 py-1 text-xs text-white outline-none placeholder:text-white/45 focus:border-white/30"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={!latInput.trim() || !lngInput.trim() || working}
+                  className="w-full rounded-lg bg-darkroom-warm py-1 text-xs font-semibold text-darkroom-ink transition hover:bg-darkroom-warm-soft disabled:opacity-40"
+                >
+                  {tr("应用位置", "Apply location")}
+                </button>
+              </form>
+            )}
+
+            <div className="mx-1.5 my-1 h-px bg-white/10" />
+
+            <button
+              onClick={() => {
+                setMoreOpen(false);
+                onToggleHide();
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition hover:bg-white/10"
+            >
+              {hiddenView ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+              {hiddenView ? tr("恢复到时间线", "Show in timeline") : tr("从时间线隐藏", "Hide from timeline")}
+            </button>
+            {clipLabel && (
+              <button
+                onClick={() => {
+                  setMoreOpen(false);
+                  onPaste();
+                }}
+                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-darkroom-warm-soft transition hover:bg-white/10"
+              >
+                <ClipboardPaste className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{tr(`粘贴配方：${clipLabel}`, `Paste: ${clipLabel}`)}</span>
+              </button>
+            )}
+            <div className="px-1 pt-1">{curate}</div>
+          </div>
+        )}
+      </div>
+      <button onClick={onTrash} className={`mora-mutate ${btn} text-danger`} title={tr("移入回收站 (⌫)", "Move to Trash (⌫)")}>
         <Trash2 className="h-3.5 w-3.5" />
       </button>
-      <button onClick={onClear} className="ml-0.5 shrink-0 rounded-lg p-1 text-white/50 hover:bg-white/10 hover:text-white" title={tr("取消选择 (Esc)", "Clear selection (Esc)")}>
+      <button onClick={onClear} className="ml-0.5 shrink-0 rounded-lg p-1 text-white/50 transition hover:bg-white/10 hover:text-white" title={tr("取消选择 (Esc)", "Clear selection (Esc)")}>
         <X className="h-4 w-4" />
       </button>
     </div>

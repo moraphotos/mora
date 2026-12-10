@@ -11,10 +11,10 @@ use crate::error::{MoraError, Result};
 use crate::models::{
     API_TOKEN_SCOPES, ApiTokenInfo, LibraryCounts, AiConfigRecord, Album, Asset, AssetDetection, AssetPatch, AuditEntry, BackupFile,
     ClaimJobsRequest, ComputeNode, CurationRun, EntityCluster, FORBIDDEN_PLUGIN_SCOPES, Invite,
-    Job, JobStatus, MergeSuggestion, NewJob, NewReviewProposal, PLUGIN_PROTOCOL_VERSION,
+    Job, JobStatus, MapPoint, MergeSuggestion, NewJob, NewReviewProposal, PLUGIN_PROTOCOL_VERSION,
     PluginManifest, PluginRecord, ProposalStatus, Recipe, RecipeNode, ReviewProposal, ScannedFile,
     SearchFacets, SharedLink, StackDetail, StackLayer, StackStats, SystemStats, TimelineItem,
-    TrashSummary, User, Vault, VaultKind, VaultMember, VaultRole, WebhookEndpoint,
+    TrashSummary, User, Vault, VaultKind, VaultMember, VaultRole, WebhookEndpoint, ALBUM_SORT_ORDERS,
 };
 use crate::stack::{self, COVER_ORDER_SQL, SOURCE_ORDER_SQL, StackInput};
 
@@ -364,6 +364,13 @@ const ASSET_SELECT_COLS: &str = "
     a.trash_expires_at, a.recipe_id, a.aesthetic_score, a.ai_caption_generated
 ";
 
+/// Album row with derived cover and live stack count (see [`MoraDb::row_to_album`]).
+const ALBUM_SELECT: &str = "SELECT al.id, al.vault_id, al.title, al.description,
+    COALESCE(al.cover_asset_id, (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL LIMIT 1)) AS cover_id,
+    (SELECT COUNT(DISTINCT a.stack_id) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
+    al.created_by_user_id, al.created_at, al.updated_at, al.sort_order
+    FROM albums al";
+
 /// `a` is the cover of its stack (among layers sharing its trash state).
 fn cover_clause() -> String {
     format!(
@@ -455,6 +462,9 @@ impl MoraDb {
     fn init_conn(conn: Connection) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -64000;
+             PRAGMA temp_store = MEMORY;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
@@ -494,6 +504,9 @@ impl MoraDb {
             "ALTER TABLE assets ADD COLUMN aesthetic_score REAL",
             "ALTER TABLE assets ADD COLUMN ai_caption_generated INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE asset_detections ADD COLUMN manual_lock INTEGER NOT NULL DEFAULT 0",
+            // v0.6: album sort order + custom (insertion) order
+            "ALTER TABLE albums ADD COLUMN sort_order TEXT NOT NULL DEFAULT 'newest'",
+            "ALTER TABLE album_assets ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -840,6 +853,30 @@ impl MoraDb {
         Ok(rows)
     }
 
+    /// Shared vaults are open to every household member; personal ones only to their members.
+    pub fn user_can_access_vault(&self, user_id: &str, vault_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM vaults v WHERE v.id = ?2 AND (v.kind = 'shared'
+                OR EXISTS(SELECT 1 FROM vault_members m WHERE m.vault_id = v.id AND m.user_id = ?1)))",
+            params![user_id, vault_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn accessible_vault_ids(&self, user_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id FROM vaults WHERE kind = 'shared'
+                OR id IN (SELECT vault_id FROM vault_members WHERE user_id = ?1)
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![user_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     fn row_to_vault(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vault> {
         let kind_str: String = row.get(2)?;
         Ok(Vault {
@@ -916,6 +953,20 @@ impl MoraDb {
             .optional()?
             .ok_or_else(|| MoraError::NotFound(format!("asset {rel_path}")))?;
         Self::get_asset_inner(&conn, &id)
+    }
+
+    /// A live (not trashed) asset in this vault with exactly these bytes.
+    pub fn find_active_asset_by_sha256(&self, vault_id: &str, sha256: &str) -> Result<Option<Asset>> {
+        let conn = self.conn.lock().unwrap();
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM assets WHERE vault_id = ?1 AND sha256 = ?2 AND trashed_at IS NULL
+                 ORDER BY created_at ASC LIMIT 1",
+                params![vault_id, sha256],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map(|id| Self::get_asset_inner(&conn, &id)).transpose()
     }
 
     /// `rel_path -> (file_size, file_mtime_ms)` for change detection during scans.
@@ -1473,6 +1524,52 @@ impl MoraDb {
         Self::hydrate_assets(&conn, rows)
     }
 
+    /// Ultra-light geotagged points for the world map (stack covers only, no EXIF/tags hydration).
+    pub fn list_map_points(&self, vault_id: Option<&str>) -> Result<Vec<MapPoint>> {
+        let conn = self.conn.lock().unwrap();
+        let cover = cover_clause();
+        let vault_clause = if vault_id.is_some() {
+            " AND a.vault_id = ?1"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT a.id, a.stack_id, a.latitude, a.longitude, a.taken_at, a.rel_path, a.camera_model, a.dominant_color, a.vault_id
+             FROM assets a
+             WHERE {cover}
+               AND a.trashed_at IS NULL
+               AND a.is_archived = 0
+               AND a.latitude IS NOT NULL
+               AND a.longitude IS NOT NULL{vault_clause}
+             ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<MapPoint> {
+            let rel: String = r.get(5)?;
+            let filename = rel.rsplit('/').next().unwrap_or(&rel).to_string();
+            Ok(MapPoint {
+                id: r.get(0)?,
+                vault_id: r.get(8)?,
+                stack_id: r.get(1)?,
+                lat: r.get(2)?,
+                lng: r.get(3)?,
+                taken_at: r.get(4)?,
+                trip_folder: stack::trip_folder(&rel),
+                filename,
+                camera_model: r.get(6)?,
+                dominant_color: r.get(7)?,
+            })
+        };
+        let rows = if let Some(vid) = vault_id {
+            stmt.query_map(params![vid], map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map([], map_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        Ok(rows)
+    }
+
     pub fn patch_asset(
         &self,
         asset_id: &str,
@@ -1512,6 +1609,12 @@ impl MoraDb {
             conn.execute(
                 "UPDATE assets SET caption = ?1, ai_caption_generated = 0 WHERE id = ?2",
                 params![caption, asset_id],
+            )?;
+        }
+        if let Some(taken) = patch.taken_at {
+            conn.execute(
+                "UPDATE assets SET taken_at = ?1 WHERE id = ?2",
+                params![taken.map(|t| t.to_rfc3339()), asset_id],
             )?;
         }
         if let (Some(lat), Some(lng)) = (patch.latitude, patch.longitude) {
@@ -1937,9 +2040,10 @@ impl MoraDb {
         detections: &[(String, String, [f64; 4], f64, Vec<f32>)],
     ) -> Result<Vec<AssetDetection>> {
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
         let now = Utc::now().to_rfc3339();
 
-        conn.execute(
+        tx.execute(
             "UPDATE assets SET
                 ocr_text = ?1,
                 dominant_color = COALESCE(?2, dominant_color),
@@ -1958,7 +2062,7 @@ impl MoraDb {
         )?;
 
         if !embedding.is_empty() {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO asset_embeddings (asset_id, model_name, dim, vector_blob, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(asset_id) DO UPDATE SET
@@ -1977,14 +2081,14 @@ impl MoraDb {
         }
 
         // Refresh auto-tags without removing user tags
-        conn.execute(
+        tx.execute(
             "DELETE FROM asset_tags WHERE asset_id = ?1 AND source = 'vision'",
             params![asset_id],
         )?;
-        Self::add_asset_tags_inner(&conn, asset_id, auto_tags, "vision")?;
+        Self::add_asset_tags_inner(&tx, asset_id, auto_tags, "vision")?;
 
         // Replace detections for this asset and assign to existing/new People & Pets clusters
-        conn.execute(
+        tx.execute(
             "DELETE FROM asset_detections WHERE asset_id = ?1",
             params![asset_id],
         )?;
@@ -1992,13 +2096,13 @@ impl MoraDb {
         let mut saved_detections = Vec::new();
         for (kind, label, bbox, conf, det_emb) in detections {
             let det_id = Self::new_id("det");
-            let entity_id = Self::assign_or_create_entity(&conn, kind, label, &det_id, det_emb)?;
+            let entity_id = Self::assign_or_create_entity(&tx, kind, label, &det_id, det_emb)?;
             let blob = if det_emb.is_empty() {
                 None
             } else {
                 Some(f32_slice_to_bytes(det_emb))
             };
-            conn.execute(
+            tx.execute(
                 "INSERT INTO asset_detections (
                     id, asset_id, entity_id, kind, label,
                     bbox_x1, bbox_y1, bbox_x2, bbox_y2, confidence, embedding_blob, created_at
@@ -2022,6 +2126,7 @@ impl MoraDb {
             });
         }
 
+        tx.commit()?;
         Ok(saved_detections)
     }
 
@@ -2070,10 +2175,20 @@ impl MoraDb {
     }
 
     pub fn list_entities(&self, kind_filter: Option<&str>) -> Result<Vec<EntityCluster>> {
+        self.list_entities_filtered(kind_filter, false)
+    }
+
+    pub fn list_entities_filtered(
+        &self,
+        kind_filter: Option<&str>,
+        include_hidden: bool,
+    ) -> Result<Vec<EntityCluster>> {
         let conn = self.conn.lock().unwrap();
-        let where_clause = match kind_filter {
-            Some(_) => "WHERE e.hidden = 0 AND e.kind = ?1",
-            None => "WHERE e.hidden = 0",
+        let where_clause = match (kind_filter.is_some(), include_hidden) {
+            (true, false) => "WHERE e.hidden = 0 AND e.kind = ?1",
+            (false, false) => "WHERE e.hidden = 0",
+            (true, true) => "WHERE e.kind = ?1",
+            (false, true) => "",
         };
         let sql = format!(
             "SELECT e.id, e.kind, e.species, e.name, e.cover_detection_id,
@@ -2138,6 +2253,15 @@ impl MoraDb {
                 params![if h { 1 } else { 0 }, entity_id],
             )?;
         }
+        Ok(())
+    }
+
+    pub fn set_entity_cover(&self, entity_id: &str, cover_detection_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE entities SET cover_detection_id = ?1 WHERE id = ?2",
+            params![cover_detection_id, entity_id],
+        )?;
         Ok(())
     }
 
@@ -2390,27 +2514,54 @@ impl MoraDb {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
             params![id, vault_id, title, description, cover, created_by_user_id, now],
         )?;
-        for aid in initial_asset_ids {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at) VALUES (?1, ?2, ?3)",
-                params![id, aid, now],
-            );
-        }
+        Self::insert_album_assets(conn, &id, initial_asset_ids, &now)?;
         Self::get_album_inner(conn, &id)
+    }
+
+    /// Append to the album's custom order (`position`); already-present assets keep theirs.
+    fn insert_album_assets(
+        conn: &Connection,
+        album_id: &str,
+        asset_ids: &[String],
+        now: &str,
+    ) -> Result<()> {
+        let last: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position), 0) FROM album_assets WHERE album_id = ?1",
+            params![album_id],
+            |r| r.get(0),
+        )?;
+        let mut ins = conn.prepare_cached(
+            "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at, position)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (i, aid) in asset_ids.iter().enumerate() {
+            ins.execute(params![album_id, aid, now, last + 1 + i as i64])?;
+        }
+        Ok(())
     }
 
     pub fn list_albums(&self) -> Result<Vec<Album>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT al.id, al.vault_id, al.title, al.description,
-                    COALESCE(al.cover_asset_id, (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL LIMIT 1)) AS cover_id,
-                    (SELECT COUNT(DISTINCT a.stack_id) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
-                    al.created_by_user_id, al.created_at, al.updated_at
-             FROM albums al
-             ORDER BY al.updated_at DESC, al.title ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{ALBUM_SELECT} ORDER BY al.updated_at DESC, al.title ASC"
+        ))?;
         let rows = stmt
             .query_map([], Self::row_to_album)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Albums holding this asset or any other layer of its stack.
+    pub fn albums_for_asset(&self, asset_id: &str) -> Result<Vec<Album>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "{ALBUM_SELECT} WHERE al.id IN (
+                SELECT aa.album_id FROM album_assets aa JOIN assets b ON b.id = aa.asset_id
+                WHERE b.stack_id = (SELECT stack_id FROM assets WHERE id = ?1))
+             ORDER BY al.title COLLATE NOCASE ASC"
+        ))?;
+        let rows = stmt
+            .query_map(params![asset_id], Self::row_to_album)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2422,11 +2573,7 @@ impl MoraDb {
 
     fn get_album_inner(conn: &Connection, album_id: &str) -> Result<Album> {
         conn.query_row(
-            "SELECT al.id, al.vault_id, al.title, al.description,
-                    COALESCE(al.cover_asset_id, (SELECT aa.asset_id FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL LIMIT 1)) AS cover_id,
-                    (SELECT COUNT(DISTINCT a.stack_id) FROM album_assets aa JOIN assets a ON a.id = aa.asset_id WHERE aa.album_id = al.id AND a.trashed_at IS NULL) AS cnt,
-                    al.created_by_user_id, al.created_at, al.updated_at
-             FROM albums al WHERE al.id = ?1",
+            &format!("{ALBUM_SELECT} WHERE al.id = ?1"),
             params![album_id],
             Self::row_to_album,
         )
@@ -2445,18 +2592,14 @@ impl MoraDb {
             created_by_user_id: r.get(6)?,
             created_at: Self::parse_ts(&r.get::<_, String>(7)?),
             updated_at: Self::parse_ts(&r.get::<_, String>(8)?),
+            sort_order: r.get(9)?,
         })
     }
 
     pub fn add_assets_to_album(&self, album_id: &str, asset_ids: &[String]) -> Result<Album> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
-        for aid in asset_ids {
-            conn.execute(
-                "INSERT OR IGNORE INTO album_assets (album_id, asset_id, added_at) VALUES (?1, ?2, ?3)",
-                params![album_id, aid, now],
-            )?;
-        }
+        Self::insert_album_assets(&conn, album_id, asset_ids, &now)?;
         conn.execute(
             "UPDATE albums SET updated_at = ?1 WHERE id = ?2",
             params![now, album_id],
@@ -2464,11 +2607,72 @@ impl MoraDb {
         Self::get_album_inner(&conn, album_id)
     }
 
+    /// Remove the whole stack (RAW + JPEG + edits) so no other layer keeps it in the album.
     pub fn remove_asset_from_album(&self, album_id: &str, asset_id: &str) -> Result<Album> {
+        self.remove_assets_from_album(album_id, &[asset_id.to_string()])?;
+        self.get_album(album_id)
+    }
+
+    /// Stack-aware batch removal in one transaction. Returns removed `album_assets` rows.
+    pub fn remove_assets_from_album(&self, album_id: &str, asset_ids: &[String]) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        Self::get_album_inner(&conn, album_id)?;
+        let tx = conn.transaction()?;
+        let mut removed = 0;
+        {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM album_assets WHERE album_id = ?1 AND (asset_id = ?2 OR asset_id IN (
+                    SELECT id FROM assets WHERE stack_id = (SELECT stack_id FROM assets WHERE id = ?2)))",
+            )?;
+            for aid in asset_ids {
+                removed += del.execute(params![album_id, aid])?;
+            }
+        }
+        tx.execute(
+            "UPDATE albums SET updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), album_id],
+        )?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Partial update; `cover_asset_id: Some(None)` clears the explicit cover.
+    pub fn update_album(
+        &self,
+        album_id: &str,
+        title: Option<String>,
+        description: Option<String>,
+        cover_asset_id: Option<Option<String>>,
+        sort_order: Option<String>,
+    ) -> Result<Album> {
+        if let Some(s) = &sort_order
+            && !ALBUM_SORT_ORDERS.contains(&s.as_str())
+        {
+            return Err(MoraError::BadRequest(format!(
+                "sort_order must be one of {}",
+                ALBUM_SORT_ORDERS.join(", ")
+            )));
+        }
         let conn = self.conn.lock().unwrap();
+        Self::get_album_inner(&conn, album_id)?;
+        let set_cover = cover_asset_id.is_some();
         conn.execute(
-            "DELETE FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
-            params![album_id, asset_id],
+            "UPDATE albums SET
+                title = COALESCE(?2, title),
+                description = COALESCE(?3, description),
+                cover_asset_id = CASE WHEN ?4 THEN ?5 ELSE cover_asset_id END,
+                sort_order = COALESCE(?6, sort_order),
+                updated_at = ?7
+             WHERE id = ?1",
+            params![
+                album_id,
+                title,
+                description,
+                set_cover,
+                cover_asset_id.flatten(),
+                sort_order,
+                Utc::now().to_rfc3339()
+            ],
         )?;
         Self::get_album_inner(&conn, album_id)
     }
@@ -2479,17 +2683,31 @@ impl MoraDb {
         Ok(())
     }
 
-    /// Album contents as stack covers (a stack is in the album if any layer is).
+    /// Album contents as stack covers (a stack is in the album if any layer is),
+    /// ordered by the album's `sort_order`.
     pub fn list_album_assets(&self, album_id: &str) -> Result<Vec<Asset>> {
         let conn = self.conn.lock().unwrap();
+        let sort: String = conn
+            .query_row(
+                "SELECT sort_order FROM albums WHERE id = ?1",
+                params![album_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let order = match sort.as_str() {
+            "oldest" => "COALESCE(a.taken_at, a.created_at) ASC, a.rel_path ASC",
+            "custom" => "s.position ASC, COALESCE(a.taken_at, a.created_at) DESC",
+            _ => "COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC",
+        };
         let sql = format!(
             "SELECT {ASSET_SELECT_COLS}
              FROM assets a
-             WHERE a.trashed_at IS NULL AND a.stack_id IN (
-                SELECT b.stack_id FROM album_assets aa JOIN assets b ON b.id = aa.asset_id
-                WHERE aa.album_id = ?1)
-               AND {}
-             ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC",
+             JOIN (SELECT b.stack_id, MIN(aa.position) AS position
+                   FROM album_assets aa JOIN assets b ON b.id = aa.asset_id
+                   WHERE aa.album_id = ?1 GROUP BY b.stack_id) s ON s.stack_id = a.stack_id
+             WHERE a.trashed_at IS NULL AND {}
+             ORDER BY {order}",
             cover_clause()
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -5122,6 +5340,130 @@ mod tests {
     fn photo(db: &MoraDb, vault: &str, owner: &str, path: &str) -> Asset {
         db.insert_asset(vault, owner, path, "image/jpeg", None, None, None, None)
             .unwrap()
+    }
+
+    #[test]
+    fn album_removal_takes_the_whole_stack_and_sort_order_applies() {
+        let db = MoraDb::open_in_memory().unwrap();
+        let owner = db.create_user_with_role("o@x", "Owner", "owner").unwrap();
+        let v = db
+            .create_vault("Family", VaultKind::Shared, &owner.id, None, false)
+            .unwrap();
+        let raw = photo(&db, &v.id, &owner.id, "Albums/2024NZ/L1000310.DNG");
+        let jpg = photo(&db, &v.id, &owner.id, "Albums/2024NZ/L1000310.JPG");
+        let (raw, jpg) = (db.get_asset(&raw.id).unwrap(), db.get_asset(&jpg.id).unwrap());
+        assert_eq!(raw.stack_id, jpg.stack_id);
+        let at = |s: &str| Some(DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc));
+        let dated = |path: &str, t: &str| {
+            db.insert_asset(&v.id, &owner.id, path, "image/jpeg", None, None, None, at(t))
+                .unwrap()
+        };
+        let early = dated("Albums/2024NZ/A.JPG", "2020-01-01T00:00:00Z");
+        let late = dated("Albums/2024NZ/B.JPG", "2023-01-01T00:00:00Z");
+        let album = db
+            .create_album(
+                "Trip",
+                "",
+                Some(v.id.clone()),
+                &owner.id,
+                &[late.id.clone(), raw.id.clone(), jpg.id.clone(), early.id.clone()],
+            )
+            .unwrap();
+        assert_eq!((album.asset_count, album.sort_order.as_str()), (3, "newest"));
+        let order = || -> Vec<String> {
+            db.list_album_assets(&album.id)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.stack_id)
+                .collect()
+        };
+        let stack = raw.stack_id.clone();
+        let (e, l) = (early.stack_id.clone(), late.stack_id.clone());
+        // Undated stack falls back to created_at (now) -> newest.
+        assert_eq!(order(), [stack.clone(), l.clone(), e.clone()]);
+        db.update_album(&album.id, None, None, None, Some("oldest".into()))
+            .unwrap();
+        assert_eq!(order(), [e.clone(), l.clone(), stack.clone()]);
+        let updated = db
+            .update_album(
+                &album.id,
+                Some("Kyoto".into()),
+                Some("Autumn".into()),
+                Some(Some(early.id.clone())),
+                Some("custom".into()),
+            )
+            .unwrap();
+        assert_eq!(updated.title, "Kyoto");
+        assert_eq!(updated.description, "Autumn");
+        assert_eq!(updated.cover_asset_id.as_deref(), Some(early.id.as_str()));
+        assert_eq!(updated.sort_order, "custom");
+        assert_eq!(order(), [l.clone(), stack.clone(), e.clone()]);
+        assert!(matches!(
+            db.update_album(&album.id, None, None, None, Some("random".into())),
+            Err(MoraError::BadRequest(_))
+        ));
+        // Title-only update leaves the rest alone.
+        let t = db
+            .update_album(&album.id, Some("Kyoto 2".into()), None, None, None)
+            .unwrap();
+        assert_eq!((t.description.as_str(), t.sort_order.as_str()), ("Autumn", "custom"));
+
+        let other = db
+            .create_album("Best", "", None, &owner.id, std::slice::from_ref(&jpg.id))
+            .unwrap();
+        let titles = |id: &str| -> Vec<String> {
+            db.albums_for_asset(id).unwrap().into_iter().map(|a| a.title).collect()
+        };
+        assert_eq!(titles(&raw.id), ["Best", "Kyoto 2"]);
+
+        // Removing the visible cover (camera JPEG) must not leave the RAW keeping the stack in.
+        let after = db.remove_asset_from_album(&album.id, &jpg.id).unwrap();
+        assert_eq!(after.asset_count, 2);
+        assert!(!order().contains(&stack));
+        assert_eq!(titles(&raw.id), ["Best"]);
+        assert_eq!(
+            db.remove_assets_from_album(&other.id, std::slice::from_ref(&raw.id))
+                .unwrap(),
+            1
+        );
+        assert!(titles(&raw.id).is_empty());
+        assert_eq!(
+            db.remove_assets_from_album(&album.id, &[early.id.clone(), late.id.clone()])
+                .unwrap(),
+            2
+        );
+        assert_eq!(db.get_album(&album.id).unwrap().asset_count, 0);
+    }
+
+    #[test]
+    fn personal_vaults_are_private_and_sha256_lookup_skips_trash() {
+        let db = MoraDb::open_in_memory().unwrap();
+        let a = db.create_user_with_role("a@x", "A", "owner").unwrap();
+        let b = db.create_user("b@x", "B").unwrap();
+        let shared = db
+            .create_vault("Family", VaultKind::Shared, &a.id, None, false)
+            .unwrap();
+        let a_own = db
+            .create_vault("A only", VaultKind::Personal, &a.id, None, false)
+            .unwrap();
+        let b_own = db
+            .create_vault("B only", VaultKind::Personal, &b.id, None, false)
+            .unwrap();
+        assert_eq!(db.accessible_vault_ids(&b.id).unwrap(), [shared.id.clone(), b_own.id.clone()]);
+        assert!(db.user_can_access_vault(&b.id, &shared.id).unwrap());
+        assert!(!db.user_can_access_vault(&b.id, &a_own.id).unwrap());
+        assert!(db.user_can_access_vault(&a.id, &a_own.id).unwrap());
+        assert!(!db.user_can_access_vault(&a.id, "vlt_missing").unwrap());
+
+        let asset = db
+            .insert_asset(&shared.id, &a.id, "Uploads/x.jpg", "image/jpeg", Some("abc".into()), None, None, None)
+            .unwrap();
+        let found = db.find_active_asset_by_sha256(&shared.id, "abc").unwrap();
+        assert_eq!(found.map(|f| f.id), Some(asset.id.clone()));
+        assert!(db.find_active_asset_by_sha256(&a_own.id, "abc").unwrap().is_none());
+        db.trash_assets(std::slice::from_ref(&asset.id), &a.id, "stack", None)
+            .unwrap();
+        assert!(db.find_active_asset_by_sha256(&shared.id, "abc").unwrap().is_none());
     }
 
     #[test]

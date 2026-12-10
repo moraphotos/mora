@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub const PLUGIN_PROTOCOL_VERSION: &str = "1.0";
@@ -213,6 +213,21 @@ pub struct TimelineItem {
     pub original_filename: String,
 }
 
+/// Ultra-light geotagged stack cover row for the world map (~90 KB gzipped for 10k photos).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapPoint {
+    pub id: String,
+    pub vault_id: String,
+    pub stack_id: String,
+    pub lat: f64,
+    pub lng: f64,
+    pub taken_at: Option<String>,
+    pub trip_folder: String,
+    pub filename: String,
+    pub camera_model: Option<String>,
+    pub dominant_color: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StackLayer {
     #[serde(flatten)]
@@ -256,6 +271,28 @@ pub struct AssetPatch {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub tags: Option<Vec<String>>,
+    /// Absent: unchanged; `null`: cleared; RFC 3339 timestamp: set.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub taken_at: Option<Option<DateTime<Utc>>>,
+}
+
+/// Distinguish an absent field (`None`) from an explicit `null` (`Some(None)`).
+pub fn double_option<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+pub const ALBUM_SORT_ORDERS: &[&str] = &["newest", "oldest", "custom"];
+
+fn default_newest() -> String {
+    "newest".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +306,9 @@ pub struct Album {
     pub created_by_user_id: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `newest` | `oldest` | `custom` (order added)
+    #[serde(default = "default_newest")]
+    pub sort_order: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

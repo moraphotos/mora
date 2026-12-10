@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
-use crate::auth::Actor;
+use crate::auth::{Actor, Reader};
 use crate::{ApiError, ApiResult, AppState, media};
 
 #[derive(Deserialize)]
@@ -31,9 +31,11 @@ fn default_filter() -> String {
 
 pub async fn vault_timeline(
     State(state): State<AppState>,
+    reader: Reader,
     Path(vault_id): Path<String>,
     Query(q): Query<TimelineQuery>,
 ) -> ApiResult<Vec<TimelineItem>> {
+    reader.check_vault(&state.db, &vault_id)?;
     let db = state.db.clone();
     let items = tokio::task::spawn_blocking(move || db.vault_timeline(&vault_id, &q.filter))
         .await
@@ -43,9 +45,14 @@ pub async fn vault_timeline(
 
 pub async fn get_stack(
     State(state): State<AppState>,
+    reader: Reader,
     Path(stack_id): Path<String>,
 ) -> ApiResult<StackDetail> {
-    Ok(Json(state.db.get_stack(&stack_id)?))
+    let stack = state.db.get_stack(&stack_id)?;
+    if let Some(layer) = stack.layers.first() {
+        reader.check_vault(&state.db, &layer.asset.vault_id)?;
+    }
+    Ok(Json(stack))
 }
 
 #[derive(Deserialize)]
@@ -107,11 +114,14 @@ pub async fn create_virtual_copy(
 /// Original bytes (or cached fast-start H.264 web proxy for videos) with HTTP Range support (`206`, `Accept-Ranges`, `Content-Range`).
 pub async fn stream_asset(
     State(state): State<AppState>,
+    reader: Reader,
     Path(asset_id): Path<String>,
     req: Request,
 ) -> Result<Response, ApiError> {
     let _interactive = state.interactive_guard();
-    let asset = state.db.physical_asset(&state.db.get_asset(&asset_id)?)?;
+    let asset = state.db.get_asset(&asset_id)?;
+    reader.check_vault(&state.db, &asset.vault_id)?;
+    let asset = state.db.physical_asset(&asset)?;
     let query = req.uri().query().unwrap_or("");
     let want_original = query.split('&').any(|kv| kv == "original=1" || kv == "original=true");
     let want_transcode = query.split('&').any(|kv| kv == "transcode=1" || kv == "transcode=true");
