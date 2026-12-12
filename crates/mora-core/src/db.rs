@@ -18,7 +18,16 @@ use crate::models::{
 };
 use crate::stack::{self, COVER_ORDER_SQL, SOURCE_ORDER_SQL, StackInput};
 
+mod albums;
+mod discovery;
+mod duplicates;
+mod places;
 mod search;
+
+/// Vision detector tuple (kind, label, bounding box, confidence, embedding).
+pub type VisionDetection = (String, String, [f64; 4], f64, Vec<f32>);
+
+type FolderAlbums = HashMap<(String, String), Vec<String>>;
 
 pub const TRASH_RETENTION_DAYS: i64 = 30;
 pub const SYSTEM_ACTOR: &str = "system";
@@ -363,7 +372,8 @@ const ASSET_SELECT_COLS: &str = "
     a.trash_reason, a.created_at,
     (a.recipe_id IS NOT NULL OR EXISTS(SELECT 1 FROM recipes r WHERE r.asset_id = a.id AND r.is_active = 1)) AS has_recipe,
     a.stack_id, a.stack_role, a.stack_pinned, a.file_size, a.file_mtime_ms, a.duration_ms,
-    a.trash_expires_at, a.recipe_id, a.aesthetic_score, a.ai_caption_generated
+    a.trash_expires_at, a.recipe_id, a.aesthetic_score, a.ai_caption_generated,
+    a.place_city, a.place_country, a.place_country_code, a.place_name, a.place_name_zh
 ";
 
 /// Album row with derived cover and live stack count (see [`MoraDb::row_to_album`]).
@@ -443,6 +453,19 @@ impl MoraDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        // Old demo snapshots are immutable. Project the new nullable fields
+        // through a connection-local view without changing the underlying file.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('assets') WHERE name='place_name')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            conn.execute_batch(
+                "CREATE TEMP VIEW assets AS SELECT *,
+                NULL AS place_city, NULL AS place_country, NULL AS place_country_code,
+                NULL AS place_name, NULL AS place_name_zh FROM main.assets",
+            )?;
+        }
         Ok(Self::with_search_cache(conn))
     }
 
@@ -505,6 +528,11 @@ impl MoraDb {
             "ALTER TABLE assets ADD COLUMN aesthetic_score REAL",
             "ALTER TABLE assets ADD COLUMN ai_caption_generated INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE asset_detections ADD COLUMN manual_lock INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE assets ADD COLUMN place_city TEXT",
+            "ALTER TABLE assets ADD COLUMN place_country TEXT",
+            "ALTER TABLE assets ADD COLUMN place_country_code TEXT",
+            "ALTER TABLE assets ADD COLUMN place_name TEXT",
+            "ALTER TABLE assets ADD COLUMN place_name_zh TEXT",
             // v0.6: album sort order + custom (insertion) order
             "ALTER TABLE albums ADD COLUMN sort_order TEXT NOT NULL DEFAULT 'newest'",
             "ALTER TABLE album_assets ADD COLUMN position INTEGER NOT NULL DEFAULT 0",
@@ -992,6 +1020,26 @@ impl MoraDb {
         actor_user_id: &str,
         files: &[ScannedFile],
     ) -> Result<(usize, usize)> {
+        let (added, updated, _) = self.upsert_scanned_with_ids(vault_id, actor_user_id, files)?;
+        Ok((added, updated))
+    }
+
+    /// Also return the image ids actually inserted, even when scans overlap.
+    pub fn upsert_scanned_with_ids(
+        &self,
+        vault_id: &str,
+        actor_user_id: &str,
+        files: &[ScannedFile],
+    ) -> Result<(usize, usize, Vec<String>)> {
+        let places: Vec<_> = files
+            .iter()
+            .map(|f| {
+                f.latitude
+                    .zip(f.longitude)
+                    .map(|(y, x)| ((y, x), crate::geo::lookup_place(y, x)))
+            })
+            .collect();
+        let mut image_ids = Vec::new();
         let mut conn = self.conn.lock().unwrap();
         let role =
             Self::get_member_role_inner(&conn, vault_id, actor_user_id)?.ok_or_else(|| {
@@ -1005,7 +1053,7 @@ impl MoraDb {
         let tx = conn.transaction()?;
         let now = Utc::now().to_rfc3339();
         let (mut added, mut updated) = (0, 0);
-        for f in files {
+        for (f, location) in files.iter().zip(places) {
             let exif = serde_json::to_string(&f.exif)?;
             let taken = f.taken_at.map(|t| t.to_rfc3339());
             let existing: Option<String> = tx
@@ -1082,17 +1130,45 @@ impl MoraDb {
                     ],
                 )?;
                 added += 1;
+                if f.media_type == "image" {
+                    image_ids.push(id.clone());
+                }
                 id
             };
+            if let Some((gps, place)) = location {
+                Self::write_location(&tx, &id, Some(gps), place.as_ref())?;
+            }
             Self::sync_asset_fts(&tx, &id)?;
         }
         tx.commit()?;
-        Ok((added, updated))
+        Ok((added, updated, image_ids))
     }
 
     // -----------------------------------------------------------------------
     // Stacks (RAW + camera + edits + virtual copies)
     // -----------------------------------------------------------------------
+
+    /// Preserve scan report statistics without recomputing or writing stacks.
+    pub fn scan_stats(&self, vault_id: &str) -> Result<(StackStats, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let stats = conn.query_row(
+            "SELECT COALESCE(SUM(n),0), COUNT(*), COUNT(*) FILTER(WHERE n>1),
+                    COUNT(*) FILTER(WHERE n=1 AND role='edit')
+             FROM (SELECT COUNT(*) n, MIN(stack_role) role FROM assets
+                   WHERE vault_id=?1 AND stack_role!='recipe' GROUP BY stack_id)",
+            [vault_id],
+            |r| {
+                Ok(StackStats {
+                    total_files: r.get(0)?,
+                    total_stacks: r.get(1)?,
+                    multi_layer_stacks: r.get(2)?,
+                    edit_orphans: r.get(3)?,
+                })
+            },
+        )?;
+        // ScanReport.albums has always counted trip groups across all vaults.
+        Ok((stats, Self::folder_album_groups(&conn)?.len()))
+    }
 
     /// Re-derive roles + stack ids for every physical file in a vault.
     pub fn restack_vault(&self, vault_id: &str) -> Result<StackStats> {
@@ -1146,9 +1222,10 @@ impl MoraDb {
         }
         // Virtual copies follow their source layer
         tx.execute(
-            "UPDATE assets SET stack_id = COALESCE((SELECT s.stack_id FROM recipes r
-                 JOIN assets s ON s.id = r.asset_id WHERE r.id = assets.recipe_id), stack_id)
-             WHERE vault_id = ?1 AND stack_role = 'recipe' AND recipe_id IS NOT NULL",
+            "UPDATE assets SET stack_id = s.stack_id FROM recipes r
+             JOIN assets s ON s.id = r.asset_id
+             WHERE assets.vault_id = ?1 AND assets.stack_role = 'recipe'
+               AND r.id = assets.recipe_id AND assets.stack_id != s.stack_id",
             params![vault_id],
         )?;
         tx.commit()?;
@@ -1346,9 +1423,11 @@ impl MoraDb {
             "INSERT INTO assets (
                 id, vault_id, uploaded_by_user_id, rel_path, sha256, mime_type, media_type,
                 width, height, camera_make, camera_model, exif_json, latitude, longitude,
+                place_city, place_country, place_country_code, place_name, place_name_zh,
                 taken_at, created_at, stack_id, stack_role, recipe_id, caption
              ) SELECT ?1, vault_id, ?2, rel_path || '#vc-' || ?1, NULL, mime_type, media_type,
                       width, height, camera_make, camera_model, exif_json, latitude, longitude,
+                      place_city, place_country, place_country_code, place_name, place_name_zh,
                       taken_at, ?3, stack_id, 'recipe', ?4, ?5
                FROM assets WHERE id = ?6",
             params![id, actor_user_id, now, recipe_id, name, source.id],
@@ -1398,7 +1477,7 @@ impl MoraDb {
                     COALESCE(a.taken_at, a.created_at), a.width, a.height, a.dominant_color,
                     a.camera_model, (a.latitude IS NOT NULL AND a.longitude IS NOT NULL),
                     (a.recipe_id IS NOT NULL OR EXISTS(SELECT 1 FROM recipes r WHERE r.asset_id = a.id AND r.is_active = 1)),
-                    a.is_favorite, a.rel_path, a.trashed_at IS NULL
+                    a.is_favorite, a.rel_path, a.trashed_at IS NULL, a.place_name, a.place_name_zh
              FROM assets a
              WHERE a.vault_id = ?1 AND {where_filter} AND {}
              ORDER BY COALESCE(a.taken_at, a.created_at) DESC, a.stack_id ASC",
@@ -1417,6 +1496,8 @@ impl MoraDb {
                     .copied()
                     .unwrap_or((1, role == "negative", role == "edit", false));
                 Ok(TimelineItem {
+                    place_name: r.get(15)?,
+                    place_name_zh: r.get(16)?,
                     id: r.get(0)?,
                     stack_count: count,
                     has_raw: raw,
@@ -1546,7 +1627,7 @@ impl MoraDb {
             ""
         };
         let sql = format!(
-            "SELECT a.id, a.stack_id, a.latitude, a.longitude, a.taken_at, a.rel_path, a.camera_model, a.dominant_color, a.vault_id
+            "SELECT a.id, a.stack_id, a.latitude, a.longitude, a.taken_at, a.rel_path, a.camera_model, a.dominant_color, a.vault_id, a.place_name, a.place_name_zh
              FROM assets a
              WHERE {cover}
                AND a.trashed_at IS NULL
@@ -1560,6 +1641,8 @@ impl MoraDb {
             let rel: String = r.get(5)?;
             let filename = rel.rsplit('/').next().unwrap_or(&rel).to_string();
             Ok(MapPoint {
+                place_name: r.get(9)?,
+                place_name_zh: r.get(10)?,
                 id: r.get(0)?,
                 vault_id: r.get(8)?,
                 stack_id: r.get(1)?,
@@ -1629,11 +1712,13 @@ impl MoraDb {
                 params![taken.map(|t| t.to_rfc3339()), asset_id],
             )?;
         }
-        if let (Some(lat), Some(lng)) = (patch.latitude, patch.longitude) {
-            conn.execute(
-                "UPDATE assets SET latitude = ?1, longitude = ?2 WHERE id = ?3",
-                params![lat, lng, asset_id],
-            )?;
+        if patch.clear_location || patch.latitude.zip(patch.longitude).is_some() {
+            let gps = patch
+                .latitude
+                .zip(patch.longitude)
+                .filter(|_| !patch.clear_location);
+            let place = gps.and_then(|(y, x)| crate::geo::lookup_place(y, x));
+            Self::write_location(&conn, asset_id, gps, place.as_ref())?;
         }
         if let Some(tags) = patch.tags {
             conn.execute(
@@ -1697,6 +1782,11 @@ impl MoraDb {
             camera_make: row.get(9)?,
             camera_model: row.get(10)?,
             exif,
+            place_city: row.get(39)?,
+            place_country: row.get(40)?,
+            place_country_code: row.get(41)?,
+            place_name: row.get(42)?,
+            place_name_zh: row.get(43)?,
             latitude: row.get(12)?,
             longitude: row.get(13)?,
             is_favorite: row.get::<_, i64>(14)? != 0,
@@ -2049,7 +2139,7 @@ impl MoraDb {
         quality_score: Option<f64>,
         is_blurry: bool,
         auto_tags: &[String],
-        detections: &[(String, String, [f64; 4], f64, Vec<f32>)],
+        detections: &[VisionDetection],
     ) -> Result<Vec<AssetDetection>> {
         let conn = self.conn.lock().unwrap();
         let tx = conn.unchecked_transaction()?;
@@ -2382,6 +2472,7 @@ impl MoraDb {
             "SELECT id FROM assets
              WHERE trashed_at IS NULL AND (
                 rel_path LIKE ?1 OR caption LIKE ?1 OR ocr_text LIKE ?1 OR camera_model LIKE ?1
+                OR place_city LIKE ?1 OR place_country LIKE ?1 OR place_name LIKE ?1 OR place_name_zh LIKE ?1
              )
              UNION ALL
              SELECT t.asset_id FROM asset_tags t JOIN assets a ON a.id = t.asset_id
@@ -2394,6 +2485,23 @@ impl MoraDb {
         )?;
         for row in stmt.query_map(params![like], |r| r.get::<_, String>(0))? {
             ids.insert(row?);
+        }
+        // LIKE only folds ASCII. For cased non-ASCII input, also compare
+        // the two complete labels in Rust (e.g. ålesund against Ålesund).
+        if trimmed.chars().any(|c| !c.is_ascii() && (c.is_lowercase() || c.is_uppercase())) {
+            let needle = trimmed.to_lowercase();
+            let mut labels = conn.prepare(
+                "SELECT id, place_name, place_name_zh FROM assets
+                 WHERE trashed_at IS NULL AND place_name IS NOT NULL",
+            )?;
+            let mut rows = labels.query([])?;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(1)?.to_lowercase().contains(&needle)
+                    || row.get::<_, Option<String>>(2)?.is_some_and(|s| s.to_lowercase().contains(&needle))
+                {
+                    ids.insert(row.get(0)?);
+                }
+            }
         }
         Ok(ids)
     }
@@ -2686,11 +2794,7 @@ impl MoraDb {
             )
             .optional()?
             .unwrap_or_default();
-        let order = match sort.as_str() {
-            "oldest" => "COALESCE(a.taken_at, a.created_at) ASC, a.rel_path ASC",
-            "custom" => "s.position ASC, COALESCE(a.taken_at, a.created_at) DESC",
-            _ => "COALESCE(a.taken_at, a.created_at) DESC, a.rel_path ASC",
-        };
+        let order = albums::album_order(&sort);
         let sql = format!(
             "SELECT {ASSET_SELECT_COLS}
              FROM assets a
@@ -2708,16 +2812,8 @@ impl MoraDb {
         Self::hydrate_assets(&conn, rows)
     }
 
-    /// Group assets by trip folder (`Albums/2024NZ` + `Edited_JPG/2024NZ` -> `2024NZ`).
-    pub fn sync_folder_albums(&self, actor_user_id: &str) -> Result<Vec<Album>> {
-        let conn = self.conn.lock().unwrap();
-        // Drop bucket-named albums created by pre-v0.4 top-folder grouping
-        conn.execute(
-            "DELETE FROM albums WHERE title IN ('Albums', 'Edited_JPG')
-               AND description = 'Auto-organized from vault folder'",
-            [],
-        )?;
-        let mut groups: HashMap<(String, String), Vec<String>> = HashMap::new();
+    fn folder_album_groups(conn: &Connection) -> Result<FolderAlbums> {
+        let mut groups = FolderAlbums::new();
         {
             let mut stmt = conn.prepare(
                 "SELECT id, vault_id, rel_path FROM assets
@@ -2737,7 +2833,19 @@ impl MoraDb {
                 }
             }
         }
+        Ok(groups)
+    }
 
+    /// Group assets by trip folder (`Albums/2024NZ` + `Edited_JPG/2024NZ` -> `2024NZ`).
+    pub fn sync_folder_albums(&self, actor_user_id: &str) -> Result<Vec<Album>> {
+        let conn = self.conn.lock().unwrap();
+        // Drop bucket-named albums created by pre-v0.4 top-folder grouping
+        conn.execute(
+            "DELETE FROM albums WHERE title IN ('Albums', 'Edited_JPG')
+               AND description = 'Auto-organized from vault folder'",
+            [],
+        )?;
+        let groups = Self::folder_album_groups(&conn)?;
         let now = Utc::now().to_rfc3339();
         let tx = conn.unchecked_transaction()?;
         let mut created_or_updated = Vec::new();

@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 import { Copy, Images, MapPin, Pencil, Star, Tag } from "lucide-react";
 import { Album, Asset, AssetDetection, formatCamera } from "../types";
-import { api, formatBytes } from "../api";
+import { api, formatBytes, formatPlace } from "../api";
 import { useI18n } from "../i18n";
 
 interface Props {
   asset: Asset;
   albums: Album[];
   onPatch: (patch: Record<string, unknown>, message?: string) => Promise<void>;
+  onJumpToPlace: (place: string) => void;
   onJumpToEntity: (entityId: string) => void;
   onJumpToAlbum?: (albumId: string) => void;
   onToast: (msg: string) => void;
@@ -27,8 +28,9 @@ function toLocalDatetimeInput(iso: string | null): string {
 }
 
 /** Photo details inside the lightbox's dark drawer. */
-export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onJumpToAlbum, onToast, detectionsKey }: Props) {
-  const { tr, locale } = useI18n();
+export function AssetInfoPanel({ asset, albums, onPatch, onJumpToPlace, onJumpToEntity, onJumpToAlbum, onToast, detectionsKey }: Props) {
+  const { tr, locale, lang } = useI18n();
+  const place = formatPlace(asset, lang);
   const [caption, setCaption] = useState(asset.caption);
   const [newTag, setNewTag] = useState("");
   const [albumId, setAlbumId] = useState("");
@@ -197,22 +199,30 @@ export function AssetInfoPanel({ asset, albums, onPatch, onJumpToEntity, onJumpT
           </div>
         </div>
       ) : (
-        <span className="inline-flex items-center gap-1.5">
-          {asset.latitude !== null && asset.longitude !== null ? (
-            <span className="inline-flex items-center gap-1 tabular-nums">
-              <MapPin className="h-3 w-3 text-darkroom-warm" />
-              {asset.latitude.toFixed(4)}, {asset.longitude.toFixed(4)}
-            </span>
-          ) : (
-            "—"
+        <span className="inline-flex min-w-0 flex-col items-end gap-1">
+          {place && (
+            <button className="text-right text-xs font-medium text-darkroom-warm-soft hover:underline"
+              title={tr("在探索中搜索此地点", "Search for this place in Explore")} onClick={() => onJumpToPlace(place)}>
+              {place}
+            </button>
           )}
-          <button
-            onClick={() => setEditingGps(true)}
-            title={tr("编辑位置", "Edit location")}
-            className="mora-mutate rounded-lg p-0.5 text-white/40 transition hover:bg-white/10 hover:text-white"
-          >
-            <Pencil className="h-3 w-3" />
-          </button>
+          <span className="inline-flex items-center gap-1.5">
+            {asset.latitude !== null && asset.longitude !== null ? (
+              <span className="inline-flex items-center gap-1 tabular-nums">
+                <MapPin className="h-3 w-3 text-darkroom-warm" />
+                {asset.latitude.toFixed(4)}, {asset.longitude.toFixed(4)}
+              </span>
+            ) : (
+              "—"
+            )}
+            <button
+              onClick={() => setEditingGps(true)}
+              title={tr("编辑位置", "Edit location")}
+              className="mora-mutate rounded-lg p-0.5 text-white/40 transition hover:bg-white/10 hover:text-white"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+          </span>
         </span>
       ),
     ],

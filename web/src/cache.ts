@@ -7,11 +7,11 @@
  */
 
 import { api, media } from "./api";
-import { Asset, StackDetail } from "./types";
+import { Asset, PlaceNames, StackDetail } from "./types";
 
 /* ------------------------------------------------------------------ types */
 
-export interface MapPoint {
+export interface MapPoint extends PlaceNames {
   id: string;
   stack_id: string;
   lat: number;

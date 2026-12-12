@@ -1,5 +1,6 @@
 pub mod db;
 pub mod error;
+pub mod geo;
 pub mod models;
 pub mod stack;
 

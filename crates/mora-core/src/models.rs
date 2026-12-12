@@ -122,6 +122,11 @@ pub struct Asset {
     pub exif: Value,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
+    pub place_city: Option<String>,
+    pub place_country: Option<String>,
+    pub place_country_code: Option<String>,
+    pub place_name: Option<String>,
+    pub place_name_zh: Option<String>,
     pub is_favorite: bool,
     pub is_archived: bool,
     pub rating: i64,
@@ -193,6 +198,8 @@ pub struct StackStats {
 /// Ultra-light timeline row (one per stack cover).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimelineItem {
+    pub place_name: Option<String>,
+    pub place_name_zh: Option<String>,
     pub id: String,
     pub stack_id: String,
     pub stack_count: i64,
@@ -216,6 +223,8 @@ pub struct TimelineItem {
 /// Ultra-light geotagged stack cover row for the world map (~90 KB gzipped for 10k photos).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapPoint {
+    pub place_name: Option<String>,
+    pub place_name_zh: Option<String>,
     pub id: String,
     pub vault_id: String,
     pub stack_id: String,
@@ -264,11 +273,15 @@ pub struct Invite {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssetPatch {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_location: bool,
     pub is_favorite: Option<bool>,
     pub is_archived: Option<bool>,
     pub rating: Option<i64>,
     pub caption: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub latitude: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub longitude: Option<f64>,
     pub tags: Option<Vec<String>>,
     /// Absent: unchanged; `null`: cleared; RFC 3339 timestamp: set.
@@ -707,4 +720,89 @@ pub struct LibraryCounts {
     /// Image stacks eligible for Vision indexing.
     pub vision_targets: i64,
     pub vision_indexed: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PlaceSummary {
+    pub city: String,
+    pub country: String,
+    pub country_code: String,
+    pub place_name: String,
+    pub place_name_zh: String,
+    pub count: usize,
+    pub cover_asset_id: String,
+    pub lat: f64,
+    pub lng: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Memories {
+    pub date: chrono::NaiveDate,
+    pub window_days: u32,
+    pub groups: Vec<MemoryGroup>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MemoryGroup {
+    pub year: i32,
+    pub years_ago: i32,
+    pub title_zh: String,
+    pub title_en: String,
+    pub subtitle_zh: Option<String>,
+    pub subtitle_en: Option<String>,
+    pub total_count: usize,
+    pub cover_asset_id: String,
+    pub items: Vec<TimelineItem>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateMode {
+    #[default]
+    All,
+    Exact,
+    Similar,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Duplicates {
+    pub mode: DuplicateMode,
+    pub threshold: f32,
+    pub total_groups: usize,
+    pub total_reclaimable_bytes: i64,
+    pub groups: Vec<DuplicateGroup>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DuplicateGroup {
+    pub id: String,
+    pub kind: &'static str,
+    pub similarity: f32,
+    pub recommended_keep_id: String,
+    pub reclaimable_bytes: i64,
+    pub captured_at: Option<DateTime<Utc>>,
+    pub items: Vec<DuplicateItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DuplicateItem {
+    pub id: String,
+    pub stack_id: String,
+    pub stack_count: i64,
+    pub stack_role: String,
+    pub has_raw: bool,
+    pub has_edit: bool,
+    pub has_recipe: bool,
+    pub is_favorite: bool,
+    pub rating: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub file_size: i64,
+    pub media_type: String,
+    pub captured_at: Option<DateTime<Utc>>,
+    pub camera_model: Option<String>,
+    pub original_filename: String,
+    pub trip_folder: String,
+    pub dominant_color: Option<String>,
+    pub is_blurry: bool,
 }

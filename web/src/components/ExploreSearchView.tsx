@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Film, Heart, MapPin, PawPrint, Search, SlidersHorizontal, Users } from "lucide-react";
-import { EntityCluster, SearchHit, TimelineItem, assetToItem } from "../types";
-import { api } from "../api";
+import { EntityCluster, PlaceSummary, SearchHit, TimelineItem, assetToItem } from "../types";
+import { api, formatPlace, media } from "../api";
 import { memGet, memSet } from "../cache";
 import { useI18n } from "../i18n";
 import { ErrorBanner, useDismiss } from "../ui";
@@ -103,6 +103,7 @@ export function ExploreSearchView({ search, onOpen }: ExploreSearchViewProps) {
       </div>
 
       <SearchBox search={search} />
+      {!query.trim() && !hasFilters && <Places onChoose={query => update({ query })} />}
 
       {facetsError && !facets && (
         <ErrorBanner message={tr(`筛选条件暂时无法加载：${facetsError}`, `Filters are unavailable: ${facetsError}`)} onRetry={loadFacets} />
@@ -379,5 +380,36 @@ export function ExploreSearchView({ search, onOpen }: ExploreSearchViewProps) {
         )}
       </div>
     </div>
+  );
+}
+
+function Places({ onChoose }: { onChoose: (query: string) => void }) {
+  const { tr, locale, lang } = useI18n();
+  const [places, setPlaces] = useState<PlaceSummary[]>([]);
+  useEffect(() => {
+    const controller = new AbortController();
+    api<PlaceSummary[]>("/places?limit=16", { signal: controller.signal })
+      .then(list => setPlaces(list.filter(p => p.place_name || p.place_name_zh)))
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+  if (!places.length) return null;
+  return (
+    <section>
+      <h2 className="mb-1 text-sm font-medium text-ink">{tr("地点", "Places")}</h2>
+      <div className="mora-scroll flex gap-2 overflow-x-auto p-1">
+        {places.map(place => {
+          const name = formatPlace(place, lang)!;
+          return (
+            <button key={place.cover_asset_id} onClick={() => onChoose(name)}
+              className="flex shrink-0 items-center gap-2 rounded-full border border-hairline bg-surface p-1 pr-3 text-xs text-ink transition hover:border-hairline-strong">
+              <img alt="" src={media.thumb(place.cover_asset_id)} loading="lazy" className="size-8 rounded-full object-cover" />
+              {name}
+              <span className="tabular-nums text-ink-2">{place.count.toLocaleString(locale)}</span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
   );
 }

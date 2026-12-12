@@ -7,7 +7,7 @@ import "@maplibre/maplibre-gl-leaflet";
 import { Protocol } from "pmtiles";
 import { layers, namedFlavor } from "@protomaps/basemaps";
 import { Camera, Check, Download, Expand, FolderPlus, Images, Loader2, MapPin, X } from "lucide-react";
-import { ApiError, api, downloadUrl, media } from "../api";
+import { ApiError, api, downloadUrl, formatPlace, media } from "../api";
 import { MapPoint, idbGet, idbSet, memGet, memSet } from "../cache";
 import { Album, Asset } from "../types";
 import { useI18n } from "../i18n";
@@ -66,6 +66,8 @@ async function fetchMapPoints(): Promise<MapPoint[]> {
     out.push({
       id: a.id,
       stack_id: a.stack_id,
+      place_name: a.place_name,
+      place_name_zh: a.place_name_zh,
       lat: a.latitude,
       lng: a.longitude,
       taken_at: a.taken_at,
@@ -566,7 +568,9 @@ export function MapView({ onOpenAsset, onOpenIds, onToast }: MapViewProps) {
   const drawerTitle = shownDrawer
     ? shownDrawer.kind === "view"
       ? tr("当前视野照片", "Photos in view")
-      : shownDrawer.title
+      : shownDrawer.kind === "cluster"
+        ? formatPlace(drawerPoints.find(p => formatPlace(p, lang)) ?? {}, lang) || shownDrawer.title
+        : shownDrawer.title
     : "";
   const fmt = (n: number) => n.toLocaleString(locale);
 
@@ -711,7 +715,7 @@ export function MapView({ onOpenAsset, onOpenIds, onToast }: MapViewProps) {
                   </button>
                 </div>
                 <div className="mt-0.5 truncate text-[11px] text-ink-2">
-                  {[card.trip_folder, fmtDate(card.taken_at, locale)].filter(Boolean).join(" · ")}
+                  {[formatPlace(card, lang) || card.trip_folder, fmtDate(card.taken_at, locale)].filter(Boolean).join(" · ")}
                 </div>
                 <div className="mt-0.5 flex items-center gap-1 text-[11px] text-ink-3 tabular-nums">
                   <MapPin className="h-3 w-3 shrink-0 text-danger" />

@@ -495,7 +495,7 @@ pub async fn setup(
             .scan_dir
             .as_ref()
             .map(|p| p.to_string_lossy().to_string());
-        let vault = state.db.create_vault(
+        state.db.create_vault(
             "Family Shared Archive",
             VaultKind::Shared,
             &user.id,
@@ -503,7 +503,7 @@ pub async fn setup(
             false,
         )?;
         if root.is_some() {
-            crate::spawn_scan(state.db.clone(), vault.id, user.id.clone());
+            crate::library::spawn_startup_scan(&state);
         }
     } else {
         for v in vaults {

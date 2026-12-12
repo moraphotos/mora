@@ -1,3 +1,10 @@
+import type { Lang } from "./i18n";
+import type { PlaceNames } from "./types";
+
+export function formatPlace(item: PlaceNames, lang: Lang) {
+  return lang === "zh" ? item.place_name_zh || item.place_name : item.place_name || item.place_name_zh;
+}
+
 /** Thin fetch helpers for the Mora Core API (`/api/v1`). Session auth rides on the `mora_session` cookie. */
 
 export class ApiError extends Error {

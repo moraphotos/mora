@@ -233,6 +233,12 @@ pub enum AlbumAction {
         #[arg(required = true)]
         asset_ids: Vec<String>,
     },
+    /// Put these stacks first, preserving the remaining order
+    Reorder {
+        album_id: String,
+        #[arg(required = true)]
+        asset_ids: Vec<String>,
+    },
     Remove {
         album_id: String,
         asset_id: String,
@@ -986,6 +992,11 @@ pub async fn album(c: &Client, action: AlbumAction) -> Res<()> {
         }
         AlbumAction::Add { album_id, asset_ids } => c.print(
             &c.post(&format!("/albums/{album_id}/assets"), json!({ "asset_ids": csv(&asset_ids) })).await?,
+            &[],
+        ),
+        AlbumAction::Reorder { album_id, asset_ids } => c.print(
+            &c.call(Method::PUT, &format!("/albums/{album_id}/order"),
+                Some(json!({ "asset_ids": csv(&asset_ids) }))).await?,
             &[],
         ),
         AlbumAction::Remove { album_id, asset_id } => {

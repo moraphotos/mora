@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
+  ArrowRight,
   ArrowUpDown,
   Check,
   CheckCircle2,
@@ -21,6 +22,7 @@ import {
   Moon,
   MoreHorizontal,
   Pencil,
+  Play,
   Plus,
   Share2,
   SlidersHorizontal,
@@ -32,6 +34,7 @@ import {
 import { Album, Asset, SharedLink, Vault } from "../types";
 import { ApiError, api, downloadUrl, downloadZip, media } from "../api";
 import { DarkroomCatalog } from "../darkroom";
+import type { PlaySlides } from "./SlideshowModal";
 import { RollOfFilm } from "./RollOfFilm";
 import { CurateWithAI } from "./CurateWithAI";
 import { AddFromLibraryModal } from "./AddFromLibraryModal";
@@ -61,6 +64,7 @@ interface AlbumsViewProps {
   /** False when a modal above AlbumsView (Lightbox / Assistant) owns drag-and-drop. */
   active?: boolean;
   onRefresh: () => Promise<void>;
+  onPlay: PlaySlides;
   onOpenAsset: (asset: Asset, list: Asset[]) => void;
   onToast: (msg: string) => void;
   catalog: DarkroomCatalog;
@@ -76,7 +80,7 @@ const BTN_SECONDARY =
 const INPUT =
   "rounded-lg border border-hairline bg-surface-2 px-3 py-2 text-xs text-ink outline-none transition placeholder:text-ink-3 focus:border-accent/60";
 const TILE_ACTION =
-  "inline-flex items-center gap-1 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur transition hover:bg-black/75";
+  "inline-flex items-center gap-1 rounded-full bg-black/60 p-1.5 text-xs font-medium text-white backdrop-blur transition hover:bg-black/75 @[19rem]:px-2 @[19rem]:py-1";
 
 const fileName = (a: Asset) => (a.rel_path.split("/").pop() ?? a.rel_path).replace(/#vc-[^/]+$/, "");
 const toDownload = (list: Asset[]) => list.map((a) => ({ id: a.id, original_filename: fileName(a) }));
@@ -90,6 +94,7 @@ export function AlbumsView({
   readOnly = false,
   active = true,
   onRefresh,
+  onPlay,
   onOpenAsset,
   onToast,
   catalog,
@@ -101,6 +106,9 @@ export function AlbumsView({
   const n = (v: number) => v.toLocaleString(locale);
   const photos = (count: number) => tr(`${n(count)} 张`, `${n(count)} ${count === 1 ? "photo" : "photos"}`);
   const [activeAlbumId, setActiveAlbumId] = useState<string | null>(null);
+  const dragId = useRef<string | null>(null);
+  const [insertion, setInsertion] = useState<number | null>(null);
+  const assetsRevision = useRef(0);
   const [albumAssets, setAlbumAssets] = useState<Asset[]>([]);
   const [loadingAssets, setLoadingAssets] = useState(false);
   const [assetsError, setAssetsError] = useState<string | null>(null);
@@ -159,15 +167,17 @@ export function AlbumsView({
   /** Revalidate an album's photos; the last list stays on screen (and in memory) until the fresh one lands. */
   const loadAlbumAssets = useCallback(
     async (albumId: string) => {
+      const revision = ++assetsRevision.current;
       try {
         const list = await api<Asset[]>(`/albums/${albumId}/assets`);
+        if (revision !== assetsRevision.current) return;
         memSet(assetsKey(albumId), list);
         setAlbumAssets((prev) => (JSON.stringify(prev) === JSON.stringify(list) ? prev : list));
         setAssetsError(null);
       } catch (e) {
-        setAssetsError((e as Error).message || "network");
+        if (revision === assetsRevision.current) setAssetsError((e as Error).message || "network");
       } finally {
-        setLoadingAssets(false);
+        if (revision === assetsRevision.current) setLoadingAssets(false);
       }
     },
     [assetsKey]
@@ -391,6 +401,40 @@ export function AlbumsView({
       await onRefresh();
     } catch (e) {
       onToast((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function endDrag() {
+    dragId.current = null;
+    setInsertion(null);
+  }
+
+  function insertionAt(event: React.DragEvent, index: number) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return event.clientX < rect.left + rect.width / 2 ? index : index + 1;
+  }
+
+  async function movePhoto(album: Album, from: number, to: number) {
+    if (readOnly || busy || from === to || from < 0 || to < 0 || to >= albumAssets.length) return;
+    const next = [...albumAssets];
+    next.splice(to, 0, ...next.splice(from, 1));
+    const revision = ++assetsRevision.current;
+    setBusy("sort");
+    setAlbumAssets(next);
+    setAlbumOverrides(prev => ({ ...prev, [album.id]: { ...prev[album.id], sort_order: "custom" } }));
+    try {
+      const updated = await api<Album>(`/albums/${album.id}/order`, {
+        method: "PUT", body: { asset_ids: next.map(asset => asset.id) },
+      });
+      memSet(assetsKey(album.id), next);
+      setAlbumOverrides(prev => ({ ...prev, [album.id]: updated }));
+      void onRefresh();
+    } catch (e) {
+      if (revision === assetsRevision.current) setAlbumAssets(albumAssets);
+      setAlbumOverrides(prev => ({ ...prev, [album.id]: { ...prev[album.id], sort_order: album.sort_order } }));
+      onToast(tr(`未能保存相册顺序，${(e as Error).message}`, `Could not save the album order. ${(e as Error).message}`));
     } finally {
       setBusy(null);
     }
@@ -826,6 +870,11 @@ export function AlbumsView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {albumAssets.length > 0 && (
+              <button className={BTN_SECONDARY} onClick={() => onPlay(albumAssets.map(a => a.id))}>
+                <Play size={14} /> {tr("幻灯片", "Slideshow")}
+              </button>
+            )}
             {!readOnly && albumAssets.length > 1 && (
               <label className="mora-mutate inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink-2 transition hover:border-hairline-strong">
                 <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-ink-3" />
@@ -838,7 +887,7 @@ export function AlbumsView({
                 >
                   <option value="newest">{tr("最新优先", "Newest")}</option>
                   <option value="oldest">{tr("最早优先", "Oldest")}</option>
-                  <option value="custom">{tr("自定义", "Custom")}</option>
+                  <option value="custom">{tr("自定义顺序", "Custom")}</option>
                 </select>
               </label>
             )}
@@ -1102,11 +1151,36 @@ export function AlbumsView({
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
-            {albumAssets.map((a) => {
+            {albumAssets.map((a, index) => {
               const isSel = selectedIds.has(a.id);
               return (
                 <div
                   key={a.id}
+                  draggable={!readOnly && !selecting && !busy && albumAssets.length > 1}
+                  onDragStart={event => {
+                    if (readOnly || selecting || busy || (event.target as Element).closest("button")) {
+                      event.preventDefault();
+                      return;
+                    }
+                    dragId.current = a.id;
+                    event.dataTransfer.effectAllowed = "move";
+                    event.dataTransfer.setData("application/x-mora-asset", a.id);
+                  }}
+                  onDragOver={event => {
+                    if (!dragId.current) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                    setInsertion(insertionAt(event, index));
+                  }}
+                  onDragEnd={endDrag}
+                  onDrop={event => {
+                    if (!dragId.current) return;
+                    event.preventDefault();
+                    const from = albumAssets.findIndex(asset => asset.id === dragId.current);
+                    const slot = insertionAt(event, index);
+                    endDrag();
+                    void movePhoto(activeAlbum, from, from < slot ? slot - 1 : slot);
+                  }}
                   {...longPress.bind(() => {
                     setSelectMode(true);
                     if (!isSel) toggleSelected(a.id);
@@ -1116,10 +1190,13 @@ export function AlbumsView({
                     if (selecting || e.metaKey || e.ctrlKey) toggleSelected(a.id);
                     else onOpenAsset(a, albumAssets);
                   }}
-                  className={`group relative cursor-pointer select-none overflow-hidden rounded-2xl border bg-surface transition [-webkit-touch-callout:none] ${
+                  className={`@container group relative cursor-pointer select-none overflow-hidden rounded-2xl border bg-surface transition [-webkit-touch-callout:none] ${
                     isSel ? "border-accent ring-2 ring-accent" : "border-hairline hover:-translate-y-0.5 hover:shadow-md"
                   }`}
                 >
+                  {(insertion === index || (insertion === albumAssets.length && index === insertion - 1)) && (
+                    <span className={`pointer-events-none absolute inset-y-0 z-10 w-1.5 bg-accent ${insertion === index ? "left-0" : "right-0"}`} />
+                  )}
                   <div className="aspect-[4/3] overflow-hidden bg-surface-2">
                     <FadeImage
                       src={media.thumb(a.id, 480)}
@@ -1179,7 +1256,7 @@ export function AlbumsView({
                     </span>
                   )}
                   {!selecting && (
-                    <div className="absolute right-2 top-2 flex gap-1 opacity-100 transition [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100">
+                    <div className="absolute right-2 top-2 flex max-w-[calc(100%-2.75rem)] flex-wrap justify-end gap-1 opacity-100 transition [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100">
                       {!readOnly && activeAlbum.cover_asset_id !== a.id && (
                         <button
                           disabled={busy === "cover"}
@@ -1191,7 +1268,7 @@ export function AlbumsView({
                           className={`mora-mutate ${TILE_ACTION} disabled:opacity-50`}
                         >
                           <ImageIcon className="h-3 w-3" />
-                          {tr("设为封面", "Cover")}
+                          <span className="hidden @[19rem]:inline">{tr("设为封面", "Cover")}</span>
                         </button>
                       )}
                       <button
@@ -1203,7 +1280,7 @@ export function AlbumsView({
                         className={TILE_ACTION}
                       >
                         <Download className="h-3 w-3" />
-                        {tr("下载", "Download")}
+                        <span className="hidden @[19rem]:inline">{tr("下载", "Download")}</span>
                       </button>
                       {!readOnly && (
                         <button
@@ -1215,12 +1292,34 @@ export function AlbumsView({
                           title={tr("从相册移除", "Remove from album")}
                           className={`mora-mutate ${TILE_ACTION} disabled:opacity-50`}
                         >
-                          {tr("移除", "Remove")}
+                          <X className="h-3 w-3" />
+                          <span className="hidden @[19rem]:inline">{tr("移除", "Remove")}</span>
                         </button>
                       )}
                     </div>
                   )}
-                  <div className="truncate px-2.5 py-2 text-[11px] font-medium text-ink-2">{fileName(a)}</div>
+                  <div className="flex items-center gap-1 px-2.5 text-ink-2">
+                    <span className="min-w-0 flex-1 truncate py-2 text-[11px] font-medium">{fileName(a)}</span>
+                    {!readOnly && !selecting && activeAlbum.sort_order === "custom" && albumAssets.length > 1 && (
+                      <div className="flex shrink-0 transition [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100"
+                        onPointerDown={event => event.stopPropagation()}>
+                        {([-1, 1] as const).map(step => {
+                          const label = step === -1 ? tr("向前移动", "Move earlier") : tr("向后移动", "Move later");
+                          return (
+                            <button key={step} title={label} aria-label={`${label} · ${fileName(a)}`}
+                              disabled={!!busy || index + step < 0 || index + step >= albumAssets.length}
+                              onClick={event => {
+                                event.stopPropagation();
+                                void movePhoto(activeAlbum, index, index + step);
+                              }}
+                              className="rounded-lg p-2 text-xs hover:bg-hover hover:text-ink disabled:opacity-30">
+                              {step === -1 ? <ArrowLeft size={15} /> : <ArrowRight size={15} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
                 </div>
               );
             })}

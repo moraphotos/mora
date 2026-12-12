@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
@@ -17,6 +18,8 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::auth::{Actor, Reader};
+use crate::indexer::VisionIndexer;
+use crate::media::Gpu;
 use crate::{ApiError, ApiResult, AppState, media};
 
 #[derive(Deserialize)]
@@ -438,4 +441,220 @@ pub async fn vision_prioritize(
     Ok(Json(
         json!({ "queued": queued, "status": state.indexer.status() }),
     ))
+}
+
+#[derive(Deserialize)]
+pub struct PlacesQuery {
+    limit: Option<usize>,
+}
+
+pub async fn places(
+    State(state): State<AppState>,
+    reader: Reader,
+    Query(q): Query<PlacesQuery>,
+) -> ApiResult<Vec<mora_core::PlaceSummary>> {
+    let vaults = reader.vault_ids(&state.db)?;
+    let result = tokio::task::spawn_blocking(move || {
+        state.db.places(vaults.as_ref(), q.limit.unwrap_or(40))
+    })
+    .await
+    .map_err(|e| MoraError::BadRequest(e.to_string()))??;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+pub struct MemoriesQuery {
+    date: Option<String>,
+    window_days: Option<u32>,
+    per_year: Option<usize>,
+}
+
+pub async fn memories(
+    State(state): State<AppState>,
+    reader: Reader,
+    Query(q): Query<MemoriesQuery>,
+) -> ApiResult<mora_core::Memories> {
+    let date = match q.date {
+        Some(d) => chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d")
+            .ok()
+            .filter(|date| date.to_string() == d)
+            .ok_or_else(|| MoraError::BadRequest("date must be YYYY-MM-DD".into()))?,
+        None => chrono::Utc::now().date_naive(),
+    };
+    let vaults = reader.vault_ids(&state.db)?;
+    let result = tokio::task::spawn_blocking(move || {
+        state.db.memories(
+            vaults.as_ref(),
+            date,
+            q.window_days.unwrap_or(3),
+            q.per_year.unwrap_or(20),
+        )
+    })
+    .await
+    .map_err(|e| MoraError::BadRequest(e.to_string()))??;
+    Ok(Json(result))
+}
+
+#[derive(Deserialize)]
+pub struct DuplicatesQuery {
+    #[serde(default)]
+    mode: mora_core::DuplicateMode,
+    threshold: Option<f32>,
+    window_secs: Option<i64>,
+    limit: Option<usize>,
+}
+
+pub async fn duplicates(
+    State(state): State<AppState>,
+    reader: Reader,
+    Query(q): Query<DuplicatesQuery>,
+) -> ApiResult<mora_core::Duplicates> {
+    let vaults = reader.vault_ids(&state.db)?;
+    let result = tokio::task::spawn_blocking(move || {
+        state.db.duplicates(
+            vaults.as_ref(),
+            q.mode,
+            q.threshold.unwrap_or(0.975),
+            q.window_secs.unwrap_or(120),
+            q.limit.unwrap_or(60),
+        )
+    })
+    .await
+    .map_err(|e| MoraError::BadRequest(e.to_string()))??;
+    Ok(Json(result))
+}
+
+pub(crate) fn index_new_images(gpu: &Gpu, indexer: &Arc<VisionIndexer>, ids: Vec<String>) {
+    if !ids.is_empty()
+        && !gpu.read_only
+        && !indexer.status().paused
+        && gpu.nodes().is_ok_and(|nodes| !nodes.is_empty())
+    {
+        indexer.prioritize(gpu, ids);
+    }
+}
+
+pub(crate) fn scan_and_index(
+    db: &MoraDb,
+    gpu: &Gpu,
+    indexer: &Arc<VisionIndexer>,
+    vault: &str,
+    actor: &str,
+) -> mora_core::Result<media::ScanReport> {
+    let mut report = media::scan_vault_directory(db, vault, actor)?;
+    index_new_images(gpu, indexer, std::mem::take(&mut report.new_image_ids));
+    Ok(report)
+}
+
+fn scan_roots(db: &MoraDb, gpu: &Gpu, indexer: &Arc<VisionIndexer>) {
+    let vaults = match db.list_vaults() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("listing vaults for scan failed: {e}");
+            return;
+        }
+    };
+    for vault in vaults
+        .into_iter()
+        .filter(|v| v.root_path.as_ref().is_some_and(|p| !p.is_empty()))
+    {
+        let result = db.list_vault_members(&vault.id).and_then(|members| {
+            let actor = members
+                .iter()
+                .find(|m| m.role.can_manage_vault())
+                .or_else(|| members.iter().find(|m| m.role.can_edit_metadata()))
+                .ok_or_else(|| MoraError::Forbidden("no vault editor available".into()))?;
+            scan_and_index(db, gpu, indexer, &vault.id, &actor.user_id)
+        });
+        match result {
+            Ok(r) => tracing::info!(
+                "scanned {}: {} new, {} changed, {} unchanged in {} ms",
+                r.root_path,
+                r.added,
+                r.updated,
+                r.unchanged,
+                r.elapsed_ms
+            ),
+            Err(e) => tracing::warn!("scan of {} failed: {e}", vault.id),
+        }
+    }
+}
+
+pub(crate) fn spawn_startup_scan(state: &AppState) {
+    let (db, gpu, indexer) = (state.db.clone(), state.gpu.clone(), state.indexer.clone());
+    tokio::task::spawn_blocking(move || scan_roots(&db, &gpu, &indexer));
+}
+
+pub fn spawn_periodic_vault_scan(
+    db: MoraDb,
+    gpu: Gpu,
+    indexer: Arc<VisionIndexer>,
+    interval_secs: u64,
+) {
+    if interval_secs == 0 || gpu.read_only {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+            let (db, gpu, indexer) = (db.clone(), gpu.clone(), indexer.clone());
+            if let Err(e) =
+                tokio::task::spawn_blocking(move || scan_roots(&db, &gpu, &indexer)).await
+            {
+                tracing::warn!("periodic scan task failed: {e}");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scan_queues_only_new_images_when_enabled_and_resumed() -> mora_core::Result<()> {
+        let db = MoraDb::open_in_memory()?;
+        let owner = db.create_user("owner@test", "Owner")?;
+        let root = std::env::temp_dir().join(format!("mora-index-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let vault = db.create_vault(
+            "Photos",
+            mora_core::VaultKind::Shared,
+            &owner.id,
+            Some(root.to_string_lossy().into_owned()),
+            false,
+        )?;
+        let gpu = Gpu {
+            db: db.clone(),
+            http: reqwest::Client::new(),
+            text_embeddings: Default::default(),
+            cache_dir: root.clone(),
+            nas_gpu_root: None,
+            token: None,
+            secrets: crate::crypto::Secrets::new(&root),
+            read_only: false,
+        };
+        let indexer = Arc::new(VisionIndexer::default());
+        let scan = || scan_and_index(&db, &gpu, &indexer, &vault.id, &owner.id);
+        let add = |name: &str| std::fs::write(root.join(name), b"fixture").unwrap();
+        add("offline.jpg");
+        scan()?;
+        assert!(!indexer.status().running);
+        db.upsert_compute_node("test", "http://127.0.0.1:0", 1)?;
+        indexer.pause();
+        add("paused.jpg");
+        scan()?;
+        assert_eq!(indexer.status().priority_queue, 0);
+        indexer.resume();
+        scan()?;
+        assert!(!indexer.status().running);
+        add("video.mov");
+        add("fresh.jpg");
+        assert_eq!(scan()?.added, 2);
+        // No await on this current-thread runtime: inspect before workers run.
+        assert_eq!(indexer.status().priority_queue, 1);
+        assert!(indexer.status().running);
+        std::fs::remove_dir_all(root).unwrap();
+        Ok(())
+    }
 }

@@ -32,7 +32,27 @@ export interface Vault {
   read_only_fs: boolean;
 }
 
-export interface Asset {
+export interface PlaceNames {
+  place_name?: string | null;
+  place_name_zh?: string | null;
+}
+
+export interface PlaceSummary {
+  city: string;
+  country: string;
+  country_code: string;
+  place_name: string;
+  place_name_zh: string;
+  count: number;
+  cover_asset_id: string;
+  lat: number;
+  lng: number;
+}
+
+export interface Asset extends PlaceNames {
+  place_city?: string | null;
+  place_country?: string | null;
+  place_country_code?: string | null;
   id: string;
   vault_id: string;
   uploaded_by_user_id: string;
@@ -85,7 +105,7 @@ export interface Asset {
 export type StackRole = "negative" | "camera" | "edit" | "recipe";
 
 /** Ultra-light timeline row (one per stack cover). */
-export interface TimelineItem {
+export interface TimelineItem extends PlaceNames {
   id: string;
   stack_id: string;
   stack_count: number;
@@ -106,6 +126,48 @@ export interface TimelineItem {
   original_filename: string;
   /** Set client-side: the vault this row was listed from. */
   vault_id?: string;
+}
+
+export interface MemoriesResponse {
+  date: string;
+  window_days: number;
+  groups: MemoryYearGroup[];
+}
+
+export interface MemoryYearGroup {
+  year: number;
+  years_ago: number;
+  title_zh: string;
+  title_en: string;
+  subtitle_zh: string | null;
+  subtitle_en: string | null;
+  total_count: number;
+  cover_asset_id: string;
+  items: TimelineItem[];
+}
+
+export interface DuplicatesResponse {
+  mode: string;
+  threshold: number;
+  total_groups: number;
+  total_reclaimable_bytes: number;
+  groups: DuplicateGroup[];
+}
+
+export interface DuplicateGroup {
+  id: string;
+  kind: "exact" | "similar";
+  similarity: number;
+  recommended_keep_id: string;
+  reclaimable_bytes: number;
+  captured_at: string | null;
+  items: DuplicateItem[];
+}
+
+export interface DuplicateItem extends Omit<TimelineItem, "duration_ms" | "has_gps"> {
+  rating: number;
+  file_size: number;
+  is_blurry: boolean;
 }
 
 export interface StackLayer extends Asset {
@@ -411,6 +473,7 @@ export type NavSection =
   | "favorites"
   | "archive"
   | "trash"
+  | "duplicates"
   | "reviews"
   | "compute";
 
@@ -428,6 +491,8 @@ export function formatCamera(asset: Asset): string {
 export function assetToItem(a: Asset): TimelineItem {
   return {
     id: a.id,
+    place_name: a.place_name,
+    place_name_zh: a.place_name_zh,
     stack_id: a.stack_id ?? a.id,
     stack_count: a.stack_count ?? 1,
     stack_role: a.stack_role ?? "camera",

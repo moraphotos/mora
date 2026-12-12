@@ -15,3 +15,5 @@ thiserror.workspace = true
 uuid.workspace = true
 rand.workspace = true
 sha2.workspace = true
+# 3.x uses the pure-Rust kiddo index without a platform-specific generator.
+reverse_geocoder = "3.0.1"

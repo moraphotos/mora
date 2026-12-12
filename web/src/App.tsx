@@ -7,6 +7,7 @@ import {
   Columns2,
   Command,
   Compass,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -69,6 +70,9 @@ import { SearchBox, usePhotoSearch } from "./components/PhotoSearch";
 import { ExploreSearchView } from "./components/ExploreSearchView";
 import { PeoplePetsView } from "./components/PeoplePetsView";
 import { AlbumsView, PublicSharePage } from "./components/AlbumsView";
+import { MemoriesStrip } from "./components/MemoriesStrip";
+import { DuplicatesView } from "./components/DuplicatesView";
+import { SlideshowModal, type Slideshow } from "./components/SlideshowModal";
 import { ReviewInboxView } from "./components/ReviewInboxView";
 import { ComputePluginsView } from "./components/ComputePluginsView";
 import { TrashView } from "./components/TrashView";
@@ -196,7 +200,8 @@ function sameTimeline(a: TimelineItem[], b: TimelineItem[]): boolean {
   for (let i = 0; i < a.length; i++) {
     const x = a[i];
     const y = b[i];
-    if (x.id !== y.id || x.is_favorite !== y.is_favorite || x.has_recipe !== y.has_recipe || x.stack_count !== y.stack_count || x.stack_id !== y.stack_id)
+    if (x.id !== y.id || x.is_favorite !== y.is_favorite || x.has_recipe !== y.has_recipe || x.stack_count !== y.stack_count || x.stack_id !== y.stack_id
+      || x.place_name !== y.place_name || x.place_name_zh !== y.place_name_zh)
       return false;
   }
   return true;
@@ -274,6 +279,10 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const [toast, setToast] = useState<Toast | null>(null);
   const [undo, setUndo] = useState<Undo | null>(null);
   const [lightbox, setLightbox] = useState<{ ids: string[]; index: number; nonce: number; deepLink?: DeepLink } | null>(null);
+  const [slideshow, setSlideshow] = useState<Slideshow | null>(null);
+  const playSlides = (ids: string[], index = 0) => {
+    if (ids.length) setSlideshow({ ids, index });
+  };
   const [compareItems, setCompareItems] = useState<TimelineItem[]>([]);
   const [density, setDensityState] = useState<TimelineDensity>(readDensity);
   const [downloadingZip, setDownloadingZip] = useState(false);
@@ -500,6 +509,46 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   }, [undo]);
 
   /* ---------------- zero-friction shared trash + ⌘Z */
+  const offerTrashUndo = useCallback(
+    (trashed: string[], count: number, undoKey: string, removed: TimelineItem[], restoreScope: "layer" | "stack" = "layer") => {
+      setUndo({
+        label: `${tr("已移入回收站", "Moved to Trash")}${count > 1 ? tr(` · ${count} 张`, ` · ${count} items`) : ""}`,
+        until: Date.now() + 10_000,
+        run: async () => {
+          const r = await api<{ count: number }>("/trash/restore", { body: { asset_ids: trashed, scope: restoreScope } });
+          trashed.forEach((id) => invalidateAsset(id));
+          removed.forEach((item) => invalidateAsset(item.id, item.stack_id));
+          patchTimeline(undoKey, (list) => insertSorted(list, removed));
+          notify(tr(`已撤销 · 恢复 ${r.count} 个文件`, `Undone · restored ${r.count} file(s)`));
+          loadTimeline();
+          setTrashKey((k) => k + 1);
+          refreshStats();
+        },
+      });
+      setTrashKey((k) => k + 1);
+      refreshStats();
+    },
+    [notify, loadTimeline, refreshStats, tr, patchTimeline]
+  );
+
+  async function trashDuplicates(targets: { id: string; stack_id: string }[]) {
+    if (readOnly || !targets.length) return;
+    const ids = targets.map(t => t.id);
+    const { affected } = await api<{ affected: number }>("/assets/batch", {
+      body: { asset_ids: ids, action: "trash", scope: "stack", actor_user_id: activeUserId },
+    });
+    if (!affected) {
+      setTrashKey(k => k + 1);
+      throw new Error(tr("照片已发生变化，请重新检查。", "The photos have changed. Review the group again."));
+    }
+    const stacks = new Set(targets.map(t => t.stack_id));
+    const gone = (i: TimelineItem) => stacks.has(i.stack_id);
+    const { key, items } = tlRef.current;
+    targets.forEach(t => invalidateAsset(t.id, t.stack_id));
+    mutateTimelines((_f, _v, list) => list.some(gone) ? list.filter(i => !gone(i)) : list);
+    offerTrashUndo(ids, targets.length, key, items.filter(gone), "stack");
+  }
+
   const trash = useCallback(
     async (targets: { id: string; stack_id: string }[], scope: "stack" | "layer" = "stack") => {
       const ids = new Set(targets.map((t) => t.id));
@@ -523,25 +572,11 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       if (scope === "layer") loadTimeline();
       if (trashed.length) {
         const count = targets.length;
-        setUndo({
-          label: `${tr("已移入回收站", "Moved to Trash")}${count > 1 ? tr(` · ${count} 张`, ` · ${count} items`) : ""}`,
-          until: Date.now() + 10_000,
-          run: async () => {
-            const r = await api<{ count: number }>("/trash/restore", { body: { asset_ids: trashed, scope: "layer" } });
-            trashed.forEach((id) => invalidateAsset(id));
-            patchTimeline(undoKey, (list) => insertSorted(list, removed));
-            notify(tr(`已撤销 · 恢复 ${r.count} 个文件`, `Undone · restored ${r.count} file(s)`));
-            loadTimeline();
-            setTrashKey((k) => k + 1);
-            refreshStats();
-          },
-        });
-        setTrashKey((k) => k + 1);
-        refreshStats();
+        offerTrashUndo(trashed, count, undoKey, removed);
       }
       return trashed;
     },
-    [notify, loadTimeline, refreshStats, tr, mutateTimelines, patchTimeline]
+    [notify, loadTimeline, tr, mutateTimelines, offerTrashUndo]
   );
 
   const doUndo = useCallback(async () => {
@@ -817,6 +852,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     { id: "favorites", label: tr("收藏", "Favorites"), icon: Heart, badge: stats?.favorites_assets, group: "primary" },
     { id: "reviews", label: tr("审片箱", "Review Inbox"), icon: Inbox, badge: stats?.pending_reviews, warm: true, group: "secondary" },
     { id: "archive", label: tr("已隐藏", "Hidden"), icon: EyeOff, badge: stats?.archived_assets, group: "secondary" },
+    ...(!readOnly ? [{ id: "duplicates", label: tr("重复整理", "Duplicates"), icon: Copy, group: "secondary" } as const] : []),
     { id: "trash", label: tr("回收站", "Trash"), icon: Trash2, badge: stats?.trashed_assets, group: "secondary" },
   ];
 
@@ -992,6 +1028,9 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           ))}
         </div>
       )}
+      {section === "photos" && !trip && selectedVaultId === "all" && !selecting && items.length > 0 && (
+        <MemoriesStrip key={trashKey} onPlay={playSlides} onOpen={(ids, index) => setLightbox({ ids, index, nonce: 0 })} />
+      )}
     </div>
   );
 
@@ -1021,7 +1060,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   };
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-canvas text-ink">
+    <div className="mora-safe-frame flex h-full flex-col overflow-hidden bg-canvas text-ink">
       {readOnly && (
         <div className="shrink-0 truncate bg-bar px-4 py-1 text-center text-[11px] tracking-wide text-bar-fg opacity-90">
           {tr("演示模式（只读）· 可浏览图库、搜索与试用暗房，更改不会保存", "Read-only demo · Browse, search, and try the darkroom; changes are not saved")}
@@ -1110,7 +1149,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           </div>
         </header>
 
-        <div className="mora-scroll flex items-center gap-1 overflow-x-auto px-4 pb-2 text-xs md:hidden">
+        <div className="mora-mobile-nav mora-scroll order-last flex shrink-0 items-center gap-1 overflow-x-auto border-t border-hairline bg-canvas px-4 pt-2 text-xs md:hidden">
           {[...nav, { id: "compute" as NavSection, label: tr("设置", "Settings") }].map((n) => (
             <button
               key={n.id}
@@ -1138,7 +1177,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             ) : (
               <VirtualTimeline
                 items={visibleItems}
-                active={!lightbox && compareItems.length < 2}
+                active={!slideshow && !lightbox && compareItems.length < 2}
                 density={density}
                 header={timelineHeader}
                 loading={!timelineReady}
@@ -1301,7 +1340,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                   sharedLinks={sharedLinks}
                   activeUserId={activeUserId}
                   readOnly={readOnly}
-                  active={!lightbox && !assistantOpen}
+                  active={!slideshow && !lightbox && !assistantOpen}
+                  onPlay={playSlides}
                   onRefresh={refreshAll}
                   onOpenAsset={openAssets}
                   onToast={notify}
@@ -1309,6 +1349,14 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
                   vaults={vaults}
                   onOpenInbox={() => go("reviews")}
                   onOpenSettings={() => go("compute")}
+                />
+              )}
+              {section === "duplicates" && !readOnly && (
+                <DuplicatesView
+                  reloadKey={trashKey}
+                  onOpen={(ids, index) => setLightbox({ ids, index, nonce: 0 })}
+                  onTrash={trashDuplicates}
+                  onToast={notify}
                 />
               )}
               {section === "reviews" && (
@@ -1343,9 +1391,17 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
         )}
       </div>
 
+      <SlideshowModal show={slideshow} onClose={() => setSlideshow(null)} />
       {lightboxPresence.mounted && lb && (
         <LightboxDarkroom
           key={lb.nonce}
+          onPlay={playSlides}
+          onJumpToPlace={(query) => {
+            setLightbox(null);
+            search.clear();
+            search.update({ query });
+            go("explore");
+          }}
           presence={lightboxPresence.state}
           ids={lb.ids}
           index={lb.index}

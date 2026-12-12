@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Camera, Clock, MapPin, Search, Users, X } from "lucide-react";
-import { api } from "../api";
+import { api, formatPlace } from "../api";
 import { useI18n } from "../i18n";
 import { EntityCluster, SearchFacets, TimelineItem } from "../types";
 
@@ -74,12 +74,16 @@ export function usePhotoSearch(scope: string, timeline: TimelineItem[] | undefin
     if (enabled && !facets) loadFacets();
   }, [enabled, facets, loadFacets]);
 
-  // Reuse the shell's timeline. Facets expose a GPS count but no place names.
+  // Older timelines may have geotagged trips but no resolved place names.
+  const { lang } = useI18n();
   const { trips, places } = useMemo(() => {
     const counts = new Map<string, number>();
     const located = new Map<string, number>();
+    const named = new Map<string, number>();
     if (enabled) {
       for (const item of timeline ?? []) {
+        const place = formatPlace(item, lang);
+        if (place) named.set(place, (named.get(place) ?? 0) + 1);
         const name = item.trip_folder?.trim();
         if (!name) continue;
         counts.set(name, (counts.get(name) ?? 0) + 1);
@@ -87,8 +91,11 @@ export function usePhotoSearch(scope: string, timeline: TimelineItem[] | undefin
       }
     }
     const ranked = (map: Map<string, number>) => [...map.keys()].sort((a, b) => map.get(b)! - map.get(a)!);
-    return { trips: ranked(counts), places: ranked(located).slice(0, 3) };
-  }, [timeline, enabled]);
+    const places = named.size
+      ? ranked(named).slice(0, 3).map(query => ({ label: query, filter: { query } }))
+      : ranked(located).slice(0, 3).map(tripFolder => ({ label: tripFolder, filter: { tripFolder } }));
+    return { trips: ranked(counts), places };
+  }, [timeline, enabled, lang]);
 
   function focusInput() {
     (lastInput.current?.isConnected ? lastInput.current : viewInput.current)?.focus();
@@ -268,9 +275,9 @@ export function SearchBox({ search, command }: { search: PhotoSearch; command?: 
           {places.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <MapPin className="mx-1 h-4 w-4 text-ink-3" />
-              {places.map((tripFolder) => (
-                <button type="button" key={tripFolder} className={chip} onClick={() => choose({ tripFolder })}>
-                  {tripFolder}
+              {places.map(({ label, filter }) => (
+                <button type="button" key={label} className={chip} onClick={() => choose(filter)}>
+                  {label}
                 </button>
               ))}
             </div>

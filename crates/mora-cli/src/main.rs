@@ -172,9 +172,35 @@ enum Commands {
         action: remote::AssetAction,
     },
     /// Albums: list, create, get, add, remove, delete, roll, share
+    #[command(visible_alias = "albums")]
     Album {
         #[command(subcommand)]
         action: remote::AlbumAction,
+    },
+    /// Most frequently photographed places
+    Places {
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+    },
+    /// Photos from this day in earlier years
+    Memories {
+        #[arg(long)]
+        date: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        window_days: u32,
+        #[arg(long, default_value_t = 20)]
+        per_year: usize,
+    },
+    /// Exact duplicates and similar bursts
+    Duplicates {
+        #[arg(long, default_value = "all", value_parser = ["all", "exact", "similar"])]
+        mode: String,
+        #[arg(long, default_value_t = 0.975)]
+        threshold: f32,
+        #[arg(long, default_value_t = 120)]
+        window_secs: i64,
+        #[arg(long, default_value_t = 60)]
+        limit: usize,
     },
     /// Hybrid semantic + lexical + EXIF search
     Search(remote::SearchArgs),
@@ -242,27 +268,18 @@ enum Commands {
 }
 
 
-/// Make sure the archive root is attached to a vault, returning `(vault_id, actor)` to rescan.
-fn attach_scan_dir(
-    store: &MoraDb,
-    dir: &std::path::Path,
-) -> mora_core::Result<Option<(String, String)>> {
+/// Register the archive root before the server starts its background scan.
+fn attach_scan_dir(store: &MoraDb, dir: &Path) -> mora_core::Result<()> {
     let root = dir.to_string_lossy().to_string();
     let Some(owner) = store.first_owner_user()? else {
-        return Ok(None); // first-run setup creates the vault
+        return Ok(()); // first-run setup creates the vault
     };
-    if let Some(v) = store
+    if store
         .list_vaults()?
-        .into_iter()
-        .find(|v| v.root_path.as_deref() == Some(root.as_str()))
+        .iter()
+        .any(|v| v.root_path.as_deref() == Some(root.as_str()))
     {
-        let actor = store
-            .list_vault_members(&v.id)?
-            .into_iter()
-            .find(|m| m.role.can_manage_vault())
-            .map(|m| m.user_id)
-            .unwrap_or(owner.id);
-        return Ok(Some((v.id, actor)));
+        return Ok(());
     }
     let vault = store.create_vault(
         "Family Shared Archive",
@@ -274,7 +291,7 @@ fn attach_scan_dir(
     for u in store.list_users()?.into_iter().filter(|u| u.id != owner.id) {
         store.add_vault_member(&vault.id, &u.id, VaultRole::CoAdmin, true)?;
     }
-    Ok(Some((vault.id, owner.id)))
+    Ok(())
 }
 
 #[tokio::main]
@@ -348,10 +365,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .await;
                     }
                 }
-                if let Some(dir) = scan_dir.as_ref().filter(|d| d.exists())
-                    && let Some((vault_id, actor)) = attach_scan_dir(&store, dir)?
-                {
-                    mora_server::spawn_scan(store.clone(), vault_id, actor);
+                if let Some(dir) = scan_dir.as_ref().filter(|d| d.exists()) {
+                    attach_scan_dir(&store, dir)?;
                 }
                 mora_server::library::spawn_trash_autopurge(store.clone(), cache_dir.clone());
             }
@@ -500,6 +515,49 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Vault { action } => remote::vault(&remote()?, action).await?,
         Commands::Asset { action } => remote::asset(&remote()?, action).await?,
+        Commands::Places { limit } => {
+            let c = remote()?;
+            c.print(
+                &c.get(&format!("/places?limit={limit}")).await?,
+                &["place_name", "place_name_zh", "count", "cover_asset_id"],
+            );
+        }
+        Commands::Memories {
+            date,
+            window_days,
+            per_year,
+        } => {
+            let c = remote()?;
+            let mut q = vec![
+                ("window_days".into(), window_days.to_string()),
+                ("per_year".into(), per_year.to_string()),
+            ];
+            if let Some(date) = date {
+                q.push(("date".into(), date));
+            }
+            c.print(&c.get_q("/memories/on-this-day", &q).await?, &[]);
+        }
+        Commands::Duplicates {
+            mode,
+            threshold,
+            window_secs,
+            limit,
+        } => {
+            let c = remote()?;
+            c.print(
+                &c.get_q(
+                    "/library/duplicates",
+                    &[
+                        ("mode".into(), mode),
+                        ("threshold".into(), threshold.to_string()),
+                        ("window_secs".into(), window_secs.to_string()),
+                        ("limit".into(), limit.to_string()),
+                    ],
+                )
+                .await?,
+                &[],
+            );
+        }
         Commands::Album { action } => remote::album(&remote()?, action).await?,
         Commands::Search(args) => remote::search(&remote()?, args).await?,
         Commands::Vision { action } => remote::vision(&remote()?, action).await?,

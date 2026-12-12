@@ -22,6 +22,7 @@ import {
   Layers,
   Link2,
   Pin,
+  Play,
   Redo2,
   RotateCcw,
   RotateCw,
@@ -38,7 +39,8 @@ import {
   X,
 } from "lucide-react";
 import { Album, Asset, ComputeNodeStatus, Stage, StackDetail, StackLayer, TimelineItem, UiControl, formatCamera } from "../types";
-import { api, apiBlob, downloadBlob, downloadUrl, isTyping, media, RenderResult } from "../api";
+import type { PlaySlides } from "./SlideshowModal";
+import { api, apiBlob, formatPlace, downloadBlob, downloadUrl, isTyping, media, RenderResult } from "../api";
 import {
   BUILTIN_STAGES,
   DarkroomCatalog,
@@ -77,6 +79,8 @@ interface Props {
   onChanged: () => void;
   onDelete: (asset: Asset, scope: "stack" | "layer") => void;
   onLutsChanged: () => void;
+  onPlay: PlaySlides;
+  onJumpToPlace: (place: string) => void;
   onJumpToEntity: (entityId: string) => void;
   onJumpToAlbum?: (albumId: string) => void;
   onToast: (msg: string) => void;
@@ -93,6 +97,8 @@ interface Props {
 function seedAsset(s: TimelineItem): Asset {
   return {
     id: s.id,
+    place_name: s.place_name,
+    place_name_zh: s.place_name_zh,
     vault_id: s.vault_id ?? "",
     uploaded_by_user_id: "",
     rel_path: s.original_filename,
@@ -441,6 +447,8 @@ export function LightboxDarkroom({
   onChanged,
   onDelete,
   onLutsChanged,
+  onPlay,
+  onJumpToPlace,
   onJumpToEntity,
   onJumpToAlbum,
   onToast,
@@ -449,7 +457,7 @@ export function LightboxDarkroom({
   getSeed,
   presence = "open",
 }: Props) {
-  const { tr, locale } = useI18n();
+  const { tr, locale, lang } = useI18n();
   const id = ids[index];
   const [assetState, setAsset] = useState<Asset | null>(null);
   const [stackState, setStack] = useState<StackDetail | null>(null);
@@ -1216,7 +1224,7 @@ export function LightboxDarkroom({
       if (e.key === " ") setPeekOriginal(false);
     }
     function onCaptureKey(e: KeyboardEvent) {
-      if (!darkroomOn || isTyping(e)) return;
+      if (!darkroomOn || isTyping(e) || (e.target as Element)?.closest?.("dialog")) return;
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
       const lower = e.key.toLowerCase();
@@ -1268,6 +1276,7 @@ export function LightboxDarkroom({
   const takenAt = layer.taken_at ?? layer.exif?.date_original ?? null;
   const subtitle = [
     formatCamera(layer),
+    formatPlace(layer, lang) || formatPlace(asset, lang),
     takenAt ? new Date(takenAt).toLocaleDateString(locale, { year: "numeric", month: "short", day: "numeric" }) : null,
   ]
     .filter(Boolean)
@@ -1365,7 +1374,7 @@ export function LightboxDarkroom({
   const menuItem = "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-white/85 hover:bg-white/10 disabled:opacity-35";
 
   return (
-    <div data-state={presence} className="mora-backdrop fixed inset-0 z-50 flex flex-col bg-darkroom-bg text-white">
+    <div data-state={presence} className="mora-backdrop mora-safe-frame mora-lightbox fixed inset-0 z-50 flex flex-col bg-darkroom-bg text-white">
       {/* ---------------- Top bar */}
       <header className="relative z-40 flex shrink-0 items-center justify-between gap-3 border-b border-white/8 bg-darkroom-bg/90 px-3 py-2 backdrop-blur">
         <div className="flex min-w-0 items-center gap-2">
@@ -1448,6 +1457,14 @@ export function LightboxDarkroom({
             </button>
           )}
 
+          <button className={topBtn} title={tr("幻灯片放映", "Slideshow")} aria-label={tr("幻灯片放映", "Slideshow")}
+            onClick={() => {
+              stageRef.current?.querySelector("video")?.pause();
+              setMenu(null);
+              onPlay(ids, index);
+            }}>
+            <Play size={16} />
+          </button>
           {/* ··· Hide, Share, Delete */}
           <div ref={menu === "actions" || menu === "share" ? menuRef : undefined} className="mora-mutate relative ml-0.5">
             <button
@@ -1867,6 +1884,7 @@ export function LightboxDarkroom({
               </button>
             </div>
             <AssetInfoPanel
+              onJumpToPlace={onJumpToPlace}
               asset={layer}
               detectionsKey={detectionsKey}
               albums={albums}

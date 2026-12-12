@@ -95,9 +95,13 @@ impl MoraDb {
         )
     }
 
+    pub(super) fn cached_embeddings(&self) -> Result<Arc<Embeddings>> {
+        self.cached(|c| &mut c.embeddings, Embeddings::load)
+    }
+
     pub fn score_semantic_embeddings(&self, query_vec: &[f32]) -> Result<HashMap<String, f32>> {
         let live = self.search_stack_map()?;
-        let embeddings = self.cached(|c| &mut c.embeddings, Embeddings::load)?;
+        let embeddings = self.cached_embeddings()?;
         // No database or cache locks during the dot products.
         let query_norm = norm(query_vec);
         let mut scores = HashMap::with_capacity(embeddings.rows.len());
@@ -128,26 +132,73 @@ fn norm(v: &[f32]) -> f32 {
 
 struct EmbeddingRow {
     asset_id: String,
+    model: String,
     end: usize,
     norm: f32,
 }
 
 #[derive(Default)]
-struct Embeddings {
+pub(super) struct Embeddings {
+    by_id: HashMap<String, usize>,
     rows: Vec<EmbeddingRow>,
     values: Vec<f32>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Vector<'a> {
+    values: &'a [f32],
+    norm: f32,
+    model: &'a str,
+}
+
+impl Vector<'_> {
+    pub(super) fn similarity(self, other: Self) -> f32 {
+        if self.model != other.model || self.values.len() != other.values.len() {
+            return 0.0;
+        }
+        // Independent accumulators let LLVM vectorize long SigLIP dot products.
+        let mut sums = [0.0; 16];
+        let (a, tail) = self.values.as_chunks::<16>();
+        let (b, other_tail) = other.values.as_chunks::<16>();
+        for (x, y) in a.iter().zip(b) {
+            for k in 0..16 {
+                sums[k] += x[k] * y[k];
+            }
+        }
+        let dot = tail
+            .iter()
+            .zip(other_tail)
+            .fold(sums.iter().sum::<f32>(), |d, (x, y)| d + x * y);
+        (dot / (self.norm * other.norm)).clamp(-1.0, 1.0)
+    }
+}
+
 impl Embeddings {
+    pub(super) fn siglip(&self, id: &str) -> Option<Vector<'_>> {
+        let &i = self.by_id.get(id)?;
+        let row = &self.rows[i];
+        if !row.model.contains("siglip") || row.norm <= 1e-8 || !row.norm.is_finite() {
+            return None;
+        }
+        let start = if i == 0 { 0 } else { self.rows[i - 1].end };
+        Some(Vector {
+            values: &self.values[start..row.end],
+            norm: row.norm,
+            model: &row.model,
+        })
+    }
+
     fn load(conn: &Connection) -> Result<Self> {
         let count: usize =
             conn.query_row("SELECT COUNT(*) FROM asset_embeddings", [], |r| r.get(0))?;
-        let mut stmt = conn.prepare("SELECT asset_id, vector_blob FROM asset_embeddings")?;
+        let mut stmt =
+            conn.prepare("SELECT asset_id, vector_blob, model_name FROM asset_embeddings")?;
         let mut rows = stmt.query([])?;
         let mut index = Self::default();
         while let Some(row) = rows.next()? {
             let blob = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
             if index.rows.is_empty() {
+                index.by_id.reserve(count);
                 index.rows.reserve_exact(count);
                 index.values.reserve_exact(count * (blob.len() / 4));
             }
@@ -159,8 +210,11 @@ impl Embeddings {
                     .copied()
                     .map(f32::from_le_bytes),
             );
+            let asset_id: String = row.get(0)?;
+            index.by_id.insert(asset_id.clone(), index.rows.len());
             index.rows.push(EmbeddingRow {
-                asset_id: row.get(0)?,
+                asset_id,
+                model: row.get::<_, String>(2)?.to_ascii_lowercase(),
                 end: index.values.len(),
                 norm: norm(&index.values[start..]),
             });

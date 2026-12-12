@@ -37,6 +37,8 @@ pub struct ScanReport {
     pub elapsed_ms: u128,
     pub stack_stats: StackStats,
     pub albums: usize,
+    #[serde(skip)]
+    pub(crate) new_image_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -351,7 +353,7 @@ pub fn resolve_asset_file_path(db: &MoraDb, asset: &Asset) -> Result<PathBuf> {
     Ok(candidate)
 }
 
-/// Cheap deterministic identity used instead of a full-file SHA-256 during scans.
+/// Legacy path fingerprint. Never use this as proof of content equality.
 pub fn fast_fingerprint(rel_path: &str, size: i64, mtime_ms: i64) -> String {
     let h = Sha256::digest(rel_path.as_bytes());
     let short: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
@@ -606,6 +608,21 @@ pub fn video_metadata(path: &Path) -> VideoMeta {
 
 /// Build the DB row for one file on disk.
 pub fn scan_file(path: &Path, rel: &str, size: i64, mtime_ms: i64) -> ScannedFile {
+    let mut hash = Sha256::new();
+    let sha256 = File::open(path)
+        .and_then(|mut file| std::io::copy(&mut file, &mut hash))
+        .ok()
+        .map(|_| format!("{:x}", hash.finalize()));
+    scan_file_with_hash(path, rel, size, mtime_ms, sha256)
+}
+
+pub(crate) fn scan_file_with_hash(
+    path: &Path,
+    rel: &str,
+    size: i64,
+    mtime_ms: i64,
+    sha256: Option<String>,
+) -> ScannedFile {
     let (mime, media_type) = guess_mime_and_kind(path);
     let mut file = ScannedFile {
         rel_path: rel.to_string(),
@@ -614,7 +631,7 @@ pub fn scan_file(path: &Path, rel: &str, size: i64, mtime_ms: i64) -> ScannedFil
         stack_role: stack::classify_role(rel).into(),
         file_size: size,
         file_mtime_ms: mtime_ms,
-        sha256: Some(fast_fingerprint(rel, size, mtime_ms)),
+        sha256,
         exif: json!({}),
         ..Default::default()
     };
@@ -744,6 +761,7 @@ pub fn scan_vault_directory(
         .collect();
     let unchanged = scanned - changed.len();
 
+    let mut new_image_ids = Vec::new();
     let (mut added, mut updated) = (0, 0);
     for chunk in changed.chunks(SCAN_CHUNK) {
         let per = chunk.len().div_ceil(SCAN_THREADS).max(1);
@@ -763,13 +781,20 @@ pub fn scan_vault_directory(
                 .flat_map(|h| h.join().unwrap_or_default())
                 .collect()
         });
-        let (a, u) = db.upsert_scanned_batch(vault_id, actor_user_id, &files)?;
+        let (a, u, ids) = db.upsert_scanned_with_ids(vault_id, actor_user_id, &files)?;
+        new_image_ids.extend(ids);
         added += a;
         updated += u;
     }
 
-    let stack_stats = db.restack_vault(vault_id)?;
-    let albums = db.sync_folder_albums(actor_user_id)?.len();
+    let (stack_stats, albums) = if changed.is_empty() && scanned == index.len() {
+        db.scan_stats(vault_id)?
+    } else {
+        (
+            db.restack_vault(vault_id)?,
+            db.sync_folder_albums(actor_user_id)?.len(),
+        )
+    };
     Ok(ScanReport {
         vault_id: vault_id.to_string(),
         root_path: root_str,
@@ -780,6 +805,7 @@ pub fn scan_vault_directory(
         elapsed_ms: t0.elapsed().as_millis(),
         stack_stats,
         albums,
+        new_image_ids,
     })
 }
 

@@ -49,20 +49,43 @@ fn token_create_db_then_remote_stats_and_api() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("mora.db");
-    {
+    let (album_id, asset_id) = {
         let db = MoraDb::open(&db_path).unwrap();
         let owner = db
             .create_user_with_role("owner@example.com", "Owner", "owner")
             .unwrap();
-        db.create_vault(
-            "Family Shared Archive",
-            VaultKind::Shared,
-            &owner.id,
-            None,
-            false,
-        )
-        .unwrap();
-    }
+        let vault = db
+            .create_vault(
+                "Family Shared Archive",
+                VaultKind::Shared,
+                &owner.id,
+                None,
+                false,
+            )
+            .unwrap();
+        let asset = db
+            .insert_asset(
+                &vault.id,
+                &owner.id,
+                "one.jpg",
+                "image/jpeg",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let album = db
+            .create_album(
+                "Trip",
+                "",
+                Some(vault.id),
+                &owner.id,
+                std::slice::from_ref(&asset.id),
+            )
+            .unwrap();
+        (album.id, asset.id)
+    };
     let db = db_path.to_str().unwrap();
 
     // 1. Local NAS-side issuance, no server and no password.
@@ -107,6 +130,20 @@ fn token_create_db_then_remote_stats_and_api() {
     }
 
     // 3. Authenticated remote commands.
+    let run = |args: &[&str]| {
+        let flags = ["--url", &url, "--token", &token, "--json"];
+        ok_json(mora(&dir, &[args, &flags].concat()))
+    };
+    assert_eq!(run(&["places"]), serde_json::json!([]));
+    assert_eq!(
+        run(&["memories", "--date", "2025-01-01"])["date"],
+        "2025-01-01"
+    );
+    assert_eq!(run(&["duplicates", "--mode", "exact"])["total_groups"], 0);
+    assert_eq!(
+        run(&["albums", "reorder", &album_id, &asset_id])["sort_order"],
+        "custom"
+    );
     let stats = ok_json(mora(
         &dir,
         &["stats", "--url", &url, "--token", &token, "--json"],

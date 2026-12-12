@@ -24,7 +24,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router, middleware};
 use mora_core::{
     Album, Asset, AssetDetection, AssetPatch, AuditEntry, ClaimJobsRequest, ComputeNode,
@@ -120,21 +120,11 @@ impl IntoResponse for ApiError {
 
 pub type ApiResult<T> = std::result::Result<Json<T>, ApiError>;
 
-/// Run a vault scan in the background (startup rescan, first-run setup).
+/// Background scan for callers without a running server/indexer.
 pub fn spawn_scan(db: MoraDb, vault_id: String, actor_user_id: String) {
     tokio::task::spawn_blocking(move || {
-        match media::scan_vault_directory(&db, &vault_id, &actor_user_id) {
-            Ok(r) => tracing::info!(
-                "Scanned {}: {} files ({} new, {} changed, {} unchanged), {} stacks in {} ms",
-                r.root_path,
-                r.scanned,
-                r.added,
-                r.updated,
-                r.unchanged,
-                r.stack_stats.total_stacks,
-                r.elapsed_ms
-            ),
-            Err(e) => tracing::warn!("background scan of {vault_id} failed: {e}"),
+        if let Err(e) = media::scan_vault_directory(&db, &vault_id, &actor_user_id) {
+            tracing::warn!("background scan of {vault_id} failed: {e}");
         }
     });
 }
@@ -176,6 +166,22 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
     if !cfg.read_only_demo && tokio::runtime::Handle::try_current().is_ok() {
         link::autostart(&state);
         state.indexer.autostart(&state.gpu);
+        let db = state.db.clone();
+        tokio::task::spawn_blocking(move || match db.backfill_missing_places(256) {
+            Ok(n) => tracing::info!("resolved places for {n} assets"),
+            Err(e) => tracing::warn!("place backfill failed: {e}"),
+        });
+        let interval = std::env::var("MORA_AUTOSCAN_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(600);
+        library::spawn_startup_scan(&state);
+        library::spawn_periodic_vault_scan(
+            state.db.clone(),
+            state.gpu.clone(),
+            state.indexer.clone(),
+            interval,
+        );
         // Warm the search caches and the GPU text model so the first real search after a restart
         // is not the one paying for the cold load (measured: 13.6 s cold vs 0.2 s warm on the NAS).
         let gpu = state.gpu.clone();
@@ -299,6 +305,10 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
             "/entities/{source_id}/merge/{target_id}",
             post(merge_entities),
         )
+        .route("/places", get(library::places))
+        .route("/memories/on-this-day", get(library::memories))
+        .route("/library/duplicates", get(library::duplicates))
+        .route("/albums/{album_id}/order", put(reorder_album))
         .route("/albums", get(list_albums).post(create_album))
         .route("/albums/auto-from-folders", post(auto_folder_albums))
         .route(
@@ -307,7 +317,9 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         )
         .route(
             "/albums/{album_id}/assets",
-            get(list_album_assets).post(add_album_assets),
+            get(list_album_assets)
+                .post(add_album_assets)
+                .delete(remove_album_assets),
         )
         .route(
             "/albums/{album_id}/assets/remove",
@@ -537,17 +549,18 @@ struct ScanVaultBody {
 
 async fn scan_vault(
     State(state): State<AppState>,
+    reader: Reader,
     actor: Actor,
     Path(vault_id): Path<String>,
     body: Option<Json<ScanVaultBody>>,
 ) -> ApiResult<media::ScanReport> {
+    reader.check_vault(&state.db, &vault_id)?;
     let actor = actor.pick(body.and_then(|b| b.0.actor_user_id));
-    let db = state.db.clone();
-    let vid = vault_id.clone();
-    let report =
-        tokio::task::spawn_blocking(move || media::scan_vault_directory(&db, &vid, &actor))
-            .await
-            .map_err(|e| MoraError::BadRequest(e.to_string()))??;
+    let report = tokio::task::spawn_blocking(move || {
+        library::scan_and_index(&state.db, &state.gpu, &state.indexer, &vault_id, &actor)
+    })
+    .await
+    .map_err(|e| MoraError::BadRequest(e.to_string()))??;
     Ok(Json(report))
 }
 
@@ -605,6 +618,7 @@ async fn upload_to_vault(
 
         let mut saved_ids = Vec::new();
         let mut fresh = Vec::new();
+        let mut needs_restack = false;
         for (part, name, sha256, size) in received {
             if let Some(existing) = state.db.find_active_asset_by_sha256(&vault_id, &sha256)? {
                 saved_ids.push(existing.id);
@@ -619,36 +633,36 @@ async fn upload_to_vault(
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let mut file = media::scan_file(&dest, &rel_path, size as i64, mtime_ms);
-            file.sha256 = Some(sha256);
-            if let Err(e) = state
+            let file =
+                media::scan_file_with_hash(&dest, &rel_path, size as i64, mtime_ms, Some(sha256));
+            match state
                 .db
-                .upsert_scanned_batch(&vault_id, &actor_user_id, &[file])
+                .upsert_scanned_with_ids(&vault_id, &actor_user_id, &[file])
             {
-                let _ = std::fs::remove_file(&dest);
-                return Err(e.into());
+                Ok((_, _, ids)) => fresh.extend(ids),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(e.into());
+                }
             }
             let asset = state.db.get_asset_by_path(&vault_id, &rel_path)?;
-            saved_ids.push(asset.id.clone());
-            fresh.push(asset.id);
+            saved_ids.push(asset.id);
+            needs_restack = true;
         }
-        Ok::<_, ApiError>((saved_ids, fresh))
+        Ok::<_, ApiError>((saved_ids, fresh, needs_restack))
     }
     .await;
     for part in &parts {
         let _ = std::fs::remove_file(part);
     }
-    let (saved_ids, fresh) = result?;
-    if !fresh.is_empty() {
+    let (saved_ids, fresh, needs_restack) = result?;
+    if needs_restack {
         state.db.restack_vault(&vault_id)?;
     }
 
+    library::index_new_images(&state.gpu, &state.indexer, fresh);
     let mut saved = Vec::new();
     for id in saved_ids {
-        if fresh.contains(&id) {
-            // Immediately analyze with GPU Vision if online (best-effort)
-            let _ = media::analyze_asset_with_gpu(&state.gpu, &state.db.get_asset(&id)?).await;
-        }
         saved.push(state.db.get_asset(&id)?);
     }
     Ok(Json(saved))
@@ -809,13 +823,17 @@ async fn list_asset_albums(
 ) -> ApiResult<Vec<Album>> {
     let asset = state.db.get_asset(&asset_id)?;
     reader.check_vault(&state.db, &asset.vault_id)?;
-    Ok(Json(state.db.albums_for_asset(&asset_id)?))
+    visible_albums(&state.db, &reader, state.db.albums_for_asset(&asset_id)?)
 }
 
 #[derive(Deserialize)]
 struct PatchAssetBody {
     #[serde(default)]
     actor_user_id: Option<String>,
+    #[serde(default, deserialize_with = "mora_core::double_option")]
+    latitude: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "mora_core::double_option")]
+    longitude: Option<Option<f64>>,
     #[serde(flatten)]
     patch: AssetPatch,
 }
@@ -826,10 +844,14 @@ async fn patch_asset(
     Path(asset_id): Path<String>,
     Json(body): Json<PatchAssetBody>,
 ) -> ApiResult<Asset> {
+    let mut patch = body.patch;
+    patch.latitude = body.latitude.flatten();
+    patch.longitude = body.longitude.flatten();
+    patch.clear_location |= body.latitude == Some(None) || body.longitude == Some(None);
     Ok(Json(state.db.patch_asset(
         &asset_id,
         &actor.pick(body.actor_user_id),
-        body.patch,
+        patch,
     )?))
 }
 
@@ -864,14 +886,15 @@ struct BatchAssetsBody {
     #[serde(default)]
     minutes: Option<i64>,
     /// `set_location`
-    #[serde(default)]
-    latitude: Option<f64>,
-    #[serde(default)]
-    longitude: Option<f64>,
+    #[serde(default, deserialize_with = "mora_core::double_option")]
+    latitude: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "mora_core::double_option")]
+    longitude: Option<Option<f64>>,
 }
 
 async fn batch_assets(
     State(state): State<AppState>,
+    reader: Reader,
     actor: Actor,
     Json(body): Json<BatchAssetsBody>,
 ) -> ApiResult<Value> {
@@ -915,6 +938,8 @@ async fn batch_assets(
             .len(),
         "add_to_album" => match &body.album_id {
             Some(alb_id) => {
+                checked_album(&state.db, &reader, alb_id)?;
+                check_album_inputs(&state.db, &reader, &body.asset_ids)?;
                 state.db.add_assets_to_album(alb_id, &body.asset_ids)?;
                 body.asset_ids.len()
             }
@@ -939,8 +964,16 @@ async fn batch_assets(
                 })
                 .count()
         }
+        "clear_location" => patch_all(AssetPatch {
+            clear_location: true,
+            ..Default::default()
+        }),
         "set_location" => match (body.latitude, body.longitude) {
-            (Some(lat), Some(lng)) => patch_all(AssetPatch {
+            (Some(None), Some(None)) => patch_all(AssetPatch {
+                clear_location: true,
+                ..Default::default()
+            }),
+            (Some(Some(lat)), Some(Some(lng))) => patch_all(AssetPatch {
                 latitude: Some(lat),
                 longitude: Some(lng),
                 ..Default::default()
@@ -963,6 +996,7 @@ async fn batch_assets(
             let targets: Vec<String> = if !body.asset_ids.is_empty() {
                 body.asset_ids.clone()
             } else if let Some(album) = &body.album_id {
+                checked_album(&state.db, &reader, album)?;
                 state
                     .db
                     .list_album_assets(album)?
@@ -1450,15 +1484,62 @@ struct CreateAlbumBody {
     asset_ids: Vec<String>,
 }
 
-async fn list_albums(State(state): State<AppState>) -> ApiResult<Vec<Album>> {
-    Ok(Json(state.db.list_albums()?))
+fn visible_albums(db: &MoraDb, reader: &Reader, mut albums: Vec<Album>) -> ApiResult<Vec<Album>> {
+    if let Some(vaults) = reader.vault_ids(db)? {
+        let denied = db.restricted_albums(&vaults)?;
+        albums.retain(|a| !denied.contains(&a.id));
+    }
+    Ok(Json(albums))
+}
+
+fn checked_album(db: &MoraDb, reader: &Reader, id: &str) -> Result<Album, ApiError> {
+    let album = db.get_album(id)?;
+    if let Some(vault) = &album.vault_id {
+        reader.check_vault(db, vault)?;
+    }
+    if let Some(vaults) = reader.vault_ids(db)?
+        && db.restricted_albums(&vaults)?.contains(id)
+    {
+        return Err(MoraError::Forbidden("inaccessible album".into()).into());
+    }
+    Ok(album)
+}
+
+fn check_album_inputs(db: &MoraDb, reader: &Reader, ids: &[String]) -> Result<(), ApiError> {
+    if !ids.is_empty()
+        && let Some(vaults) = reader.vault_ids(db)?
+    {
+        db.check_album_inputs(&vaults, ids)?;
+    }
+    Ok(())
+}
+
+async fn list_albums(State(state): State<AppState>, reader: Reader) -> ApiResult<Vec<Album>> {
+    visible_albums(&state.db, &reader, state.db.list_albums()?)
+}
+
+async fn reorder_album(
+    State(state): State<AppState>,
+    _actor: Actor,
+    reader: Reader,
+    Path(album_id): Path<String>,
+    Json(body): Json<AlbumAssetsBody>,
+) -> ApiResult<Album> {
+    checked_album(&state.db, &reader, &album_id)?;
+    check_album_inputs(&state.db, &reader, &body.asset_ids)?;
+    Ok(Json(state.db.reorder_album(&album_id, &body.asset_ids)?))
 }
 
 async fn create_album(
     State(state): State<AppState>,
+    reader: Reader,
     actor: Actor,
     Json(body): Json<CreateAlbumBody>,
 ) -> ApiResult<Album> {
+    if let Some(vault) = &body.vault_id {
+        reader.check_vault(&state.db, vault)?;
+    }
+    check_album_inputs(&state.db, &reader, &body.asset_ids)?;
     Ok(Json(state.db.create_album(
         &body.title,
         &body.description,
@@ -1470,9 +1551,10 @@ async fn create_album(
 
 async fn get_album(
     State(state): State<AppState>,
+    reader: Reader,
     Path(album_id): Path<String>,
 ) -> ApiResult<Album> {
-    Ok(Json(state.db.get_album(&album_id)?))
+    Ok(Json(checked_album(&state.db, &reader, &album_id)?))
 }
 
 #[derive(Deserialize)]
@@ -1491,9 +1573,15 @@ struct UpdateAlbumBody {
 
 async fn update_album(
     State(state): State<AppState>,
+    _actor: Actor,
+    reader: Reader,
     Path(album_id): Path<String>,
     Json(body): Json<UpdateAlbumBody>,
 ) -> ApiResult<Album> {
+    checked_album(&state.db, &reader, &album_id)?;
+    if let Some(Some(id)) = &body.cover_asset_id {
+        check_album_inputs(&state.db, &reader, std::slice::from_ref(id))?;
+    }
     Ok(Json(state.db.update_album(
         &album_id,
         body.title,
@@ -1505,16 +1593,21 @@ async fn update_album(
 
 async fn delete_album(
     State(state): State<AppState>,
+    _actor: Actor,
+    reader: Reader,
     Path(album_id): Path<String>,
 ) -> ApiResult<Value> {
+    checked_album(&state.db, &reader, &album_id)?;
     state.db.delete_album(&album_id)?;
     Ok(Json(json!({ "deleted": album_id })))
 }
 
 async fn list_album_assets(
     State(state): State<AppState>,
+    reader: Reader,
     Path(album_id): Path<String>,
 ) -> ApiResult<Vec<Asset>> {
+    checked_album(&state.db, &reader, &album_id)?;
     Ok(Json(state.db.list_album_assets(&album_id)?))
 }
 
@@ -1525,9 +1618,13 @@ struct AlbumAssetsBody {
 
 async fn add_album_assets(
     State(state): State<AppState>,
+    _actor: Actor,
+    reader: Reader,
     Path(album_id): Path<String>,
     Json(body): Json<AlbumAssetsBody>,
 ) -> ApiResult<Album> {
+    checked_album(&state.db, &reader, &album_id)?;
+    check_album_inputs(&state.db, &reader, &body.asset_ids)?;
     Ok(Json(
         state.db.add_assets_to_album(&album_id, &body.asset_ids)?,
     ))
@@ -1535,8 +1632,11 @@ async fn add_album_assets(
 
 async fn remove_album_asset(
     State(state): State<AppState>,
+    _actor: Actor,
+    reader: Reader,
     Path((album_id, asset_id)): Path<(String, String)>,
 ) -> ApiResult<Album> {
+    checked_album(&state.db, &reader, &album_id)?;
     Ok(Json(
         state.db.remove_asset_from_album(&album_id, &asset_id)?,
     ))
@@ -1545,9 +1645,12 @@ async fn remove_album_asset(
 /// Remove photos (whole stacks) from an album.
 async fn remove_album_assets(
     State(state): State<AppState>,
+    _actor: Actor,
+    reader: Reader,
     Path(album_id): Path<String>,
     Json(body): Json<AlbumAssetsBody>,
 ) -> ApiResult<Value> {
+    checked_album(&state.db, &reader, &album_id)?;
     let removed = state
         .db
         .remove_assets_from_album(&album_id, &body.asset_ids)?;
@@ -1562,11 +1665,12 @@ struct AutoAlbumsBody {
 
 async fn auto_folder_albums(
     State(state): State<AppState>,
+    reader: Reader,
     actor: Actor,
     body: Option<Json<AutoAlbumsBody>>,
 ) -> ApiResult<Vec<Album>> {
     let actor_id = actor.pick(body.and_then(|b| b.0.actor_user_id));
-    Ok(Json(state.db.sync_folder_albums(&actor_id)?))
+    visible_albums(&state.db, &reader, state.db.sync_folder_albums(&actor_id)?)
 }
 
 #[derive(Deserialize)]
@@ -1581,15 +1685,40 @@ struct CreateSharedLinkBody {
     created_by_user_id: Option<String>,
 }
 
-async fn list_shared_links(State(state): State<AppState>) -> ApiResult<Vec<SharedLink>> {
-    Ok(Json(state.db.list_shared_links()?))
+// A private album's existing share token is as sensitive as its contents.
+// Public visitors who already have that token still use resolve_public_share.
+async fn list_shared_links(
+    State(state): State<AppState>,
+    reader: Reader,
+) -> ApiResult<Vec<SharedLink>> {
+    let mut links = state.db.list_shared_links()?;
+    if let Some(vaults) = reader.vault_ids(&state.db)? {
+        let denied = state.db.restricted_albums(&vaults)?;
+        links.retain(|link| {
+            link.album_id.as_ref().is_none_or(|id| !denied.contains(id))
+                && link.asset_id.as_ref().is_none_or(|id| {
+                    state
+                        .db
+                        .check_album_inputs(&vaults, std::slice::from_ref(id))
+                        .is_ok()
+                })
+        });
+    }
+    Ok(Json(links))
 }
 
 async fn create_shared_link(
     State(state): State<AppState>,
+    reader: Reader,
     actor: Actor,
     Json(body): Json<CreateSharedLinkBody>,
 ) -> ApiResult<SharedLink> {
+    if let Some(id) = &body.album_id {
+        checked_album(&state.db, &reader, id)?;
+    }
+    if let Some(id) = &body.asset_id {
+        check_album_inputs(&state.db, &reader, std::slice::from_ref(id))?;
+    }
     Ok(Json(state.db.create_shared_link(
         &body.title,
         body.album_id,
@@ -1602,8 +1731,22 @@ async fn create_shared_link(
 
 async fn delete_shared_link(
     State(state): State<AppState>,
+    reader: Reader,
     Path(id): Path<String>,
 ) -> ApiResult<Value> {
+    if let Some(link) = state
+        .db
+        .list_shared_links()?
+        .into_iter()
+        .find(|l| l.id == id)
+    {
+        if let Some(album) = link.album_id {
+            checked_album(&state.db, &reader, &album)?;
+        }
+        if let Some(asset) = link.asset_id {
+            check_album_inputs(&state.db, &reader, &[asset])?;
+        }
+    }
     state.db.delete_shared_link(&id)?;
     Ok(Json(json!({ "deleted": id })))
 }
@@ -1685,7 +1828,7 @@ async fn download_zip(
     }
     let mut title = None;
     if let Some(album_id) = &body.album_id {
-        title = Some(state.db.get_album(album_id)?.title);
+        title = Some(checked_album(&state.db, &reader, album_id)?.title);
         assets.extend(state.db.list_album_assets(album_id)?);
     }
     if let Some(ids) = reader.vault_ids(&state.db)? {

@@ -50,6 +50,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     const root = document.documentElement;
     root.classList.toggle("dark", resolved === "dark");
     root.style.colorScheme = resolved;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", resolved === "dark" ? "#101115" : "#faf9f7");
   }, [resolved]);
 
   const setPref = useCallback((next: ThemePref) => {

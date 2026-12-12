@@ -12,8 +12,8 @@ if [[ ! -x "$ZIG" ]]; then
   exit 1
 fi
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/mora-nas-build.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
+WORK="$ROOT/target/nas-zig-wrappers"
+mkdir -p "$WORK"
 
 cat >"$WORK/zcc" <<EOF
 #!/usr/bin/env bash
