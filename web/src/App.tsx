@@ -24,7 +24,6 @@ import {
   MoreHorizontal,
   Plus,
   RotateCcw,
-  Search,
   Settings,
   Square,
   Tag,
@@ -66,6 +65,7 @@ import {
 import { TimelineDensity, VirtualTimeline } from "./components/VirtualTimeline";
 import { LightboxDarkroom } from "./components/LightboxDarkroom";
 import { CompareModal } from "./components/CompareModal";
+import { SearchBox, usePhotoSearch } from "./components/PhotoSearch";
 import { ExploreSearchView } from "./components/ExploreSearchView";
 import { PeoplePetsView } from "./components/PeoplePetsView";
 import { AlbumsView, PublicSharePage } from "./components/AlbumsView";
@@ -270,8 +270,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
   const [vision, setVision] = useState<VisionIndexState | null>(null);
   const [catalog, setCatalog] = useState<DarkroomCatalog>(() => initialCatalog());
   const [selectedEntityId, setSelectedEntityId] = useState<string | null>(null);
-  const [quickSearch, setQuickSearch] = useState("");
-  const [exploreQuery, setExploreQuery] = useState("");
+  const search = usePhotoSearch(scope, memGet<TimelineItem[]>(timelineKeyOf(scope, "all", "all")), section === "explore", () => go("explore"));
   const [toast, setToast] = useState<Toast | null>(null);
   const [undo, setUndo] = useState<Undo | null>(null);
   const [lightbox, setLightbox] = useState<{ ids: string[]; index: number; nonce: number; deepLink?: DeepLink } | null>(null);
@@ -435,7 +434,8 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
 
   /** Revalidate the current view in the background; identical results cause no state churn. */
   const loadTimeline = useCallback(async () => {
-    if (!TIMELINE_SECTIONS.includes(section) || vaults.length === 0) return;
+    const needsSearchTimeline = section === "explore" && !memGet(timelineKey);
+    if ((!TIMELINE_SECTIONS.includes(section) && !needsSearchTimeline) || vaults.length === 0) return;
     const key = timelineKey;
     const targets = selectedVaultId === "all" ? vaults : vaults.filter((v) => v.id === selectedVaultId);
     try {
@@ -567,17 +567,22 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
     return () => window.removeEventListener("keydown", onKey);
   }, [undo, doUndo]);
 
-  // ⌘K / Ctrl+K: the command bar, from anywhere (even inside a text field).
+  // Keep / out of text fields and dialogs. ⌘K / Ctrl+K still opens the command bar.
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
+      if (e.defaultPrevented || e.isComposing) return;
+      if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !isTyping(e)
+          && !lightboxOpen && !assistantOpen && compareItems.length < 2 && !document.querySelector('[aria-modal="true"]')) {
+        e.preventDefault();
+        (search.viewInput.current ?? search.topInput.current)?.focus();
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setAssistantOpen((v) => !v);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [lightboxOpen, assistantOpen, compareItems.length, search.viewInput, search.topInput]);
 
   // Read-only public demo: `.mora-mutate` controls disappear everywhere (see index.css).
   useEffect(() => {
@@ -1053,21 +1058,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Top bar */}
         <header className="flex items-center justify-between gap-3 px-4 py-2.5 sm:px-5 sm:py-3">
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setExploreQuery(quickSearch);
-              go("explore");
-            }}
-            className="flex max-w-md flex-1 items-center gap-2 rounded-lg border border-hairline bg-surface px-3 py-1.5 text-xs text-ink transition-colors focus-within:border-accent"
-          >
-            <Search className="h-3.5 w-3.5 shrink-0 text-ink-3" />
-            <input
-              value={quickSearch}
-              onChange={(e) => setQuickSearch(e.target.value)}
-              placeholder={tr("搜索照片、人物、地点或相机", "Search photos, people, places, cameras")}
-              className="w-full min-w-0 bg-transparent outline-none placeholder:text-ink-3"
-            />
+          <SearchBox search={search} command={
             <button
               type="button"
               onClick={() => setAssistantOpen(true)}
@@ -1076,7 +1067,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
             >
               {isMac ? <Command className="h-3 w-3" /> : "Ctrl "}K
             </button>
-          </form>
+          } />
           <div className="flex shrink-0 items-center gap-2">
             <IndexingPill state={vision} onState={setVision} />
             {auth.auth_disabled ? (
@@ -1293,7 +1284,7 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
         ) : (
           <main className="mora-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-10 pt-2">
             <div className="mx-auto max-w-7xl">
-              {section === "explore" && <ExploreSearchView initialQuery={exploreQuery} onOpenAsset={openAssets} />}
+              {section === "explore" && <ExploreSearchView search={search} onOpen={(ids, index) => setLightbox({ ids, index, nonce: 0 })} />}
               {section === "people" && (
                 <PeoplePetsView cacheScope={scope} selectedEntityId={selectedEntityId} onSelectEntityId={setSelectedEntityId} onOpenAsset={openAssets} onToast={notify} />
               )}
@@ -1363,7 +1354,10 @@ function Library({ auth, onAuthChanged }: { auth: AuthStatus; onAuthChanged: () 
           activeUserId={activeUserId}
           catalog={catalog}
           onlineGpu={onlineGpu}
-          onClose={() => setLightbox(null)}
+          onClose={() => {
+            setLightbox(null);
+            if (section === "explore") search.focusInput();
+          }}
           onChanged={() => {
             loadTimeline();
             refreshStats();

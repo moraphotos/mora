@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
@@ -66,6 +67,7 @@ struct CacheMeta {
 pub struct Gpu {
     pub db: MoraDb,
     pub http: reqwest::Client,
+    pub text_embeddings: TextEmbeddingCache,
     pub cache_dir: PathBuf,
     /// Where the GPU node sees the NAS archive (e.g. `/mnt/photos-archive`).
     pub nas_gpu_root: Option<String>,
@@ -1554,6 +1556,40 @@ pub async fn analyze_asset_with_gpu(gpu: &Gpu, asset: &Asset) -> Result<Value> {
     }))
 }
 
+/// Shared by a GPU client's clones. Each endpoint can serve a different model.
+#[derive(Clone, Default)]
+pub struct TextEmbeddingCache(Arc<Mutex<VecDeque<TextEmbedding>>>);
+
+struct TextEmbedding {
+    endpoint: String,
+    query: String,
+    vector: Vec<f32>,
+}
+
+impl TextEmbeddingCache {
+    fn get(&self, endpoint: &str, query: &str) -> Option<Vec<f32>> {
+        let mut entries = self.0.lock().unwrap();
+        let pos = entries
+            .iter()
+            .position(|e| e.endpoint == endpoint && e.query == query)?;
+        let entry = entries.remove(pos)?;
+        let vector = entry.vector.clone();
+        entries.push_front(entry);
+        Some(vector)
+    }
+
+    fn insert(&self, endpoint: String, query: &str, vector: &[f32]) {
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|e| e.endpoint != endpoint || e.query != query);
+        entries.push_front(TextEmbedding {
+            endpoint,
+            query: query.to_owned(),
+            vector: vector.to_vec(),
+        });
+        entries.truncate(256);
+    }
+}
+
 #[derive(Deserialize)]
 struct EmbedTextResponse {
     embedding: Vec<f32>,
@@ -1561,6 +1597,10 @@ struct EmbedTextResponse {
 
 pub async fn embed_text_with_gpu(gpu: &Gpu, query: &str) -> Option<Vec<f32>> {
     for node in gpu.nodes().ok()? {
+        if let Some(vector) = gpu.text_embeddings.get(&node.endpoint_url, query) {
+            tracing::debug!("text embedding cache hit");
+            return Some(vector);
+        }
         let url = format!("{}/v1/vision/embed-text", node.endpoint_url);
         if let Ok(resp) = gpu
             .authed(gpu.http.post(&url))
@@ -1572,6 +1612,8 @@ pub async fn embed_text_with_gpu(gpu: &Gpu, query: &str) -> Option<Vec<f32>> {
             && let Ok(body) = resp.json::<EmbedTextResponse>().await
             && !body.embedding.is_empty()
         {
+            gpu.text_embeddings
+                .insert(node.endpoint_url, query, &body.embedding);
             return Some(body.embedding);
         }
     }

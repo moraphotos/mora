@@ -538,6 +538,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|u| u.id)
                 .ok_or("no household owner yet: run `mora serve` and finish setup first")?;
             let gpu = Gpu {
+                text_embeddings: Default::default(),
                 db: store,
                 http: reqwest::Client::builder()
                     .connect_timeout(Duration::from_secs(4))

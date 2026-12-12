@@ -18,6 +18,8 @@ use crate::models::{
 };
 use crate::stack::{self, COVER_ORDER_SQL, SOURCE_ORDER_SQL, StackInput};
 
+mod search;
+
 pub const TRASH_RETENTION_DAYS: i64 = 30;
 pub const SYSTEM_ACTOR: &str = "system";
 
@@ -418,6 +420,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 #[derive(Clone)]
 pub struct MoraDb {
     conn: Arc<Mutex<Connection>>,
+    search: Arc<Mutex<search::SearchCache>>,
 }
 
 impl MoraDb {
@@ -440,9 +443,7 @@ impl MoraDb {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+        Ok(Self::with_search_cache(conn))
     }
 
     /// Fold the WAL into the main file and switch to rollback journaling so the
@@ -537,9 +538,7 @@ impl MoraDb {
                 params![exp.to_rfc3339(), id],
             )?;
         }
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-        };
+        let db = Self::with_search_cache(conn);
         if needs_restack > 0 {
             for v in db.list_vaults()? {
                 db.restack_vault(&v.id)?;
@@ -2377,47 +2376,26 @@ impl MoraDb {
         let like = format!("%{}%", trimmed.to_lowercase());
         let mut ids = HashSet::new();
 
-        // Direct substring match across rel_path, caption, ocr_text, camera_model, tags, entity names
+        // Scan each source once. Joining tags to detections multiplies the
+        // rows per asset. SQLite LIKE already folds ASCII case, as LOWER does.
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT a.id
-             FROM assets a
-             LEFT JOIN asset_tags t ON t.asset_id = a.id
-             LEFT JOIN asset_detections d ON d.asset_id = a.id
-             LEFT JOIN entities e ON e.id = d.entity_id
-             WHERE a.trashed_at IS NULL AND (
-                LOWER(a.rel_path) LIKE ?1
-                OR LOWER(a.caption) LIKE ?1
-                OR LOWER(a.ocr_text) LIKE ?1
-                OR LOWER(COALESCE(a.camera_model, '')) LIKE ?1
-                OR LOWER(COALESCE(t.tag, '')) LIKE ?1
-                OR LOWER(COALESCE(e.name, '')) LIKE ?1
-             )",
+            "SELECT id FROM assets
+             WHERE trashed_at IS NULL AND (
+                rel_path LIKE ?1 OR caption LIKE ?1 OR ocr_text LIKE ?1 OR camera_model LIKE ?1
+             )
+             UNION ALL
+             SELECT t.asset_id FROM asset_tags t JOIN assets a ON a.id = t.asset_id
+             WHERE t.tag LIKE ?1 AND a.trashed_at IS NULL
+             UNION ALL
+             SELECT d.asset_id FROM entities e
+             JOIN asset_detections d ON d.entity_id = e.id
+             JOIN assets a ON a.id = d.asset_id
+             WHERE e.name LIKE ?1 AND a.trashed_at IS NULL",
         )?;
         for row in stmt.query_map(params![like], |r| r.get::<_, String>(0))? {
             ids.insert(row?);
         }
         Ok(ids)
-    }
-
-    pub fn score_semantic_embeddings(&self, query_vec: &[f32]) -> Result<HashMap<String, f32>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT e.asset_id, e.vector_blob
-             FROM asset_embeddings e
-             JOIN assets a ON a.id = e.asset_id
-             WHERE a.trashed_at IS NULL",
-        )?;
-        let mut scores = HashMap::new();
-        for row in stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
-        })? {
-            let (aid, blob) = row?;
-            let vec = bytes_to_f32_vec(&blob);
-            if vec.len() == query_vec.len() {
-                scores.insert(aid, cosine_similarity(query_vec, &vec));
-            }
-        }
-        Ok(scores)
     }
 
     pub fn search_facets(&self) -> Result<SearchFacets> {

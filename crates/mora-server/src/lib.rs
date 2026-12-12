@@ -147,6 +147,7 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
         .expect("reqwest client");
 
     let gpu = Gpu {
+        text_embeddings: Default::default(),
         db: db.clone(),
         http: http.clone(),
         cache_dir: cfg.cache_dir.clone(),
@@ -175,6 +176,15 @@ pub fn build_router(db: MoraDb, cfg: ServerConfig) -> Router {
     if !cfg.read_only_demo && tokio::runtime::Handle::try_current().is_ok() {
         link::autostart(&state);
         state.indexer.autostart(&state.gpu);
+        // Warm the search caches and the GPU text model so the first real search after a restart
+        // is not the one paying for the cold load (measured: 13.6 s cold vs 0.2 s warm on the NAS).
+        let gpu = state.gpu.clone();
+        tokio::spawn(async move {
+            let q = tools::SearchParams { q: "photo".into(), ..Default::default() };
+            if let Err(e) = tools::search_hits(&gpu, &q).await {
+                tracing::warn!("search warm-up failed: {e}");
+            }
+        });
     }
     let big_body = DefaultBodyLimit::max(200 * 1024 * 1024);
     // 4K MOV/MP4 straight off a phone or camera.

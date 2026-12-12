@@ -1,160 +1,92 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Film, Heart, MapPin, PawPrint, Search, SlidersHorizontal, Users, X } from "lucide-react";
-import { Asset, EntityCluster, SearchFacets, SearchHit, TimelineItem, Vault, formatCamera } from "../types";
-import { api, media } from "../api";
-import { MapPoint, memGet, memSet } from "../cache";
+import { ChevronDown, Film, Heart, MapPin, PawPrint, Search, SlidersHorizontal, Users } from "lucide-react";
+import { EntityCluster, SearchHit, TimelineItem, assetToItem } from "../types";
+import { api } from "../api";
+import { memGet, memSet } from "../cache";
 import { useI18n } from "../i18n";
-import { ErrorBanner, FadeImage, useDismiss } from "../ui";
+import { ErrorBanner, useDismiss } from "../ui";
+import { PhotoSearch, SearchBox } from "./PhotoSearch";
+import { SearchGrid } from "./SearchGrid";
 
 interface ExploreSearchViewProps {
-  onOpenAsset: (asset: Asset, list: Asset[]) => void;
-  initialQuery?: string;
+  search: PhotoSearch;
+  onOpen: (ids: string[], index: number) => void;
 }
-
-const FACETS_KEY = "explore:facets:v1";
-const ENTITIES_KEY = "explore:entities:v1";
-const TRIPS_KEY = "explore:trips:v1";
 
 const field =
   "rounded-lg border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink outline-none transition hover:border-hairline-strong focus:border-accent/50";
 const toggleOff = "border border-hairline bg-surface text-ink-2 transition hover:bg-hover hover:text-ink";
 const toggleOn = "border border-transparent bg-ink text-canvas";
 
-function deriveTrips(items: { trip_folder?: string }[]): string[] {
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    const t = item.trip_folder?.trim();
-    if (!t) continue;
-    counts.set(t, (counts.get(t) ?? 0) + 1);
-  }
-  return [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([name]) => name);
+function useResults({ scope, criteria, composing, timeline, remember }: PhotoSearch) {
+  const { query, camera, tag, year, entity, tripFolder, orientation, favoriteOnly, hasRecipeOnly } = criteria;
+  const q = query.trim();
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (camera) params.set("camera", camera);
+  if (tag) params.set("tag", tag);
+  if (year) params.set("year", year);
+  if (entity) params.set("entity", entity);
+  if (tripFolder) params.set("trip_folder", tripFolder);
+  if (orientation) params.set("orientation", orientation);
+  if (favoriteOnly) params.set("favorite", "true");
+  if (hasRecipeOnly) params.set("has_recipe", "true");
+  const qs = params.toString();
+  const key = `search:${scope}:${qs}`;
+  const cached = (!qs && timeline) || memGet<TimelineItem[]>(key);
+  const [previous, setPrevious] = useState<TimelineItem[]>();
+  const [failure, setFailure] = useState<{ key: string; message: string }>();
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    setFailure(undefined);
+    if (composing) return;
+    if (cached) {
+      setPrevious(cached);
+      remember(q);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = window.setTimeout(async () => {
+      try {
+        const hits = await api<SearchHit[]>(`/search?${qs}`, { signal });
+        if (signal.aborted) return;
+        const items = hits.map((hit) => assetToItem(hit.asset));
+        const result = orientation === "square"
+          ? items.filter(({ width: w, height: h }) => w && h && Math.abs(w - h) / Math.max(w, h) <= 0.08)
+          : items;
+        memSet(key, result);
+        setPrevious(result);
+      } catch (e) {
+        if (!signal.aborted) setFailure({ key, message: (e as Error).message });
+      }
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [key, qs, q, orientation, composing, cached, retry, remember]);
+
+  const error = failure?.key === key ? failure.message : null;
+  return { items: cached ?? previous ?? timeline, loading: !cached && !error, error, retry: () => setRetry((n) => n + 1) };
 }
 
-export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSearchViewProps) {
+export function ExploreSearchView({ search, onOpen }: ExploreSearchViewProps) {
   const { tr, locale } = useI18n();
   const n = (v: number) => v.toLocaleString(locale);
-  const [query, setQuery] = useState(initialQuery);
-  const [debouncedQuery, setDebouncedQuery] = useState(initialQuery);
-  const [camera, setCamera] = useState("");
-  const [tag, setTag] = useState("");
-  const [year, setYear] = useState("");
-  const [entity, setEntity] = useState("");
-  const [tripFolder, setTripFolder] = useState("");
-  const [orientation, setOrientation] = useState("");
-  const [favoriteOnly, setFavoriteOnly] = useState(false);
-  const [hasRecipeOnly, setHasRecipeOnly] = useState(false);
+  const { criteria, update, clear: clearFilters, facets, entities, trips, facetsError, loadFacets } = search;
+  const { query, camera, tag, year, entity, tripFolder, orientation, favoriteOnly, hasRecipeOnly } = criteria;
+  const { items, loading, error, retry } = useResults(search);
   const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
   const [entityMenuOpen, setEntityMenuOpen] = useState(false);
   const [showAllTags, setShowAllTags] = useState(false);
-  const [facets, setFacets] = useState<SearchFacets | null>(() => memGet<SearchFacets>(FACETS_KEY) ?? null);
-  const [entities, setEntities] = useState<EntityCluster[]>(() => memGet<EntityCluster[]>(ENTITIES_KEY) ?? []);
-  const [trips, setTrips] = useState<string[]>(() => {
-    const cached = memGet<string[]>(TRIPS_KEY);
-    if (cached) return cached;
-    const pts = memGet<MapPoint[]>("map:points:v1");
-    return pts ? deriveTrips(pts) : [];
-  });
-  const [hits, setHits] = useState<SearchHit[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   const entityMenuRef = useRef<HTMLDivElement | null>(null);
   useDismiss(entityMenuRef, entityMenuOpen, () => setEntityMenuOpen(false));
 
-  useEffect(() => {
-    setQuery(initialQuery);
-    setDebouncedQuery(initialQuery);
-  }, [initialQuery]);
-
-  useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedQuery(query), 280);
-    return () => window.clearTimeout(t);
-  }, [query]);
-
-  /** Filters come from the library itself; if they fail, say so (search still works without them). */
-  const [facetsError, setFacetsError] = useState<string | null>(null);
-  const loadFacets = useCallback(() => {
-    setFacetsError(null);
-    Promise.all([api<SearchFacets>("/search/facets"), api<EntityCluster[]>("/entities")])
-      .then(([f, list]) => {
-        memSet(FACETS_KEY, f);
-        setFacets(f);
-        const visible = list.filter((e) => !e.hidden && e.asset_count > 0);
-        const named = visible.filter((e) => !!e.name).sort((a, b) => b.asset_count - a.asset_count);
-        const topUnnamed = visible
-          .filter((e) => !e.name)
-          .sort((a, b) => b.asset_count - a.asset_count)
-          .slice(0, Math.max(0, 12 - named.length));
-        const ranked = [...named, ...topUnnamed];
-        memSet(ENTITIES_KEY, ranked);
-        setEntities(ranked);
-      })
-      .catch((e: Error) => setFacetsError(e.message || "network"));
-
-    // Derive distinct trip folders from cached map points / vault timelines, cached in memory.
-    if (!memGet<string[]>(TRIPS_KEY)) {
-      api<Vault[]>("/vaults")
-        .then((vs) => Promise.all(vs.map((v) => api<TimelineItem[]>(`/vaults/${v.id}/timeline`).catch(() => []))))
-        .then((lists) => {
-          const derived = deriveTrips(lists.flat());
-          memSet(TRIPS_KEY, derived);
-          setTrips(derived);
-        })
-        .catch(() => {});
-    }
-  }, []);
-  useEffect(loadFacets, [loadFacets]);
-
-  const runSearch = useCallback(
-    async (overrideQ?: string) => {
-      const qVal = overrideQ !== undefined ? overrideQ : debouncedQuery;
-      abortRef.current?.abort();
-      const ctrl = new AbortController();
-      abortRef.current = ctrl;
-      setLoading(true);
-      setError(null);
-      try {
-        const qs = new URLSearchParams();
-        if (qVal.trim()) qs.set("q", qVal.trim());
-        if (camera) qs.set("camera", camera);
-        if (tag) qs.set("tag", tag);
-        if (year) qs.set("year", year);
-        if (entity) qs.set("entity", entity);
-        if (tripFolder) qs.set("trip_folder", tripFolder);
-        if (orientation) qs.set("orientation", orientation);
-        if (favoriteOnly) qs.set("favorite", "true");
-        if (hasRecipeOnly) qs.set("has_recipe", "true");
-        const data = await api<SearchHit[]>(`/search?${qs.toString()}`, { signal: ctrl.signal });
-        if (abortRef.current === ctrl) {
-          const filtered =
-            orientation === "square"
-              ? data.filter((h) => {
-                  const w = h.asset.width ?? 0;
-                  const ht = h.asset.height ?? 0;
-                  return w > 0 && ht > 0 && Math.abs(w - ht) / Math.max(w, ht) <= 0.08;
-                })
-              : data;
-          setHits(filtered);
-        }
-      } catch (e) {
-        if ((e as Error).name !== "AbortError" && abortRef.current === ctrl) {
-          setError((e as Error).message);
-        }
-      } finally {
-        if (abortRef.current === ctrl) setLoading(false);
-      }
-    },
-    [debouncedQuery, camera, tag, year, entity, tripFolder, orientation, favoriteOnly, hasRecipeOnly]
-  );
-
-  useEffect(() => {
-    runSearch();
-    return () => abortRef.current?.abort();
-  }, [runSearch]);
-
   const secondaryActiveCount =
     (tripFolder ? 1 : 0) + (camera ? 1 : 0) + (tag ? 1 : 0) + (favoriteOnly ? 1 : 0) + (hasRecipeOnly ? 1 : 0);
-  const hasFilters = !!(query.trim() || year || entity || orientation || secondaryActiveCount > 0);
+  const hasFilters = !!(year || entity || orientation || secondaryActiveCount > 0);
   const selectedEntity = useMemo(() => entities.find((e) => e.id === entity || (e.name && e.name === entity)) ?? null, [entities, entity]);
 
   const entityLabel = useCallback(
@@ -162,35 +94,6 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
     [tr]
   );
 
-  function clearFilters() {
-    setQuery("");
-    setDebouncedQuery("");
-    setCamera("");
-    setTag("");
-    setYear("");
-    setEntity("");
-    setTripFolder("");
-    setOrientation("");
-    setFavoriteOnly(false);
-    setHasRecipeOnly(false);
-  }
-
-  // Dynamic suggestions derived from the user's real library rather than hardcoded demo words.
-  const suggestions = useMemo(() => {
-    const out: string[] = [];
-    for (const e of entities.slice(0, 3)) {
-      if (e.name) out.push(e.name);
-    }
-    for (const [t] of (facets?.tags ?? []).slice(0, 4)) {
-      if (!out.includes(t)) out.push(t);
-    }
-    for (const c of (facets?.cameras ?? []).slice(0, 2)) {
-      if (!out.includes(c)) out.push(c);
-    }
-    return out.slice(0, 7);
-  }, [entities, facets]);
-
-  const hitAssets = hits.map((h) => h.asset);
   const visibleTags = facets ? (showAllTags ? facets.tags : facets.tags.slice(0, 6)) : [];
 
   return (
@@ -199,70 +102,23 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
         <h1 className="text-xl font-semibold tracking-tight text-ink">{tr("探索", "Explore")}</h1>
       </div>
 
-      {/* Search Bar */}
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          setDebouncedQuery(query);
-          runSearch(query);
-        }}
-        className="flex items-center gap-2 rounded-2xl border border-hairline-strong bg-surface p-2 shadow-xs transition focus-within:border-accent"
-      >
-        <Search className="ml-2.5 h-4 w-4 text-ink-3" />
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={tr("搜索画面内容、图中文字、人物、相机或地点…", "Search scenes, text in photos, people, cameras, or places…")}
-          className="min-w-0 flex-1 bg-transparent px-2 py-1.5 text-sm text-ink outline-none placeholder:text-ink-3"
-        />
-        {query && (
-          <button
-            type="button"
-            onClick={() => {
-              setQuery("");
-              setDebouncedQuery("");
-            }}
-            className="rounded-lg p-1.5 text-ink-3 transition hover:bg-hover hover:text-ink"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        )}
-        <button
-          type="submit"
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-4 py-2 text-xs font-medium text-canvas transition hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
-        >
-          <Search className="h-3.5 w-3.5" />
-          {loading ? tr("搜索中…", "Searching…") : tr("搜索", "Search")}
-        </button>
-      </form>
-
-      {/* Dynamic Suggestions from User's Library */}
-      {suggestions.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <span className="text-ink-3">{tr("常用：", "Suggested:")}</span>
-          {suggestions.map((ex) => (
-            <button
-              key={ex}
-              onClick={() => {
-                setQuery(ex);
-                setDebouncedQuery(ex);
-              }}
-              className="rounded-full border border-hairline bg-surface px-3 py-1 text-xs text-ink-2 transition hover:border-accent/40 hover:bg-accent-soft hover:text-ink"
-            >
-              {ex}
-            </button>
-          ))}
-        </div>
-      )}
+      <SearchBox search={search} />
 
       {facetsError && !facets && (
         <ErrorBanner message={tr(`筛选条件暂时无法加载：${facetsError}`, `Filters are unavailable: ${facetsError}`)} onRetry={loadFacets} />
       )}
 
       {/* Clean Two-Tier Facet Filter Bar */}
-      {(facets || entities.length > 0 || trips.length > 0) && (
-        <div className="space-y-2.5 rounded-2xl border border-hairline bg-surface p-3 text-xs text-ink">
+      {(!facetsError || facets || trips.length > 0) && (
+        <div
+          className="space-y-2.5 rounded-2xl border border-hairline bg-surface p-3 text-xs text-ink"
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown" && !entityMenuOpen && e.target instanceof HTMLButtonElement && search.grid.current) {
+              e.preventDefault();
+              search.grid.current.focus({ preventScroll: true });
+            }
+          }}
+        >
           {/* Primary Row: People & Pets, Year, Orientation, More Filters */}
           <div className="flex flex-wrap items-center gap-2">
             {entities.length > 0 && (
@@ -293,7 +149,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                     <button
                       type="button"
                       onClick={() => {
-                        setEntity("");
+                        update({ entity: "" });
                         setEntityMenuOpen(false);
                       }}
                       className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
@@ -310,7 +166,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                           key={e.id}
                           type="button"
                           onClick={() => {
-                            setEntity(e.id);
+                            update({ entity: e.id });
                             setEntityMenuOpen(false);
                           }}
                           className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition ${
@@ -344,7 +200,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
               <select
                 aria-label={tr("年份", "Year")}
                 value={year}
-                onChange={(e) => setYear(e.target.value)}
+                onChange={(e) => update({ year: e.target.value })}
                 className={field}
               >
                 <option value="">{tr("全部年份", "All years")}</option>
@@ -368,7 +224,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                 <button
                   key={val || "all"}
                   type="button"
-                  onClick={() => setOrientation(val)}
+                  onClick={() => update({ orientation: val })}
                   className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
                     orientation === val ? "bg-surface text-ink shadow-xs" : "text-ink-2 hover:text-ink"
                   }`}
@@ -415,7 +271,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                   <select
                     aria-label={tr("旅行", "Trip")}
                     value={tripFolder}
-                    onChange={(e) => setTripFolder(e.target.value)}
+                    onChange={(e) => update({ tripFolder: e.target.value })}
                     className="max-w-[160px] bg-transparent text-xs text-ink outline-none"
                   >
                     <option value="">{tr("全部旅行", "All trips")}</option>
@@ -432,7 +288,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                 <select
                   aria-label={tr("相机", "Camera")}
                   value={camera}
-                  onChange={(e) => setCamera(e.target.value)}
+                  onChange={(e) => update({ camera: e.target.value })}
                   className={field}
                 >
                   <option value="">{tr(`全部相机（${facets.cameras.length}）`, `All cameras (${facets.cameras.length})`)}</option>
@@ -448,7 +304,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                 <>
                   <button
                     type="button"
-                    onClick={() => setFavoriteOnly((v) => !v)}
+                    onClick={() => update({ favoriteOnly: !favoriteOnly })}
                     className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium ${favoriteOnly ? toggleOn : toggleOff}`}
                   >
                     <Heart className="h-3.5 w-3.5" fill={favoriteOnly ? "currentColor" : "none"} />
@@ -457,7 +313,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
 
                   <button
                     type="button"
-                    onClick={() => setHasRecipeOnly((v) => !v)}
+                    onClick={() => update({ hasRecipeOnly: !hasRecipeOnly })}
                     className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium ${hasRecipeOnly ? toggleOn : toggleOff}`}
                   >
                     <Film className="h-3.5 w-3.5" />
@@ -470,7 +326,7 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
                         <button
                           key={t}
                           type="button"
-                          onClick={() => setTag((prev) => (prev === t ? "" : t))}
+                          onClick={() => update({ tag: tag === t ? "" : t })}
                           className={`rounded-full px-2.5 py-0.5 text-[11px] transition ${
                             tag === t ? "bg-ink text-canvas" : "bg-hover text-ink-2 hover:bg-surface-2 hover:text-ink"
                           }`}
@@ -496,74 +352,32 @@ export function ExploreSearchView({ onOpenAsset, initialQuery = "" }: ExploreSea
         </div>
       )}
 
-      {/* Results Status */}
-      <div className="flex items-center justify-between text-xs text-ink-3">
-        <span>
-          {tr(`找到 ${n(hits.length)} 张照片`, `Showing ${n(hits.length)} ${hits.length === 1 ? "photo" : "photos"}`)}
-        </span>
-      </div>
-
-      {/* Results Grid / Error / Empty */}
-      {error ? (
-        <ErrorBanner message={tr(`搜索失败：${error}`, `Search failed: ${error}`)} onRetry={() => runSearch()} retrying={loading} />
-      ) : loading && hits.length === 0 ? (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5" aria-hidden>
-          {Array.from({ length: 10 }).map((_, i) => (
-            <div key={i} className="overflow-hidden rounded-2xl border border-hairline bg-surface">
-              <div className="aspect-[4/3] animate-pulse bg-surface-2" />
-              <div className="px-2.5 py-2.5">
-                <div className="h-3 w-2/3 animate-pulse rounded-full bg-surface-2" />
-              </div>
-            </div>
-          ))}
+      <div aria-busy={loading} className={`space-y-5 transition-opacity duration-150 ${loading ? "opacity-60" : "opacity-100"}`}>
+        <div className="h-4 text-xs text-ink-3">
+          {items ? tr(`找到 ${n(items.length)} 张照片`, `Showing ${n(items.length)} ${items.length === 1 ? "photo" : "photos"}`) : loading && tr("搜索中…", "Searching…")}
         </div>
-      ) : hits.length === 0 ? (
-        <div className="flex flex-col items-center justify-center py-20 text-center">
-          <Search className="h-8 w-8 text-ink-3" />
-          <p className="mt-3 text-sm font-medium text-ink">{tr("没有匹配的照片", "No matching photos")}</p>
-          <p className="mt-1 text-xs text-ink-3">
-            {tr("可以换个关键词，或放宽筛选条件再试。", "Try different keywords or clear some filters.")}
-          </p>
-          {hasFilters && (
-            <button
-              onClick={clearFilters}
-              className="mt-4 rounded-lg border border-hairline bg-surface px-3.5 py-1.5 text-xs font-medium text-ink transition hover:bg-hover"
-            >
-              {tr("清除全部筛选", "Clear all filters")}
-            </button>
-          )}
-        </div>
-      ) : (
-        <div className={`grid grid-cols-2 gap-3 transition-opacity duration-150 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 ${loading ? "opacity-60" : "opacity-100"}`}>
-          {hits.map((hit) => {
-            const filename = hit.asset.rel_path.split("/").pop() ?? hit.asset.rel_path;
-            return (
-              <div
-                key={hit.asset.id}
-                onClick={() => onOpenAsset(hit.asset, hitAssets)}
-                className="group relative cursor-pointer overflow-hidden rounded-2xl border border-hairline bg-surface transition hover:-translate-y-0.5 hover:shadow-md"
+        {error ? (
+          <ErrorBanner message={tr(`搜索失败：${error}`, `Search failed: ${error}`)} onRetry={retry} />
+        ) : items?.length ? (
+          <SearchGrid items={items} search={search} onOpen={onOpen} />
+        ) : items && (
+          <div className="flex flex-col items-center justify-center py-20 text-center">
+            <Search className="h-8 w-8 text-ink-3" />
+            <p className="mt-3 text-sm font-medium text-ink">{tr("没有匹配的照片", "No matching photos")}</p>
+            <p className="mt-1 text-xs text-ink-3">
+              {tr("可以换个关键词，或放宽筛选条件再试。", "Try different keywords or clear some filters.")}
+            </p>
+            {(hasFilters || query.trim()) && (
+              <button
+                onClick={clearFilters}
+                className="mt-4 rounded-lg border border-hairline bg-surface px-3.5 py-1.5 text-xs font-medium text-ink transition hover:bg-hover"
               >
-                <div
-                  className="aspect-[4/3] w-full overflow-hidden"
-                  style={{ backgroundColor: hit.asset.dominant_color ?? "var(--bg-surface-2)" }}
-                >
-                  <FadeImage
-                    src={media.thumb(hit.asset.id, 480)}
-                    alt={filename}
-                    loading="lazy"
-                    className="h-full w-full object-cover transition-[transform,opacity] duration-300 group-hover:scale-[1.03]"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between gap-2 bg-surface px-2.5 py-2 text-[11px] text-ink">
-                  <span className="truncate font-medium">{filename}</span>
-                  <span className="shrink-0 text-[11px] text-ink-3">{formatCamera(hit.asset)}</span>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
+                {tr("清除全部筛选", "Clear all filters")}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

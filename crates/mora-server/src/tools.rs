@@ -1,6 +1,7 @@
 //! In-process tool registry shared by `mora mcp` and the Web ⌘K assistant.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 use mora_core::{Asset, MoraDb, MoraError, Result, SearchHit, stack};
 use serde::Deserialize;
@@ -256,30 +257,51 @@ fn default_search_limit() -> usize {
 /// Semantic (SigLIP) + lexical (tags, OCR, captions, paths, names) + EXIF filters, on stack covers.
 pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> {
     let db = &gpu.db;
-    let all_assets =
-        db.list_timeline_assets(q.vault_id.as_deref(), false, q.favorite, false, false, true)?;
+    let start = Instant::now();
+    let all_assets = db.search_covers()?;
+    let assets_us = start.elapsed().as_micros();
     let query_str = q.q.trim();
-    // Scores are stored per layer; fold them onto stacks so covers match.
-    let stack_of = db.stack_map()?;
-    let lexical_hits: HashSet<String> = if query_str.is_empty() {
-        HashSet::new()
-    } else {
-        db.search_lexical_ids(query_str)?
-            .into_iter()
-            .filter_map(|id| stack_of.get(&id).cloned())
-            .collect()
-    };
-    let mut semantic_scores: HashMap<String, f32> = HashMap::new();
-    if !query_str.is_empty()
-        && let Some(vec) = media::embed_text_with_gpu(gpu, query_str).await
-    {
-        for (id, score) in db.score_semantic_embeddings(&vec)? {
-            if let Some(sid) = stack_of.get(&id) {
-                let e = semantic_scores.entry(sid.clone()).or_insert(score);
-                *e = e.max(score);
+    let mut lexical_hits = HashSet::new();
+    let mut semantic_scores = HashMap::new();
+    let (mut stack_us, mut lexical_us, mut embed_us, mut score_us) = (0, 0, 0, 0);
+    if !query_str.is_empty() {
+        // Scores are stored per layer; fold them onto stacks so covers match.
+        let start = Instant::now();
+        let stack_of = db.search_stack_map()?;
+        stack_us = start.elapsed().as_micros();
+
+        let start = Instant::now();
+        lexical_hits.extend(
+            db.search_lexical_ids(query_str)?
+                .into_iter()
+                .filter_map(|id| stack_of.get(&id).cloned()),
+        );
+        lexical_us = start.elapsed().as_micros();
+
+        let start = Instant::now();
+        let embedding = media::embed_text_with_gpu(gpu, query_str).await;
+        embed_us = start.elapsed().as_micros();
+        if let Some(vec) = embedding {
+            let start = Instant::now();
+            let scores = db.score_semantic_embeddings(&vec)?;
+            score_us = start.elapsed().as_micros();
+            semantic_scores.reserve(scores.len());
+            for (id, score) in scores {
+                if let Some(sid) = stack_of.get(&id) {
+                    let e = semantic_scores.entry(sid.clone()).or_insert(score);
+                    *e = e.max(score);
+                }
             }
         }
     }
+    tracing::debug!(
+        assets_us,
+        stack_us,
+        lexical_us,
+        embed_us,
+        score_us,
+        "hybrid search"
+    );
     let max_sem = semantic_scores.values().copied().fold(0.0f32, f32::max);
     let some = |o: &Option<String>| o.clone().filter(|s| !s.trim().is_empty());
     let (camera, tag, year, trip, orientation) = (
@@ -295,7 +317,12 @@ pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> 
             let ids: Vec<String> = db
                 .list_entities(None)?
                 .into_iter()
-                .filter(|c| c.id == e || c.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&e)))
+                .filter(|c| {
+                    c.id == e
+                        || c.name
+                            .as_deref()
+                            .is_some_and(|n| n.eq_ignore_ascii_case(&e))
+                })
                 .map(|c| c.id)
                 .collect();
             let mut stacks = HashSet::new();
@@ -307,9 +334,19 @@ pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> 
         None => None,
     };
 
-    let mut hits: Vec<SearchHit> = Vec::new();
-    for asset in all_assets {
-        if q.vault_ids.as_ref().is_some_and(|v| !v.contains(&asset.vault_id)) {
+    let limit = q.limit.clamp(1, 200);
+    let mut candidates = Vec::new();
+    for (index, asset) in all_assets.iter().enumerate() {
+        if (q.favorite && !asset.is_favorite) || (!q.favorite && asset.is_archived) {
+            continue;
+        }
+        if q.vault_id.as_ref().is_some_and(|v| v != &asset.vault_id) {
+            continue;
+        }
+        if q.vault_ids
+            .as_ref()
+            .is_some_and(|v| !v.contains(&asset.vault_id))
+        {
             continue;
         }
         if entity_stacks
@@ -359,16 +396,43 @@ pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> 
             continue;
         }
         if query_str.is_empty() {
+            candidates.push((index, 1.0, 0.0));
+            if candidates.len() == limit {
+                break;
+            }
+            continue;
+        }
+        let is_lex = lexical_hits.contains(&asset.stack_id);
+        let sem = semantic_scores.get(&asset.stack_id).copied().unwrap_or(0.0);
+        if is_lex || sem >= (max_sem - 0.05).max(0.065) {
+            let combined = (sem as f64) + if is_lex { 0.35 } else { 0.0 };
+            candidates.push((index, (combined * 1000.0).round() / 1000.0, sem));
+        }
+    }
+
+    // Break rounded-score ties by timeline position, as the stable sort did.
+    if !query_str.is_empty() {
+        let rank = |a: &(usize, f64, f32), b: &(usize, f64, f32)| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        };
+        if candidates.len() > limit {
+            candidates.select_nth_unstable_by(limit, rank);
+            candidates.truncate(limit);
+        }
+        candidates.sort_unstable_by(rank);
+    }
+
+    let mut hits = Vec::with_capacity(candidates.len());
+    for (index, score, sem) in candidates {
+        let asset = all_assets[index].clone();
+        if query_str.is_empty() {
             hits.push(SearchHit {
                 asset,
-                score: 1.0,
+                score,
                 match_reasons: vec!["filter".into()],
             });
             continue;
         }
-
-        let is_lex = lexical_hits.contains(&asset.stack_id);
-        let sem = semantic_scores.get(&asset.stack_id).copied().unwrap_or(0.0);
         let mut reasons = Vec::new();
         if !asset.ocr_text.is_empty() && asset.ocr_text.to_lowercase().contains(&q_lower) {
             reasons.push("ocr".into());
@@ -384,17 +448,12 @@ pub async fn search_hits(gpu: &Gpu, q: &SearchParams) -> Result<Vec<SearchHit>> 
         if sem >= (max_sem - 0.045).max(0.06) && sem > 0.05 {
             reasons.push(format!("semantic {:.0}%", (sem * 100.0).clamp(0.0, 99.0)));
         }
-        if is_lex || sem >= (max_sem - 0.05).max(0.065) {
-            let combined = (sem as f64) + if is_lex { 0.35 } else { 0.0 };
-            hits.push(SearchHit {
-                asset,
-                score: (combined * 1000.0).round() / 1000.0,
-                match_reasons: reasons,
-            });
-        }
+        hits.push(SearchHit {
+            asset,
+            score,
+            match_reasons: reasons,
+        });
     }
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    hits.truncate(q.limit.clamp(1, 200));
     Ok(hits)
 }
 
